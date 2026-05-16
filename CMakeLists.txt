@@ -8,6 +8,7 @@ option(FUXI_NOVA_BUILD_BENCH "Build FuxiNova benchmark executables" OFF)
 add_library(fuxi_nova_core
     src/debug_dump.cpp
     src/memory_plan.cpp
+    src/weight_store.cpp
 )
 
 target_include_directories(fuxi_nova_core
@@ -24,5 +25,7 @@ target_compile_options(fuxi_nova_core PRIVATE
 if(FUXI_NOVA_BUILD_SMOKE)
     add_executable(fuxi_nova_smoke src/main.cpp)
     target_link_libraries(fuxi_nova_smoke PRIVATE fuxi_nova_core)
-endif()
 
+    add_executable(fuxi_nova_weight_smoke src/weight_smoke.cpp)
+    target_link_libraries(fuxi_nova_weight_smoke PRIVATE fuxi_nova_core)
+endif()

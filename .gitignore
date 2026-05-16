@@ -1,4 +1,4 @@
 build/
 dump/
-.DS_Store
-
+packed_weights/
+**/.DS_Store

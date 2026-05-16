@@ -59,6 +59,7 @@ fuxi_nova/
 - `04_reference_and_validation.md`
 - `05_optimized_dataflow_graph.md`
 - `06_dataflow_diagrams.md`
+- `07_weight_assets_and_packing.md`
 - `CHANGELOG.md`
 
 这个阶段应该在大量写代码前，先冻结第一版设计假设。
@@ -130,6 +131,15 @@ packed dtype and physical layout
 consumer kernel
 validation command or checksum
 ```
+
+当前实现状态：
+
+- 已新增 `include/fuxi_nova/weight_store.h` 和 `src/weight_store.cpp`。
+- `WeightCatalog` 定义 FuxiNova 自有的 lightweight 权重 catalog，不依赖 oneDNN，也不直接 include 旧 `model_weights_config.hpp`。
+- `WeightStore` 保持旧目录约定：bf16 从 `weights/` 读取，f32 从 `weights_f32/` 读取，不批量修改现有 `.bin` 文件名。
+- `PackedWeightManifest` 定义 packed 权重 metadata，第一版覆盖每个 block 的 fused QKV、WO、W1/W3、W2。
+- 已新增 `docs/07_weight_assets_and_packing.md` 记录权重资产和 packing 策略。
+- 当前只实现 metadata 和 loader 骨架；真实 SME B-side pack 顺序和 `tools/pack_weights.py` 留到后续 kernel 协议明确后实现。
 
 ## Stage 3：完整集成前的 microbenchmark
 

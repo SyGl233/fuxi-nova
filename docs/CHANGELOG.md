@@ -107,3 +107,40 @@ memory HBM bytes=4194304
 qkv backend=Reference
 dump="dump/rank000/000_stage1_embed_bf16_Vector_1536_opt.bin"
 ```
+
+### 实现 Stage 2 权重资产骨架
+
+新增权重加载和 packed metadata 基础设施：
+
+- `include/fuxi_nova/weight_store.h` 和 `src/weight_store.cpp`：定义 `WeightCatalog`、`WeightStore`、`PackedWeightManifest`。
+- `src/weight_smoke.cpp`：验证默认 9km catalog、核心权重 shape 和 packed manifest 输出。
+- `docs/07_weight_assets_and_packing.md`：记录 canonical 权重目录、packed 权重目录、manifest 字段和第一批 packed 目标。
+
+设计决策：
+
+- 不批量修改现有 `.bin` 权重文件名。
+- FuxiNova 不直接 include 旧 `model_weights_config.hpp`，避免把 oneDNN 依赖带进新实现。
+- canonical bf16 权重仍按 `weights/<filename>` 查找，f32 权重按 `weights_f32/<filename>` 查找。
+- GEMM 优先使用旧项目已有的 `.weight.transposed` 文件作为 canonical source。
+- packed 权重生成新文件，例如 `decoder_layers_0_attn_qkv_weight.smeb2way.pack`，通过 manifest 记录 source 权重和 consumer kernel。
+- 当前只实现 metadata 和 loader 骨架，真实 SME pack 顺序留到后续 kernel 协议明确后实现。
+
+本地验证：
+
+```text
+cmake -S . -B build -DFUXI_NOVA_BUILD_SMOKE=ON
+cmake --build build --target fuxi_nova_weight_smoke -j 4
+./build/fuxi_nova_weight_smoke
+```
+
+smoke 输出确认：
+
+```text
+FuxiNova Stage2 weight smoke ok
+catalog weights=601
+q0 file=decoder_layers_0_attn_wq_weight.bin.transposed bytes=4718592
+w1 transposed file=decoder_layers_0_mlp_w1_weight.bin.transposed bytes=12582912
+upper deconv file=decoder_pred_layer_upper_head_deconv_weight.bin bytes=28753920
+packed specs=120
+blocks=30
+```

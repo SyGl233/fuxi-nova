@@ -87,6 +87,14 @@ kernel_backend.h
 
 这个阶段应该可以在不实现完整模型的情况下编译。
 
+当前实现状态：
+
+- 已完成 `include/fuxi_nova/static_config.h`、`dtype.h`、`layout.h`、`memory_plan.h`、`debug_dump.h`、`kernel_backend.h`。
+- 已完成 `src/memory_plan.cpp` 和 `src/debug_dump.cpp`。
+- 已添加 `CMakeLists.txt` 和 `src/main.cpp` smoke executable。
+- 本地 smoke 编译和运行通过；该验证只覆盖通用 C++ 基础设施，不涉及目标机 SME/KBLAS kernel。
+- 当前 `MemoryTier::HBM` 只作为接口和 metadata 记录，实际分配暂时使用普通 aligned allocation。后续接入目标平台 HBM allocator 时不应改变上层 stage 接口。
+
 ## Stage 2：权重加载和 packing
 
 实现从现有 `fuxi_cpp` 二进制权重加载。

@@ -72,3 +72,38 @@ QKV 路线调整为两阶段：
 
 - v0 correctness：`QKV GEMM -> RoPE -> explicit pack_qkv_attention`，显式计时 pack 成本。
 - v1 optimized：QKV producer 直接写 `QPackedAttention/KPackedAttention/VPackedAttention`，减少 Q/K/V 中间写读。
+
+### 实现 Stage 1 基础设施骨架
+
+新增最小可编译 C++ 工程骨架：
+
+- `CMakeLists.txt`：构建 `fuxi_nova_core` 和可选 smoke executable。
+- `include/fuxi_nova/static_config.h`：集中定义 9km fixed-shape 常量，例如 `batch=1`、`kBlocks=30`、`Hidden=1536`、`Windows=128`。
+- `include/fuxi_nova/dtype.h`：定义 `DType` 和 dtype 字节数/string helper。
+- `include/fuxi_nova/layout.h`：定义 `MemoryTier`、`Layout`、`BufferId`、`TensorView`。
+- `include/fuxi_nova/kernel_backend.h`：定义 `Reference/KBLAS/SME` backend switch。
+- `include/fuxi_nova/memory_plan.h` 和 `src/memory_plan.cpp`：实现静态 memory plan 接口、buffer metadata、DDR/HBM tier 记录和 aligned allocation。
+- `include/fuxi_nova/debug_dump.h` 和 `src/debug_dump.cpp`：实现 rank-aware binary dump 和 `.meta.txt` sidecar。
+- `src/main.cpp`：Stage 1 smoke executable，只分配小 buffer 并验证 dump path。
+
+本阶段不引入 oneDNN，也不引入目标机 SME/KBLAS 依赖。当前 HBM tier 只是接口和 metadata，实际分配先用普通 aligned allocation，后续可替换为目标平台 HBM allocator。
+
+本地验证：
+
+```text
+cmake -S . -B build -DFUXI_NOVA_BUILD_SMOKE=ON
+cmake --build build --target fuxi_nova_smoke -j 4
+./build/fuxi_nova_smoke
+```
+
+smoke 输出确认：
+
+```text
+FuxiNova Stage1 smoke ok
+kBlocks=30
+hidden bytes bf16=245760000
+memory total bytes=4197376
+memory HBM bytes=4194304
+qkv backend=Reference
+dump="dump/rank000/000_stage1_embed_bf16_Vector_1536_opt.bin"
+```

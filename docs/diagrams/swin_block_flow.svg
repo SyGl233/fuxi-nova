@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="980" viewBox="0 0 1600 980">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#334155" />
+    </marker>
+    <style>
+      text { font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .title { font-size: 30px; font-weight: 700; }
+      .subtitle { font-size: 16px; fill: #475569; }
+      .box-title { font-size: 16px; font-weight: 700; }
+      .box-text { font-size: 13px; fill: #334155; }
+      .small { font-size: 12px; fill: #475569; }
+      .arrow { stroke: #334155; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+      .arrow-soft { stroke: #64748b; stroke-width: 2; fill: none; marker-end: url(#arrow); stroke-dasharray: 7 5; }
+      .hbm { fill: #ecfdf5; stroke: #059669; stroke-width: 2; }
+      .compute { fill: #fff7ed; stroke: #ea580c; stroke-width: 2; }
+      .virtual { fill: #f8fafc; stroke: #64748b; stroke-width: 2; stroke-dasharray: 8 5; }
+      .l2 { fill: #fefce8; stroke: #ca8a04; stroke-width: 2; }
+      .warn { fill: #fef2f2; stroke: #dc2626; stroke-width: 2; }
+      .note { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="980" fill="#ffffff" />
+  <text x="40" y="48" class="title">单个 SwinBlock 优化数据流</text>
+  <text x="40" y="78" class="subtitle">该流程重复 30 次；所有 block boundary 均保持 HiddenWindowMajor，避免 window_partition/window_reverse 物化。</text>
+
+  <rect x="40" y="120" width="190" height="100" rx="15" class="hbm" />
+  <text x="60" y="150" class="box-title">X_in</text>
+  <text x="60" y="176" class="box-text">[128,625,1536]</text>
+  <text x="60" y="198" class="box-text">HiddenWindowMajor</text>
+  <text x="60" y="220" class="box-text">BF16 HBM, 234.4 MiB</text>
+
+  <rect x="270" y="120" width="190" height="100" rx="15" class="virtual" />
+  <text x="290" y="150" class="box-title">RMSNorm + scale1</text>
+  <text x="290" y="176" class="box-text">virtual tensor</text>
+  <text x="290" y="198" class="box-text">不完整物化</text>
+  <text x="290" y="220" class="box-text">融合到 QKV A packing</text>
+
+  <rect x="500" y="120" width="190" height="100" rx="15" class="compute" />
+  <text x="520" y="150" class="box-title">QKV + RoPE</text>
+  <text x="520" y="176" class="box-text">v0: GEMM -> RoPE -> pack</text>
+  <text x="520" y="198" class="box-text">v1: producer direct packed</text>
+  <text x="520" y="220" class="box-text">SME/KBLAS fallback</text>
+
+  <rect x="730" y="120" width="205" height="100" rx="15" class="hbm" />
+  <text x="750" y="150" class="box-title">Q / K / V packed</text>
+  <text x="750" y="176" class="box-text">each: [128,24,625,64]</text>
+  <text x="750" y="198" class="box-text">each: 234.4 MiB BF16</text>
+  <text x="750" y="220" class="box-text">total: 703.1 MiB HBM</text>
+
+  <rect x="975" y="120" width="220" height="100" rx="15" class="compute" />
+  <text x="995" y="150" class="box-title">Online Attention</text>
+  <text x="995" y="176" class="box-text">QK tile -> softmax</text>
+  <text x="995" y="198" class="box-text">tile * V -> O tile</text>
+  <text x="995" y="220" class="box-text">不物化 full S/P</text>
+
+  <rect x="1235" y="120" width="150" height="100" rx="15" class="hbm" />
+  <text x="1255" y="150" class="box-title">O_packed</text>
+  <text x="1255" y="176" class="box-text">[128,24,625,64]</text>
+  <text x="1255" y="198" class="box-text">234.4 MiB BF16</text>
+  <text x="1255" y="220" class="box-text">v0 可物化</text>
+
+  <rect x="1425" y="120" width="140" height="100" rx="15" class="compute" />
+  <text x="1445" y="150" class="box-title">WO + gate1</text>
+  <text x="1445" y="176" class="box-text">+ residual X_in</text>
+  <text x="1445" y="198" class="box-text">直接写 X_mid</text>
+
+  <path d="M230 170 L270 170" class="arrow" />
+  <path d="M460 170 L500 170" class="arrow-soft" />
+  <path d="M690 170 L730 170" class="arrow" />
+  <path d="M935 170 L975 170" class="arrow" />
+  <path d="M1195 170 L1235 170" class="arrow-soft" />
+  <path d="M1385 170 L1425 170" class="arrow" />
+
+  <rect x="1425" y="330" width="140" height="100" rx="15" class="hbm" />
+  <text x="1445" y="360" class="box-title">X_mid</text>
+  <text x="1445" y="386" class="box-text">[128,625,1536]</text>
+  <text x="1445" y="408" class="box-text">HiddenWindowMajor</text>
+  <text x="1445" y="430" class="box-text">234.4 MiB HBM</text>
+
+  <rect x="1235" y="330" width="150" height="100" rx="15" class="virtual" />
+  <text x="1255" y="360" class="box-title">RMSNorm + scale2</text>
+  <text x="1255" y="386" class="box-text">virtual tensor</text>
+  <text x="1255" y="408" class="box-text">融合到 FFN A packing</text>
+
+  <rect x="975" y="330" width="220" height="100" rx="15" class="compute" />
+  <text x="995" y="360" class="box-title">W1 / W3 GEMM</text>
+  <text x="995" y="386" class="box-text">输入: X_mid</text>
+  <text x="995" y="408" class="box-text">输出两个 FFN intermediate</text>
+
+  <rect x="730" y="330" width="205" height="100" rx="15" class="hbm" />
+  <text x="750" y="360" class="box-title">FfnW1 / FfnW3</text>
+  <text x="750" y="386" class="box-text">each: [128,625,4096]</text>
+  <text x="750" y="408" class="box-text">each: 625.0 MiB BF16</text>
+  <text x="750" y="430" class="box-text">HBM, 可复用 QKV slot</text>
+
+  <rect x="500" y="330" width="190" height="100" rx="15" class="compute" />
+  <text x="520" y="360" class="box-title">Fast SiLU + Mul</text>
+  <text x="520" y="386" class="box-text">SiLU(FfnW1) * FfnW3</text>
+  <text x="520" y="408" class="box-text">可覆盖 FfnW1</text>
+
+  <rect x="270" y="330" width="190" height="100" rx="15" class="compute" />
+  <text x="290" y="360" class="box-title">W2 + gate2</text>
+  <text x="290" y="386" class="box-text">+ residual X_mid</text>
+  <text x="290" y="408" class="box-text">直接写 X_out</text>
+
+  <rect x="40" y="330" width="190" height="100" rx="15" class="hbm" />
+  <text x="60" y="360" class="box-title">X_out</text>
+  <text x="60" y="386" class="box-text">[128,625,1536]</text>
+  <text x="60" y="408" class="box-text">HiddenWindowMajor</text>
+  <text x="60" y="430" class="box-text">下一 block 输入</text>
+
+  <path d="M1495 220 L1495 330" class="arrow" />
+  <path d="M1425 380 L1385 380" class="arrow" />
+  <path d="M1235 380 L1195 380" class="arrow-soft" />
+  <path d="M975 380 L935 380" class="arrow" />
+  <path d="M730 380 L690 380" class="arrow" />
+  <path d="M500 380 L460 380" class="arrow" />
+  <path d="M270 380 L230 380" class="arrow" />
+
+  <rect x="975" y="530" width="390" height="130" rx="16" class="warn" />
+  <text x="1000" y="562" class="box-title">禁止物化 full S/P</text>
+  <text x="1000" y="592" class="box-text">S/P logical: [128,24,625,625]</text>
+  <text x="1000" y="618" class="box-text">elements: 1,200,000,000</text>
+  <text x="1000" y="644" class="box-text">size: 4577.6 MiB f32，超过单 NUMA 4GB HBM</text>
+  <path d="M1085 530 L1085 220" class="arrow-soft" />
+
+  <rect x="500" y="530" width="390" height="130" rx="16" class="note" />
+  <text x="525" y="562" class="box-title">应避免的完整 hidden 中间结果</text>
+  <text x="525" y="592" class="box-text">XNorm1 / XNorm2: 各 234.4 MiB</text>
+  <text x="525" y="618" class="box-text">AttnOut: 234.4 MiB，如果 WO 可 tile consume 则省</text>
+  <text x="525" y="644" class="box-text">FfnOut: 234.4 MiB，W2 应直接写 X_out</text>
+
+  <rect x="40" y="530" width="390" height="130" rx="16" class="note" />
+  <text x="65" y="562" class="box-title">Packing 路线</text>
+  <text x="65" y="592" class="box-text">v0: producer 写 simple activation，再显式 pack 到 consumer layout。</text>
+  <text x="65" y="618" class="box-text">v1: QKV producer 直接写 QPacked/KPacked/VPacked。</text>
+  <text x="65" y="644" class="box-text">Kernel micro packing 不进入 block boundary layout。</text>
+
+  <rect x="40" y="720" width="710" height="170" rx="18" class="note" />
+  <text x="65" y="754" class="box-title">Shifted block 的处理</text>
+  <text x="65" y="786" class="box-text">奇数 block 不物化 cyclic roll。QKV producer 使用 grid->shifted window index map 读取 X_in。</text>
+  <text x="65" y="814" class="box-text">reference 阶段先写清楚 index map；optimized 阶段为 shifted/unshifted 生成 specialized path。</text>
+  <text x="65" y="842" class="box-text">shifted mask 应是小型规则或小表，不生成 dense attention mask。</text>
+
+  <rect x="820" y="720" width="745" height="170" rx="18" class="note" />
+  <text x="845" y="754" class="box-title">论文可解释点</text>
+  <text x="845" y="786" class="box-text">SME GEMM 的价值不只是替代 KBLAS，而是 producer 直接写 downstream layout。</text>
+  <text x="845" y="814" class="box-text">FuxiNova 的核心优化目标是减少 30 个 block 中重复出现的数据重排和大 buffer 写读。</text>
+  <text x="845" y="842" class="box-text">这比单独优化某个 kernel 更接近全模型数据流优化。</text>
+
+  <rect x="40" y="925" width="1525" height="28" rx="8" fill="#f1f5f9" stroke="#cbd5e1" />
+  <text x="58" y="945" class="small">颜色：绿色=HBM activation/workspace；橙色=compute；灰色虚线=virtual/fused 中间结果；黄色=tile-local L2/register；红色=禁止物化的大 tensor。</text>
+</svg>

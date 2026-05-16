@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="760" viewBox="0 0 1500 760">
+  <defs>
+    <style>
+      text { font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .title { font-size: 30px; font-weight: 700; }
+      .subtitle { font-size: 16px; fill: #475569; }
+      .axis { stroke: #334155; stroke-width: 2; }
+      .grid { stroke: #e2e8f0; stroke-width: 1; }
+      .label { font-size: 14px; fill: #334155; }
+      .bar-text { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .small { font-size: 12px; fill: #475569; }
+      .persistent { fill: #dcfce7; stroke: #16a34a; stroke-width: 2; }
+      .attn { fill: #dbeafe; stroke: #2563eb; stroke-width: 2; }
+      .ffn { fill: #ffedd5; stroke: #ea580c; stroke-width: 2; }
+      .optional { fill: #f8fafc; stroke: #64748b; stroke-width: 2; stroke-dasharray: 8 5; }
+      .note { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect width="1500" height="760" fill="#ffffff" />
+  <text x="40" y="48" class="title">HBM Workspace 生命周期和复用关系</text>
+  <text x="40" y="78" class="subtitle">单 NUMA HBM 约 4GB；Attention workspace 与 FFN workspace 生命周期不重叠，应通过静态 memory plan alias。</text>
+
+  <line x1="260" y1="130" x2="1420" y2="130" class="axis" />
+  <line x1="260" y1="130" x2="260" y2="600" class="axis" />
+
+  <line x1="260" y1="130" x2="260" y2="600" class="grid" />
+  <line x1="520" y1="130" x2="520" y2="600" class="grid" />
+  <line x1="820" y1="130" x2="820" y2="600" class="grid" />
+  <line x1="1120" y1="130" x2="1120" y2="600" class="grid" />
+  <line x1="1420" y1="130" x2="1420" y2="600" class="grid" />
+
+  <text x="300" y="118" class="label">Block start</text>
+  <text x="570" y="118" class="label">Attention</text>
+  <text x="885" y="118" class="label">WO / residual</text>
+  <text x="1175" y="118" class="label">FFN</text>
+  <text x="1368" y="118" class="label">Block end</text>
+
+  <text x="40" y="180" class="label">HiddenPing</text>
+  <rect x="260" y="155" width="1160" height="38" rx="10" class="persistent" />
+  <text x="280" y="180" class="bar-text">234.4 MiB, persistent across all blocks</text>
+
+  <text x="40" y="235" class="label">HiddenPong</text>
+  <rect x="260" y="210" width="1160" height="38" rx="10" class="persistent" />
+  <text x="280" y="235" class="bar-text">234.4 MiB, ping-pong output/input</text>
+
+  <text x="40" y="290" class="label">Slot A</text>
+  <rect x="520" y="265" width="300" height="38" rx="10" class="attn" />
+  <text x="540" y="290" class="bar-text">AttentionQ 234.4 MiB</text>
+  <rect x="1120" y="265" width="300" height="38" rx="10" class="ffn" />
+  <text x="1140" y="290" class="bar-text">FfnW1 / Gated 625.0 MiB</text>
+
+  <text x="40" y="345" class="label">Slot B</text>
+  <rect x="520" y="320" width="300" height="38" rx="10" class="attn" />
+  <text x="540" y="345" class="bar-text">AttentionK 234.4 MiB</text>
+  <rect x="1120" y="320" width="300" height="38" rx="10" class="ffn" />
+  <text x="1140" y="345" class="bar-text">FfnW3 625.0 MiB</text>
+
+  <text x="40" y="400" class="label">Slot C</text>
+  <rect x="520" y="375" width="300" height="38" rx="10" class="attn" />
+  <text x="540" y="400" class="bar-text">AttentionV 234.4 MiB</text>
+  <rect x="1120" y="375" width="300" height="38" rx="10" class="optional" />
+  <text x="1140" y="400" class="bar-text">FFN scratch / pack scratch</text>
+
+  <text x="40" y="455" class="label">Slot D</text>
+  <rect x="820" y="430" width="300" height="38" rx="10" class="attn" />
+  <text x="840" y="455" class="bar-text">O_packed 234.4 MiB, v0 optional</text>
+  <rect x="1120" y="430" width="300" height="38" rx="10" class="optional" />
+  <text x="1140" y="455" class="bar-text">small scratch if O_packed removed</text>
+
+  <text x="40" y="510" class="label">SmallScratch</text>
+  <rect x="260" y="485" width="1160" height="38" rx="10" class="optional" />
+  <text x="280" y="510" class="bar-text">&lt;64 MiB, norm stats / masks / RoPE tables / tile metadata</text>
+
+  <text x="40" y="565" class="label">H0Skip</text>
+  <rect x="260" y="540" width="1160" height="38" rx="10" class="optional" />
+  <text x="280" y="565" class="bar-text">234.4 MiB, DDR by default; HBM optional if capacity allows</text>
+
+  <rect x="40" y="635" width="1380" height="84" rx="18" class="note" />
+  <text x="65" y="668" class="bar-text">复用结论</text>
+  <text x="65" y="696" class="small">HiddenPing/Pong 是常驻 HBM 热 activation；Q/K/V/O 只在 attention 阶段需要；FfnW1/FfnW3 只在 FFN 阶段需要。</text>
+  <text x="65" y="720" class="small">因此 FfnW1/FfnW3 应 alias AttentionQ/AttentionK 等 slot，而不是额外常驻分配。这样静态 HBM plan 可控制在 4GB 内。</text>
+</svg>

@@ -2,9 +2,63 @@
 
 本文档说明 FuxiNova 当前所有 benchmark target 的目的、参数、推荐编译方式和结果解释边界。原则是：每个 bench 只回答一个相对窄的问题，不把 kernel、layout、NUMA、HBM、KBLAS/SME 链接状态混在一起解释。
 
+## 推荐编译入口
+
+目标机上推荐先加载环境，再使用 Nova 自带编译脚本：
+
+```bash
+source kp.sourceme
+scripts/compile.sh
+```
+
+默认行为：
+
+```text
+build dir = build-stage5-block
+target    = block_dump_flow_bench
+SME       = ON
+SVE       = OFF
+KBLAS     = OFF
+NUMA/HBM  = OFF
+FAST_SILU = OFF
+```
+
+这个脚本会显式打开 `FUXI_NOVA_BUILD_BENCH=ON`，并在 CMake 前检查选中的 C++ 编译器是否支持 `-march=armv9-a+sme`。这可以避免两个常见问题：
+
+```text
+1. CMake 选到系统 g++ 或错误 MPI wrapper，导致 unknown value 'armv9-a+sme'。
+2. bench target 没生成，导致 gmake: no rule to make target 'block_dump_flow_bench'。
+```
+
+常用编译命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+scripts/compile.sh attention_dump_flow_bench
+scripts/compile.sh ffn_dump_flow_bench
+scripts/compile.sh block_dump_flow_bench ffn_dump_flow_bench
+FUXI_NOVA_TARGETS=all scripts/compile.sh
+```
+
+如果自动检测到的编译器不对，可以显式指定：
+
+```bash
+FUXI_NOVA_CXX_COMPILER=/root/HPCKit/25.2.0/compiler/gcc/bin/g++ \
+scripts/compile.sh
+```
+
+未来如果要做 MPI/16p 构建，应先确认 `mpicxx` 支持 SME march，再显式启用：
+
+```bash
+mpicxx -march=armv9-a+sme -x c++ -E - < /dev/null >/dev/null
+FUXI_NOVA_USE_MPI_CXX=1 scripts/compile.sh
+```
+
+脚本不做旧 fuxi_cpp 中的 NUMA duplication。当前 Nova 1p bench 不需要该步骤；后续 16p 如果需要共享库隔离，应作为单独阶段重新设计。
+
 ## 总览
 
-当前 `bench/` 下有 9 个可执行 benchmark：
+当前 `bench/` 下有 10 个可执行 benchmark：
 
 ```text
 memory_bandwidth_bench          # 纯内存/NUMA/HBM 诊断
@@ -15,6 +69,7 @@ qkv_projection_flow_bench       # Stage 3.4-B: Hidden -> fused QKV -> attention-
 sme_attention_full_flow_bench   # Stage 3.5-A: SME QKV -> RoPE/pack -> QK/softmax/PV attention core
 attention_dump_flow_bench       # Stage 3.6-A: production dump Attention+Wo 对拍
 ffn_dump_flow_bench             # Stage 4-A: production dump SwiGLU FFN 对拍
+block_dump_flow_bench           # Stage 5-A: production dump SwinBlock 对拍
 qkv_projection_layout_isolation_bench # Stage 3.4-B 诊断：同源码但隔离 KBLAS/SME/OpenMP 链接
 ```
 
@@ -1140,6 +1195,97 @@ done
 - `hbm_w1w3` 是最推荐的候选策略：`W1-as-gated` 和 `W3` 都在 HBM，W2 输出仍留在 DDR，最接近后续 block boundary 设计。
 - `hbm_output` / `hbm_all` 只用于诊断。完整模型里 block output 是否放 HBM 应由全局 memory plan 决定，不建议仅根据 FFN slice 决定。
 - 如果编译时 `FUXI_NOVA_ENABLE_NUMA=OFF`，但运行时选择 `hbm_*`，bench 会直接报错，不会静默回退 DDR。
+
+### 6. Stage 5-A SwinBlock dump bench
+
+Stage 5-A 验证一个完整 `SwinBlock.forward` 的 Nova 实现边界：
+
+```text
+block_input [80000,1536]
+  -> RMSNorm(norm1) * (1 + scale1)
+  -> cyclic shift + window_partition
+  -> SME QKV/RoPE/Attention/Wo
+  -> window_reverse + reverse cyclic shift
+  -> x + gate1 * attention
+  -> RMSNorm(norm2) * (1 + scale2)
+  -> SME SwiGLU_FFN
+  -> x + gate2 * ffn
+  -> compare block_output [80000,1536]
+```
+
+PyTorch dump：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage5_block/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage5_block/py_ref/latest \
+FUXI_NOVA_DUMP=block0.block,block1.block \
+python3 main.py
+```
+
+需要导出的权重包括 attention、FFN 和 block-level RMSNorm：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 \
+  --include attn ffn block \
+  --dtype both
+```
+
+上传到目标机：
+
+```bash
+cd ../fuxi_nova
+tools/upload_stage5_block_assets.sh
+```
+
+目标机编译：
+
+```bash
+cmake -S . -B build-stage5-block \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF \
+  -DFUXI_NOVA_ENABLE_NUMA=OFF \
+  -DFUXI_NOVA_ENABLE_FAST_SILU=OFF
+cmake --build build-stage5-block --target block_dump_flow_bench -j $(nproc)
+```
+
+运行 block0 和 block1：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  block dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  block dump/stage5_block/py_ref/latest . 1 3 1 36 64 scalar
+```
+
+参数：
+
+```text
+block_dump_flow_bench block \
+  [dump_root] [weight_root] [block] [repeat] [warmup] [threads] [m_block] [post]
+
+post = scalar|sve
+```
+
+解释：
+
+- 偶数 block 不做 shift，不使用 attention mask。
+- 奇数 block 执行 `torch.roll(x, shifts=(-12,-12))` 对齐 PyTorch 的 shifted window，再做 window partition。
+- 奇数 block 的 attention mask 只作用于最后一行 window，即纬度方向边界；经度方向自然回绕，不做列方向窗口屏蔽。
+- attention 输出后先 `window_reverse`，再执行反向 `torch.roll(..., shifts=(12,12))`，然后才做 `x + gate1 * attention`。
+- C++ bench 不从 PyTorch dump 读取 `freqs_cos/freqs_sin`，而是按 Nova 常量生成；之前 Stage 3.6 已验证 C++ 频率和 PyTorch dump 对齐。
+- modulation 的 `scale1/gate1/scale2/gate2` 直接从 PyTorch dump 读取，当前先避免把 AdaLN 也纳入误差来源。后续 full block 稳定后，再把 AdaLN 权重和 embed 接进 C++。
 
 ## 当前带宽结论对后续优化的影响
 

@@ -12,6 +12,247 @@
 
 ## 2026-05-17
 
+### 新增 Nova 目标机编译脚本
+
+新增 `scripts/compile.sh`，用于替代旧 `fuxi_cpp/scripts-shy/compile.sh` 的 Nova 编译入口。
+
+设计目标：
+
+1. 默认服务当前 1p Nova bench 开发，不引入旧 fuxi_cpp 中的 NUMA duplication。
+2. 显式构建 bench target，避免 `FUXI_NOVA_BUILD_BENCH=OFF` 导致 `gmake: no rule to make target ...`。
+3. 默认选择 HPCKit g++，并在 CMake 配置前检查编译器是否接受 `-march=armv9-a+sme`，避免 CMake cache 或 MPI wrapper 静默选到不支持 SME 的系统编译器。
+4. 保留后续 16p/MPI 入口，但默认不启用。未来如果需要 MPI wrapper，可用 `FUXI_NOVA_USE_MPI_CXX=1` 显式切换。
+
+默认配置：
+
+```text
+build dir     = build-stage5-block
+target        = block_dump_flow_bench
+SME           = ON
+SVE           = OFF
+KBLAS         = OFF
+NUMA/HBM      = OFF
+FAST_SILU     = OFF
+OpenMP bench  = OFF
+SME OpenMP kernels = OFF
+```
+
+常用命令：
+
+```bash
+source kp.sourceme
+scripts/compile.sh
+
+scripts/compile.sh attention_dump_flow_bench
+scripts/compile.sh block_dump_flow_bench ffn_dump_flow_bench
+FUXI_NOVA_TARGETS=all scripts/compile.sh
+```
+
+重要环境变量：
+
+```text
+FUXI_NOVA_BUILD_DIR
+FUXI_NOVA_TARGETS
+FUXI_NOVA_CXX_COMPILER
+FUXI_NOVA_USE_MPI_CXX
+FUXI_NOVA_ENABLE_SME
+FUXI_NOVA_ENABLE_SVE
+FUXI_NOVA_ENABLE_KBLAS
+FUXI_NOVA_ENABLE_NUMA
+FUXI_NOVA_ENABLE_FAST_SILU
+FUXI_NOVA_CLEAN
+FUXI_NOVA_CMAKE_EXTRA_ARGS
+```
+
+本地验证：
+
+```text
+bash -n fuxi_nova/scripts/compile.sh
+FUXI_NOVA_ENABLE_SME=OFF FUXI_NOVA_BUILD_DIR=build-compile-script-local fuxi_nova/scripts/compile.sh block_dump_flow_bench
+```
+
+验证结果：
+
+- shell 语法检查通过。
+- 本地非 SME `block_dump_flow_bench` 编译通过。
+
+### 分析 Stage 5-A v1：SwinBlock dump bench 正确性通过，reorder 计入口径需区分
+
+已读取 `logs_nova/stage5-a/v1.log`。本轮验证 block0 与 block1 的完整 `SwinBlock.forward` 边界：
+
+```text
+block_input
+  -> RMSNorm/scale1
+  -> TokenMajor -> WindowMajor, odd block includes cyclic shift
+  -> SME Attention + Wo
+  -> WindowMajor -> TokenMajor, odd block includes reverse shift
+  -> gate1 residual
+  -> RMSNorm/scale2
+  -> SME FFN
+  -> gate2 residual
+  -> compare block_output
+```
+
+正确性结果：
+
+```text
+block0_nonshifted:
+  block_output_vs_py rmse/ref_std = 0.291194%
+  mean_abs = 0.001351
+  rmse     = 0.004067
+  p99_abs  = 0.017801
+  nonfinite = 0
+
+block1_shifted:
+  block_output_vs_py rmse/ref_std = 0.313574%
+  mean_abs = 0.001975
+  rmse     = 0.005424
+  p99_abs  = 0.022566
+  nonfinite = 0
+```
+
+性能分项：
+
+```text
+block0_nonshifted:
+  norm1_rms_scale          9.180 ms
+  token_to_windows_shift   4.585 ms
+  attn_total             701.580 ms
+  windows_to_token_unshift 4.300 ms
+  residual1_gate           5.531 ms
+  norm2_rms_scale          9.102 ms
+  ffn_total              676.384 ms
+  residual2_gate           5.415 ms
+  block_total_wall      1421.428 ms
+
+block1_shifted:
+  norm1_rms_scale          9.290 ms
+  token_to_windows_shift   4.523 ms
+  attn_total            1149.804 ms
+  windows_to_token_unshift 4.281 ms
+  residual1_gate           5.523 ms
+  norm2_rms_scale          9.225 ms
+  ffn_total              685.997 ms
+  residual2_gate           5.488 ms
+  block_total_wall      1879.729 ms
+```
+
+结论：
+
+1. Stage 5-A 的 block-level 正确性健康。block0/block1 都没有 nonfinite，`rmse/ref_std` 约 `0.29%~0.31%`，符合当前 bf16/SME 路径预期。
+2. 当前 `block_total_wall` 明确包含 `TokenMajor -> WindowMajor` 和 `WindowMajor -> TokenMajor` 两次转换。对应日志项是：
+   - `token_to_windows_shift`
+   - `windows_to_token_unshift`
+3. 这两项在当前对拍 bench 中主要是为了适配 PyTorch dump 的 block 边界。PyTorch 的 `SwinBlock.forward` 输入/输出是 token-major `[80000,1536]`，而 Nova Attention 内部需要 window-major `[128,625,1536]`。
+4. 如果后续 Nova canonical hidden layout 设为 window-major，那么偶数 block 的 `token_to_windows_shift` 不应作为最终生产热路径的一部分；它只是 Stage 5-A 为了从 PyTorch token-major dump 进入 Nova attention layout 做的对拍适配。
+5. 奇数 block 仍然需要 shift 语义，但不一定要做完整 token-major 中间态。最终生产路径应实现为 `window-major -> shifted-window-major` 的 permutation，或者在 attention window gather 阶段直接按 shifted 坐标读取。这样可以避免 `WindowMajor -> TokenMajor -> WindowMajor` 的往返。
+6. 当前两次 layout 转换约 `8.8ms/block`，相对 block 总耗时占比不大，但 30 个 block 累积约 `260ms` 量级；更重要的是它代表一种应避免扩散的 layout 边界。如果全模型都坚持 window-major canonical，可以降低未来模块间 reorder 风险。
+
+阶段性决策：
+
+1. Stage 5-A 继续作为 correctness bench 保留 token-major dump 边界，不修改。
+2. 后续 production path 应把 hidden canonical layout 定为 window-major，并把 Stage 5-A 中的 token/window 转换标注为 dump adapter，不纳入最终生产路径口径。
+3. 下一步如果继续推进 block-level production，应新增一个 window-major block bench：输入先离线/一次性从 PyTorch dump 转成 window-major，block 内部保持 window-major；偶数块不做 token reorder，奇数块只做 shifted window permutation。
+
+### 实现 Stage 5-A：SwinBlock production dump bench
+
+新增一个完整 `SwinBlock.forward` 级别的 production dump bench，用于把 Stage 3.6 Attention 和 Stage 4-A/4-B FFN 串到同一个 block 边界中验证：
+
+```text
+block_input [80000,1536]
+  -> RMSNorm(norm1) * (1 + scale1)
+  -> cyclic shift + window_partition
+  -> SME QKV/RoPE/Attention/Wo
+  -> window_reverse + reverse cyclic shift
+  -> x + gate1 * attention
+  -> RMSNorm(norm2) * (1 + scale2)
+  -> SME SwiGLU_FFN
+  -> x + gate2 * ffn
+  -> compare block_output [80000,1536]
+```
+
+修改 `fuxi_py/model.py`：
+
+- 新增 `NovaDumpManager.wants_block_full(block_index)`。
+- 支持 selector：
+  - `block`
+  - `block0.block`
+  - `block00.block`
+- 在 `SwinBlock.forward` 边界 dump：
+  - `200+10*block`: `blockXX_block_input_f32_BlockTokenMajor_80000x1536.bin`
+  - `201+10*block`: `blockXX_block_modulation_f32_BlockModulation_4x1536.bin`
+  - `202+10*block`: `blockXX_block_output_f32_BlockTokenMajor_80000x1536.bin`
+- modulation dump 的 4 行顺序固定为：
+  - `scale1`
+  - `gate1`
+  - `scale2`
+  - `gate2`
+
+修改 `tools/export_attn_weights.py`：
+
+- `--include` 新增 `block`。
+- `--include block` 导出：
+  - `decoder_layers_${block}_norm1_weight.bin`
+  - `decoder_layers_${block}_norm2_weight.bin`
+- 推荐 Stage 5-A 使用：
+
+```bash
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 \
+  --include attn ffn block \
+  --dtype both
+```
+
+修改 `bench/sme_attention_full_flow_bench.cpp`：
+
+- 新增 `block_dump` / `block` mode。
+- 新增 CMake target：
+
+```text
+block_dump_flow_bench
+```
+
+运行方式：
+
+```bash
+./build-stage5-block/block_dump_flow_bench \
+  block dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+```
+
+Stage 5-A shift 语义：
+
+- 偶数 block：不 shift，不使用 mask。
+- 奇数 block：先执行等价于 PyTorch `torch.roll(x, shifts=(-12,-12), dims=(H,W))` 的 cyclic shift，再做 window partition。
+- 奇数 block attention mask 只作用于最后一行 latitude windows；longitude 方向自然回绕，不做列方向窗口 mask。
+- attention 输出后先 window reverse，再执行反向 cyclic shift，等价于 PyTorch `torch.roll(..., shifts=(12,12), dims=(H,W))`。
+
+当前 Stage 5-A 有意保留的边界：
+
+- AdaLN 本身暂不在 C++ 中计算，`scale1/gate1/scale2/gate2` 从 PyTorch dump 读取。这可以先隔离验证 block 数据流、shift、attention、FFN、residual。
+- HBM 暂不启用，避免把 correctness/debug 和 memory-tier policy 混在一起。
+- Fast-SiLU 默认关闭，沿用 Stage 4-B 结论。
+
+新增上传脚本：
+
+- `tools/upload_stage5_block_assets.sh`
+
+本地验证：
+
+```text
+cmake -S fuxi_nova -B fuxi_nova/build-stage5-local ...
+cmake --build fuxi_nova/build-stage5-local --target block_dump_flow_bench
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_nova_pycache python3 -m py_compile ...
+./fuxi_nova/build-stage5-local/block_dump_flow_bench block dump/missing . 0 1 0 1 64 scalar
+```
+
+结果：
+
+- 本地非 SME 编译通过。
+- Python dump/export 脚本语法检查通过。
+- 非 SME smoke run 能正确打印 Stage 5-A banner 并在 SME=OFF 时提前退出。
+
 ### 分析 Stage 4-B v1：FFN HBM / Fast-SiLU ablation 收益有限
 
 已读取 `logs_nova/stage4-b/v1.log`。本轮只覆盖 block0，构建配置为：

@@ -1,3 +1,4 @@
+#include "fuxi_nova/activation.h"
 #include "fuxi_nova/static_config.h"
 
 #ifndef FUXI_NOVA_ENABLE_SVE
@@ -47,11 +48,15 @@ using Clock = std::chrono::steady_clock;
 #endif
 
 constexpr int kWindowsTotal = fuxi_nova::StaticConfig::kWindows;
+constexpr int kGridH = fuxi_nova::StaticConfig::kGridH;
+constexpr int kGridW = fuxi_nova::StaticConfig::kGridW;
 constexpr int kWindowGridH = fuxi_nova::StaticConfig::kWindowGridH;
 constexpr int kWindowGridW = fuxi_nova::StaticConfig::kWindowGridW;
+constexpr int kTokens = fuxi_nova::StaticConfig::kTokens;
 constexpr int kValidTokens = fuxi_nova::StaticConfig::kWindowTokens;
 constexpr int kPaddedTokens = fuxi_nova::StaticConfig::kWindowTokensPadded;
 constexpr int kHidden = fuxi_nova::StaticConfig::kHidden;
+constexpr int kFfnHidden = fuxi_nova::StaticConfig::kFfnHidden;
 constexpr int kHeads = fuxi_nova::StaticConfig::kHeads;
 constexpr int kHeadDim = fuxi_nova::StaticConfig::kHeadDim;
 constexpr int kHalfDim = kHeadDim / 2;
@@ -84,11 +89,11 @@ struct ProjectionScratch {
     std::vector<std::uint16_t*> ptrs;
     std::vector<float> thread_sinks;
 
-    ProjectionScratch(int threads, int m_block) {
+    ProjectionScratch(int threads, int m_block, int max_k = kHidden) {
         raw.resize(static_cast<std::size_t>(threads), nullptr);
         ptrs.resize(static_cast<std::size_t>(threads), nullptr);
         thread_sinks.resize(static_cast<std::size_t>(threads), 0.0f);
-        const std::size_t bytes = static_cast<std::size_t>(m_block) * kHidden * sizeof(std::uint16_t);
+        const std::size_t bytes = static_cast<std::size_t>(m_block) * max_k * sizeof(std::uint16_t);
         for (int tid = 0; tid < threads; ++tid) {
             if (posix_memalign(&raw[static_cast<std::size_t>(tid)], 64, bytes) != 0) {
                 std::abort();
@@ -158,6 +163,26 @@ struct PipelineTimings {
     double rope_pack_ms = 0.0;
     AttentionTimings attention;
     WoTimings wo;
+    double total_ms = 0.0;
+};
+
+struct FfnTimings {
+    double w1_ms = 0.0;
+    double w3_ms = 0.0;
+    double gate_ms = 0.0;
+    double w2_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+struct BlockTimings {
+    double norm1_ms = 0.0;
+    double token_to_windows_ms = 0.0;
+    PipelineTimings attention;
+    double windows_to_token_ms = 0.0;
+    double residual1_ms = 0.0;
+    double norm2_ms = 0.0;
+    FfnTimings ffn;
+    double residual2_ms = 0.0;
     double total_ms = 0.0;
 };
 
@@ -492,6 +517,33 @@ std::filesystem::path dump_output_path(const std::filesystem::path& dump_root, i
     return dump_root / name.str();
 }
 
+std::filesystem::path dump_block_input_path(const std::filesystem::path& dump_root, int block) {
+    const int seq = 200 + block * 10;
+    std::ostringstream name;
+    name << std::setw(3) << std::setfill('0') << seq
+         << "_" << block_file_prefix(block)
+         << "_block_input_f32_BlockTokenMajor_80000x1536.bin";
+    return dump_root / name.str();
+}
+
+std::filesystem::path dump_block_modulation_path(const std::filesystem::path& dump_root, int block) {
+    const int seq = 201 + block * 10;
+    std::ostringstream name;
+    name << std::setw(3) << std::setfill('0') << seq
+         << "_" << block_file_prefix(block)
+         << "_block_modulation_f32_BlockModulation_4x1536.bin";
+    return dump_root / name.str();
+}
+
+std::filesystem::path dump_block_output_path(const std::filesystem::path& dump_root, int block) {
+    const int seq = 202 + block * 10;
+    std::ostringstream name;
+    name << std::setw(3) << std::setfill('0') << seq
+         << "_" << block_file_prefix(block)
+         << "_block_output_f32_BlockTokenMajor_80000x1536.bin";
+    return dump_root / name.str();
+}
+
 std::filesystem::path dump_freq_path(const std::filesystem::path& dump_root, const char* kind) {
     const int seq = std::string(kind) == "cos" ? 10 : 11;
     std::ostringstream name;
@@ -516,6 +568,14 @@ std::filesystem::path resolve_weight_file(
 
 std::string attention_weight_filename(int block, const char* name) {
     return "decoder_layers_" + std::to_string(block) + "_attn_" + name + "_weight.bin.transposed";
+}
+
+std::string ffn_weight_filename(int block, const char* name) {
+    return "decoder_layers_" + std::to_string(block) + "_mlp_" + name + "_weight.bin.transposed";
+}
+
+std::string norm_weight_filename(int block, const char* name) {
+    return "decoder_layers_" + std::to_string(block) + "_" + name + "_weight.bin";
 }
 
 void f32_to_bf16_vector(
@@ -584,6 +644,24 @@ std::vector<std::uint16_t> load_wo_weight_transposed(
         weight_root,
         attention_weight_filename(block, "wo"),
         static_cast<std::size_t>(kHidden) * kHidden);
+}
+
+std::vector<std::uint16_t> load_ffn_weight_transposed(
+    const std::filesystem::path& weight_root,
+    int block,
+    const char* name) {
+    const std::size_t expected_count =
+        (std::string(name) == "w2")
+            ? static_cast<std::size_t>(kFfnHidden) * kHidden
+            : static_cast<std::size_t>(kHidden) * kFfnHidden;
+    return load_bf16_weight(weight_root, ffn_weight_filename(block, name), expected_count);
+}
+
+std::vector<std::uint16_t> load_norm_weight(
+    const std::filesystem::path& weight_root,
+    int block,
+    const char* name) {
+    return load_bf16_weight(weight_root, norm_weight_filename(block, name), kHidden);
 }
 
 std::vector<float> load_f32_weight_optional(
@@ -1288,6 +1366,368 @@ PipelineTimings run_sme_full_flow(
     for (float value : projection_scratch.thread_sinks) {
         g_benchmark_sink += value;
     }
+    return total;
+}
+
+double run_rmsnorm_scale(
+    const std::vector<std::uint16_t>& input,
+    const std::vector<std::uint16_t>& norm_weight,
+    const float* scale,
+    std::vector<std::uint16_t>& output,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    team.run(kTokens, [&](int row_begin, int row_end) {
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint16_t* src = input.data() + static_cast<std::size_t>(row) * kHidden;
+            std::uint16_t* dst = output.data() + static_cast<std::size_t>(row) * kHidden;
+            double sum_sq = 0.0;
+            for (int col = 0; col < kHidden; ++col) {
+                const float value = bf16_to_f32(src[col]);
+                sum_sq += static_cast<double>(value) * static_cast<double>(value);
+            }
+            const float inv_rms =
+                1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(kHidden)) + 1.0e-6f);
+            for (int col = 0; col < kHidden; ++col) {
+                const float value =
+                    bf16_to_f32(src[col]) * inv_rms * bf16_to_f32(norm_weight[col]) * (1.0f + scale[col]);
+                dst[col] = f32_to_bf16(value);
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+double run_token_to_attention_windows(
+    const std::vector<std::uint16_t>& token_major,
+    std::vector<std::uint16_t>& windows,
+    bool shifted,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    const int shift_h = fuxi_nova::StaticConfig::kWindowH / 2;
+    const int shift_w = fuxi_nova::StaticConfig::kWindowW / 2;
+    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
+        for (int window = window_begin; window < window_end; ++window) {
+            const int window_h = window / kWindowGridW;
+            const int window_w = window % kWindowGridW;
+            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
+                const int shifted_h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
+                const int src_h = shifted ? (shifted_h + shift_h) % kGridH : shifted_h;
+                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
+                    const int shifted_w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
+                    const int src_w = shifted ? (shifted_w + shift_w) % kGridW : shifted_w;
+                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
+                    const std::uint16_t* src =
+                        token_major.data() + (static_cast<std::size_t>(src_h) * kGridW + src_w) * kHidden;
+                    std::uint16_t* dst =
+                        windows.data() + (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden;
+                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t));
+                }
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+double run_attention_windows_to_token(
+    const std::vector<std::uint16_t>& windows,
+    std::vector<std::uint16_t>& token_major,
+    bool shifted,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    const int shift_h = fuxi_nova::StaticConfig::kWindowH / 2;
+    const int shift_w = fuxi_nova::StaticConfig::kWindowW / 2;
+    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
+        for (int window = window_begin; window < window_end; ++window) {
+            const int window_h = window / kWindowGridW;
+            const int window_w = window % kWindowGridW;
+            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
+                const int shifted_h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
+                const int dst_h = shifted ? (shifted_h + shift_h) % kGridH : shifted_h;
+                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
+                    const int shifted_w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
+                    const int dst_w = shifted ? (shifted_w + shift_w) % kGridW : shifted_w;
+                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
+                    const std::uint16_t* src =
+                        windows.data() + (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden;
+                    std::uint16_t* dst =
+                        token_major.data() + (static_cast<std::size_t>(dst_h) * kGridW + dst_w) * kHidden;
+                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t));
+                }
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+double run_residual_gate(
+    const std::vector<std::uint16_t>& residual,
+    const std::vector<std::uint16_t>& branch,
+    const float* gate,
+    std::vector<std::uint16_t>& output,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    team.run(kTokens, [&](int row_begin, int row_end) {
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint16_t* residual_row = residual.data() + static_cast<std::size_t>(row) * kHidden;
+            const std::uint16_t* branch_row = branch.data() + static_cast<std::size_t>(row) * kHidden;
+            std::uint16_t* dst = output.data() + static_cast<std::size_t>(row) * kHidden;
+            for (int col = 0; col < kHidden; ++col) {
+                const float value = bf16_to_f32(residual_row[col]) + gate[col] * bf16_to_f32(branch_row[col]);
+                dst[col] = f32_to_bf16(value);
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+double run_silu_gate_inplace(
+    std::uint16_t* w1_gate,
+    const std::uint16_t* w3,
+    std::size_t count,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    const int chunks = std::max(1, team.size() * 16);
+    team.run(chunks, [&](int chunk_begin, int chunk_end) {
+        for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+            const std::size_t start = (count * static_cast<std::size_t>(chunk)) / static_cast<std::size_t>(chunks);
+            const std::size_t finish = (count * static_cast<std::size_t>(chunk + 1)) / static_cast<std::size_t>(chunks);
+            for (std::size_t i = start; i < finish; ++i) {
+                const float lhs = bf16_to_f32(w1_gate[i]);
+                const float rhs = bf16_to_f32(w3[i]);
+                w1_gate[i] = f32_to_bf16(fuxi_nova::silu_selected(lhs) * rhs);
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+FfnTimings run_sme_ffn_token_flow(
+    const std::vector<std::uint16_t>& input,
+    const std::vector<std::uint16_t>& w1_packed,
+    const std::vector<std::uint16_t>& w3_packed,
+    const std::vector<std::uint16_t>& w2_packed,
+    std::vector<std::uint16_t>& w1_gate,
+    std::vector<std::uint16_t>& w3_out,
+    std::vector<std::uint16_t>& output,
+    int m_block,
+    ThreadTeam& team,
+    ProjectionScratch& scratch) {
+    FfnTimings timings;
+    const int m_blocks = kTokens / m_block;
+    const auto total_begin = Clock::now();
+
+    const auto w1_begin = Clock::now();
+    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
+            block_begin * m_block,
+            block_end * m_block,
+            m_block,
+            kFfnHidden,
+            kHidden,
+            input.data(),
+            kHidden,
+            w1_packed.data(),
+            w1_gate.data(),
+            kFfnHidden,
+            scratch.ptrs[static_cast<std::size_t>(tid)]);
+    });
+    const auto w1_end = Clock::now();
+
+    const auto w3_begin = Clock::now();
+    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
+            block_begin * m_block,
+            block_end * m_block,
+            m_block,
+            kFfnHidden,
+            kHidden,
+            input.data(),
+            kHidden,
+            w3_packed.data(),
+            w3_out.data(),
+            kFfnHidden,
+            scratch.ptrs[static_cast<std::size_t>(tid)]);
+    });
+    const auto w3_end = Clock::now();
+
+    const double gate_ms = run_silu_gate_inplace(w1_gate.data(), w3_out.data(), w1_gate.size(), team);
+
+    const auto w2_begin = Clock::now();
+    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
+            block_begin * m_block,
+            block_end * m_block,
+            m_block,
+            kHidden,
+            kFfnHidden,
+            w1_gate.data(),
+            kFfnHidden,
+            w2_packed.data(),
+            output.data(),
+            kHidden,
+            scratch.ptrs[static_cast<std::size_t>(tid)]);
+    });
+    const auto w2_end = Clock::now();
+
+    timings.w1_ms = elapsed_ms(w1_begin, w1_end);
+    timings.w3_ms = elapsed_ms(w3_begin, w3_end);
+    timings.gate_ms = gate_ms;
+    timings.w2_ms = elapsed_ms(w2_begin, w2_end);
+    timings.total_ms = elapsed_ms(total_begin, w2_end);
+    return timings;
+}
+
+void accumulate_pipeline(BlockTimings& total, const PipelineTimings& value) {
+    total.attention.projection_pack_only_ms += value.projection_pack_only_ms;
+    total.attention.projection_ms += value.projection_ms;
+    total.attention.rope_pack_ms += value.rope_pack_ms;
+    total.attention.attention.input_pack_thread_avg_ms += value.attention.input_pack_thread_avg_ms;
+    total.attention.attention.qk_thread_avg_ms += value.attention.qk_thread_avg_ms;
+    total.attention.attention.softmax_thread_avg_ms += value.attention.softmax_thread_avg_ms;
+    total.attention.attention.p_pack_thread_avg_ms += value.attention.p_pack_thread_avg_ms;
+    total.attention.attention.pv_thread_avg_ms += value.attention.pv_thread_avg_ms;
+    total.attention.attention.worker_thread_avg_total_ms += value.attention.worker_thread_avg_total_ms;
+    total.attention.attention.wall_ms += value.attention.wall_ms;
+    total.attention.wo.input_layout_ms += value.wo.input_layout_ms;
+    total.attention.wo.projection_ms += value.wo.projection_ms;
+    total.attention.wo.total_ms += value.wo.total_ms;
+    total.attention.total_ms += value.total_ms;
+}
+
+void scale_pipeline(PipelineTimings& value, double factor) {
+    value.projection_pack_only_ms *= factor;
+    value.projection_ms *= factor;
+    value.rope_pack_ms *= factor;
+    value.attention.input_pack_thread_avg_ms *= factor;
+    value.attention.qk_thread_avg_ms *= factor;
+    value.attention.softmax_thread_avg_ms *= factor;
+    value.attention.p_pack_thread_avg_ms *= factor;
+    value.attention.pv_thread_avg_ms *= factor;
+    value.attention.worker_thread_avg_total_ms *= factor;
+    value.attention.wall_ms *= factor;
+    value.wo.input_layout_ms *= factor;
+    value.wo.projection_ms *= factor;
+    value.wo.total_ms *= factor;
+    value.total_ms *= factor;
+}
+
+void accumulate_ffn(FfnTimings& total, const FfnTimings& value) {
+    total.w1_ms += value.w1_ms;
+    total.w3_ms += value.w3_ms;
+    total.gate_ms += value.gate_ms;
+    total.w2_ms += value.w2_ms;
+    total.total_ms += value.total_ms;
+}
+
+void scale_ffn(FfnTimings& value, double factor) {
+    value.w1_ms *= factor;
+    value.w3_ms *= factor;
+    value.gate_ms *= factor;
+    value.w2_ms *= factor;
+    value.total_ms *= factor;
+}
+
+BlockTimings run_sme_block_flow(
+    const std::vector<std::uint16_t>& block_input,
+    const float* scale1,
+    const float* gate1,
+    const float* scale2,
+    const float* gate2,
+    const std::vector<std::uint16_t>& norm1_weight,
+    const std::vector<std::uint16_t>& norm2_weight,
+    const std::vector<std::uint16_t>& qkv_weight_packed,
+    const std::vector<std::uint16_t>& wo_weight_packed,
+    const std::vector<std::uint16_t>& w1_packed,
+    const std::vector<std::uint16_t>& w3_packed,
+    const std::vector<std::uint16_t>& w2_packed,
+    const std::vector<float>& cos_values,
+    const std::vector<float>& sin_values,
+    const std::vector<float>& shifted_last_row_mask,
+    bool shifted,
+    int repeat,
+    int m_block,
+    ThreadTeam& team,
+    ProjectionScratch& projection_scratch,
+    std::vector<PostprocessScratch>& post_scratch,
+    std::vector<AttentionScratch>& attention_scratch,
+    PostprocessKernel post_kernel,
+    std::vector<std::uint16_t>& norm1_out,
+    std::vector<std::uint16_t>& attn_windows_input,
+    std::vector<std::uint16_t>& fused,
+    PackedQkv& packed,
+    std::vector<std::uint16_t>& attn_packed_output,
+    std::vector<std::uint16_t>& wo_input,
+    std::vector<std::uint16_t>& attn_windows_output,
+    std::vector<std::uint16_t>& attn_token_output,
+    std::vector<std::uint16_t>& after_attn,
+    std::vector<std::uint16_t>& norm2_out,
+    std::vector<std::uint16_t>& w1_gate,
+    std::vector<std::uint16_t>& w3_out,
+    std::vector<std::uint16_t>& ffn_output,
+    std::vector<std::uint16_t>& block_output) {
+    BlockTimings total;
+    const int m = kTokens;
+    for (int i = 0; i < repeat; ++i) {
+        const auto total_begin = Clock::now();
+        total.norm1_ms += run_rmsnorm_scale(block_input, norm1_weight, scale1, norm1_out, team);
+        total.token_to_windows_ms += run_token_to_attention_windows(norm1_out, attn_windows_input, shifted, team);
+
+        const PipelineTimings attention = run_sme_full_flow(
+            m,
+            m_block,
+            attn_windows_input,
+            qkv_weight_packed,
+            fused,
+            packed,
+            attn_packed_output,
+            true,
+            wo_weight_packed,
+            wo_input,
+            attn_windows_output,
+            cos_values,
+            sin_values,
+            shifted_last_row_mask,
+            shifted,
+            kWindowsTotal,
+            team,
+            projection_scratch,
+            post_scratch,
+            attention_scratch,
+            post_kernel,
+            1);
+        accumulate_pipeline(total, attention);
+
+        total.windows_to_token_ms += run_attention_windows_to_token(attn_windows_output, attn_token_output, shifted, team);
+        total.residual1_ms += run_residual_gate(block_input, attn_token_output, gate1, after_attn, team);
+        total.norm2_ms += run_rmsnorm_scale(after_attn, norm2_weight, scale2, norm2_out, team);
+
+        const FfnTimings ffn = run_sme_ffn_token_flow(
+            norm2_out,
+            w1_packed,
+            w3_packed,
+            w2_packed,
+            w1_gate,
+            w3_out,
+            ffn_output,
+            m_block,
+            team,
+            projection_scratch);
+        accumulate_ffn(total.ffn, ffn);
+
+        total.residual2_ms += run_residual_gate(after_attn, ffn_output, gate2, block_output, team);
+        total.total_ms += elapsed_ms(total_begin, Clock::now());
+    }
+
+    const double inv = 1.0 / static_cast<double>(repeat);
+    total.norm1_ms *= inv;
+    total.token_to_windows_ms *= inv;
+    scale_pipeline(total.attention, inv);
+    total.windows_to_token_ms *= inv;
+    total.residual1_ms *= inv;
+    total.norm2_ms *= inv;
+    scale_ffn(total.ffn, inv);
+    total.residual2_ms *= inv;
+    total.total_ms *= inv;
     return total;
 }
 #endif
@@ -2078,6 +2518,49 @@ void print_variant(
               << "\n";
 }
 
+void print_block_variant(const std::string& name, const BlockTimings& timing, int threads) {
+    const double qkv_flops = 2.0 * static_cast<double>(kTokens) * kHidden * kQkvDim;
+    const double wo_flops = 2.0 * static_cast<double>(kTokens) * kHidden * kHidden;
+    const double ffn_w13_flops = 2.0 * static_cast<double>(kTokens) * kHidden * kFfnHidden;
+    const double ffn_w2_flops = 2.0 * static_cast<double>(kTokens) * kFfnHidden * kHidden;
+
+    std::cout << "\nVariant " << name << ":\n";
+    print_timing_line("norm1_rms_scale", timing.norm1_ms);
+    print_timing_line("token_to_windows_shift", timing.token_to_windows_ms);
+    print_timing_line("attn_qkv_projection", timing.attention.projection_ms);
+    std::cout << "  attn_qkv_projection_TF/s         " << std::fixed << std::setprecision(6)
+              << qkv_flops / (timing.attention.projection_ms * 1.0e9) << "\n";
+    print_timing_line("attn_direct_rope_pack", timing.attention.rope_pack_ms);
+    print_timing_line("attn_core_wall", timing.attention.attention.wall_ms);
+    print_timing_line("attn_softmax_thread_avg", timing.attention.attention.softmax_thread_avg_ms);
+    print_timing_line("attn_wo_input_layout", timing.attention.wo.input_layout_ms);
+    print_timing_line("attn_wo_projection", timing.attention.wo.projection_ms);
+    std::cout << "  attn_wo_projection_TF/s          "
+              << wo_flops / (timing.attention.wo.projection_ms * 1.0e9) << "\n";
+    print_timing_line("attn_total", timing.attention.total_ms);
+    print_timing_line("windows_to_token_unshift", timing.windows_to_token_ms);
+    print_timing_line("residual1_gate", timing.residual1_ms);
+    print_timing_line("norm2_rms_scale", timing.norm2_ms);
+    print_timing_line("ffn_w1_projection", timing.ffn.w1_ms);
+    std::cout << "  ffn_w1_projection_TF/s           "
+              << ffn_w13_flops / (timing.ffn.w1_ms * 1.0e9) << "\n";
+    print_timing_line("ffn_w3_projection", timing.ffn.w3_ms);
+    std::cout << "  ffn_w3_projection_TF/s           "
+              << ffn_w13_flops / (timing.ffn.w3_ms * 1.0e9) << "\n";
+    print_timing_line("ffn_silu_gate", timing.ffn.gate_ms);
+    print_timing_line("ffn_w2_projection", timing.ffn.w2_ms);
+    std::cout << "  ffn_w2_projection_TF/s           "
+              << ffn_w2_flops / (timing.ffn.w2_ms * 1.0e9) << "\n";
+    print_timing_line("ffn_total", timing.ffn.total_ms);
+    print_timing_line("residual2_gate", timing.residual2_ms);
+    print_timing_line("block_total_wall", timing.total_ms);
+    std::cout << "  threads=" << threads
+              << " total_gemm_TF/s_est="
+              << (qkv_flops + wo_flops + ffn_w13_flops * 2.0 + ffn_w2_flops) /
+                     (timing.total_ms * 1.0e9)
+              << "\n";
+}
+
 const char* postprocess_kernel_name(PostprocessKernel kernel) {
     return kernel == PostprocessKernel::Sve ? "sve" : "scalar";
 }
@@ -2403,9 +2886,321 @@ int run_dump_mode(int argc, char** argv) {
 #endif
 }
 
+int run_block_dump_mode(int argc, char** argv) {
+    std::filesystem::path dump_root = "dump/stage5_block/py_ref/latest/rank000";
+    if (argc > 2) {
+        dump_root = argv[2];
+    }
+    std::filesystem::path weight_root = ".";
+    if (argc > 3) {
+        weight_root = argv[3];
+    }
+    int block = 0;
+    if (argc > 4) {
+        block = std::max(0, std::atoi(argv[4]));
+    }
+    int repeat = 3;
+    if (argc > 5) {
+        repeat = std::max(1, std::atoi(argv[5]));
+    }
+    int warmup = 1;
+    if (argc > 6) {
+        warmup = std::max(0, std::atoi(argv[6]));
+    }
+    int threads = 36;
+    if (argc > 7) {
+        threads = std::max(1, std::atoi(argv[7]));
+    }
+    int m_block = 64;
+    if (argc > 8) {
+        m_block = std::max(64, std::atoi(argv[8]));
+    }
+
+    PostprocessKernel post_kernel =
+#if FUXI_NOVA_ENABLE_SVE
+        PostprocessKernel::Sve;
+#else
+        PostprocessKernel::Scalar;
+#endif
+    if (argc > 9 && !parse_post_mode(argv[9], post_kernel)) {
+        std::cout << "Invalid post mode='" << argv[9] << "'. Expected scalar or sve.\n";
+        return 1;
+    }
+    if (post_kernel == PostprocessKernel::Sve && !FUXI_NOVA_ENABLE_SVE) {
+        std::cout << "Invalid post mode='sve': rebuild with -DFUXI_NOVA_ENABLE_SVE=ON.\n";
+        return 1;
+    }
+
+    const bool shifted = (block % 2) == 1;
+    const int m = kTokens;
+    const int slices = kWindowsTotal * kHeads;
+    threads = std::min(threads, std::max(1, std::max(m / m_block, slices)));
+
+    std::cout << "FuxiNova Stage5-A production dump SwinBlock bench\n";
+    std::cout << "pipeline: block_input -> RMSNorm/scale1 -> shift+window -> SME Attention+Wo -> window_reverse+unshift -> gate1 residual -> RMSNorm/scale2 -> SME FFN -> gate2 residual -> compare block_output\n";
+    std::cout << "scope: one SwinBlock.forward; no HBM; modulation vectors are dumped from PyTorch; QKV/Attention/FFN use Nova SME paths\n";
+    std::cout << "dump_root=" << dump_root << " weight_root=" << weight_root << " block=" << block << "\n";
+    std::cout << "shape: tokens=" << kTokens
+              << " grid=" << kGridH << "x" << kGridW
+              << " windows=" << kWindowsTotal
+              << " window_grid=" << kWindowGridH << "x" << kWindowGridW
+              << " valid_tokens=" << kValidTokens
+              << " padded_tokens=" << kPaddedTokens
+              << " hidden=" << kHidden
+              << " ffn_hidden=" << kFfnHidden
+              << " heads=" << kHeads
+              << " head_dim=" << kHeadDim
+              << "\n";
+    std::cout << "repeat=" << repeat
+              << " warmup=" << warmup
+              << " threads=" << threads
+              << " m_block=" << m_block
+              << " post=" << postprocess_kernel_name(post_kernel)
+              << " shift=" << (shifted ? "cyclic_12x12_with_last_row_mask" : "none")
+              << " silu_impl=" << fuxi_nova::silu_selected_name()
+              << "\n";
+    std::cout << "build: SVE=" << (FUXI_NOVA_ENABLE_SVE ? "ON" : "OFF")
+              << " SME=" << (FUXI_NOVA_ENABLE_SME ? "ON" : "OFF")
+              << " SME_OPENMP_WORKER=" << (FUXI_NOVA_USE_OPENMP ? "ON" : "OFF") << "\n";
+    print_size_summary(kWindowsTotal, threads, true);
+    const double ffn_intermediate_mb =
+        static_cast<double>(static_cast<std::size_t>(kTokens) * kFfnHidden * sizeof(std::uint16_t)) /
+        (1024.0 * 1024.0);
+    std::cout << "size: ffn_w1_gate=" << ffn_intermediate_mb
+              << " MiB ffn_w3=" << ffn_intermediate_mb
+              << " MiB ffn_output="
+              << static_cast<double>(static_cast<std::size_t>(kTokens) * kHidden * sizeof(std::uint16_t)) /
+                     (1024.0 * 1024.0)
+              << " MiB\n";
+
+#if !FUXI_NOVA_ENABLE_SME
+    std::cout << "\nSME build=OFF. Reconfigure with -DFUXI_NOVA_ENABLE_SME=ON on the target machine.\n";
+    return 0;
+#else
+    const auto sme_info = fuxi_nova::kernels::sme::query_runtime();
+    std::cout << "\nSME runtime_available=" << (sme_info.available ? "yes" : "no")
+              << " svcntw=" << sme_info.svcntw
+              << " bf16_lanes=" << sme_info.bf16_lanes << "\n";
+    if (!sme_info.available) {
+        std::cout << "SME runtime unavailable; stop before allocating full buffers.\n";
+        return 0;
+    }
+
+    std::string shape_reason;
+    if (!check_sme_projection_shape(m, m_block, kQkvDim, kHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "QKV projection SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_shape(kPaddedTokens, kPaddedTokens, kHeadDim, sme_info.svcntw, shape_reason)) {
+        std::cout << "QK SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_shape(kPaddedTokens, kHeadDim, kPaddedTokens, sme_info.svcntw, shape_reason)) {
+        std::cout << "PV SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_projection_shape(m, m_block, kHidden, kHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "Wo/W2 projection SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_projection_shape(m, m_block, kFfnHidden, kHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "FFN W1/W3 projection SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+
+    ThreadTeam team(threads);
+    const std::filesystem::path normalized_dump_root = normalize_dump_root(dump_root);
+    const std::filesystem::path input_path = dump_block_input_path(normalized_dump_root, block);
+    const std::filesystem::path modulation_path = dump_block_modulation_path(normalized_dump_root, block);
+    const std::filesystem::path ref_path = dump_block_output_path(normalized_dump_root, block);
+    std::cout << "\nLoading block dump and weights...\n";
+    std::cout << "  block_input=" << input_path << "\n";
+    std::cout << "  block_modulation=" << modulation_path << "\n";
+    std::cout << "  ref_block_output=" << ref_path << "\n";
+
+    const std::size_t hidden_count = static_cast<std::size_t>(kTokens) * kHidden;
+    const std::size_t ffn_count = static_cast<std::size_t>(kTokens) * kFfnHidden;
+    std::vector<float> input_f32;
+    std::vector<std::uint16_t> block_input =
+        load_f32_dump_as_bf16(input_path, hidden_count, team, &input_f32);
+    std::vector<float> modulation = read_binary_exact<float>(modulation_path, static_cast<std::size_t>(4) * kHidden);
+    std::vector<float> ref_output = read_binary_exact<float>(ref_path, hidden_count);
+    const float* scale1 = modulation.data();
+    const float* gate1 = modulation.data() + kHidden;
+    const float* scale2 = modulation.data() + 2 * kHidden;
+    const float* gate2 = modulation.data() + 3 * kHidden;
+    print_float_check_line("block_input_quant_f32_bf16", compare_f32_to_bf16(input_f32.data(), block_input.data(), hidden_count));
+
+    std::vector<std::uint16_t> norm1_weight = load_norm_weight(weight_root, block, "norm1");
+    std::vector<std::uint16_t> norm2_weight = load_norm_weight(weight_root, block, "norm2");
+    std::vector<std::uint16_t> qkv_weight = load_qkv_weight_transposed(weight_root, block);
+    std::vector<std::uint16_t> wo_weight = load_wo_weight_transposed(weight_root, block);
+    std::vector<std::uint16_t> w1 = load_ffn_weight_transposed(weight_root, block, "w1");
+    std::vector<std::uint16_t> w3 = load_ffn_weight_transposed(weight_root, block, "w3");
+    std::vector<std::uint16_t> w2 = load_ffn_weight_transposed(weight_root, block, "w2");
+
+    std::vector<std::uint16_t> qkv_weight_packed(qkv_weight.size());
+    std::vector<std::uint16_t> wo_weight_packed(wo_weight.size());
+    std::vector<std::uint16_t> w1_packed(w1.size());
+    std::vector<std::uint16_t> w3_packed(w3.size());
+    std::vector<std::uint16_t> w2_packed(w2.size());
+    const auto pack_begin = Clock::now();
+    pack_b_2way(qkv_weight.data(), qkv_weight_packed.data(), kHidden, kQkvDim);
+    pack_b_2way(wo_weight.data(), wo_weight_packed.data(), kHidden, kHidden);
+    pack_b_2way(w1.data(), w1_packed.data(), kHidden, kFfnHidden);
+    pack_b_2way(w3.data(), w3_packed.data(), kHidden, kFfnHidden);
+    pack_b_2way(w2.data(), w2_packed.data(), kFfnHidden, kHidden);
+    const auto pack_end = Clock::now();
+    std::cout << "  static_all_weight_pack_b_2way=" << elapsed_ms(pack_begin, pack_end)
+              << " ms (offline/static; not counted in hot total)\n";
+
+    std::vector<float> cos_values;
+    std::vector<float> sin_values;
+    build_freqs(kWindowsTotal, cos_values, sin_values);
+    std::vector<float> shifted_last_row_mask;
+    build_shifted_last_row_mask(shifted_last_row_mask);
+    std::cout << "mask: shifted_last_row_mask nonzero=" << count_nonzero_mask(shifted_last_row_mask)
+              << " / " << static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens
+              << " applies_to=" << (shifted ? "block_odd_last_latitude_window_row" : "not_used_for_even_block")
+              << "\n";
+
+    std::vector<std::uint16_t> norm1_out(hidden_count);
+    std::vector<std::uint16_t> attn_windows_input(hidden_count);
+    std::vector<std::uint16_t> fused(hidden_count * 3);
+    PackedQkv packed = make_packed_qkv(kWindowsTotal);
+    std::vector<std::uint16_t> attn_packed_output(packed_elements(kWindowsTotal));
+    std::vector<std::uint16_t> wo_input(hidden_count);
+    std::vector<std::uint16_t> attn_windows_output(hidden_count);
+    std::vector<std::uint16_t> attn_token_output(hidden_count);
+    std::vector<std::uint16_t> after_attn(hidden_count);
+    std::vector<std::uint16_t> norm2_out(hidden_count);
+    std::vector<std::uint16_t> w1_gate(ffn_count);
+    std::vector<std::uint16_t> w3_out(ffn_count);
+    std::vector<std::uint16_t> ffn_output(hidden_count);
+    std::vector<std::uint16_t> block_output(hidden_count);
+    ProjectionScratch projection_scratch(threads, m_block, std::max(kHidden, kFfnHidden));
+    std::vector<PostprocessScratch> post_scratch(static_cast<std::size_t>(threads));
+    std::vector<AttentionScratch> attention_scratch(static_cast<std::size_t>(threads));
+
+    std::cout << "\nRunning warmup...\n";
+    for (int i = 0; i < warmup; ++i) {
+        (void)run_sme_block_flow(
+            block_input,
+            scale1,
+            gate1,
+            scale2,
+            gate2,
+            norm1_weight,
+            norm2_weight,
+            qkv_weight_packed,
+            wo_weight_packed,
+            w1_packed,
+            w3_packed,
+            w2_packed,
+            cos_values,
+            sin_values,
+            shifted_last_row_mask,
+            shifted,
+            1,
+            m_block,
+            team,
+            projection_scratch,
+            post_scratch,
+            attention_scratch,
+            post_kernel,
+            norm1_out,
+            attn_windows_input,
+            fused,
+            packed,
+            attn_packed_output,
+            wo_input,
+            attn_windows_output,
+            attn_token_output,
+            after_attn,
+            norm2_out,
+            w1_gate,
+            w3_out,
+            ffn_output,
+            block_output);
+    }
+
+    const BlockTimings timing = run_sme_block_flow(
+        block_input,
+        scale1,
+        gate1,
+        scale2,
+        gate2,
+        norm1_weight,
+        norm2_weight,
+        qkv_weight_packed,
+        wo_weight_packed,
+        w1_packed,
+        w3_packed,
+        w2_packed,
+        cos_values,
+        sin_values,
+        shifted_last_row_mask,
+        shifted,
+        repeat,
+        m_block,
+        team,
+        projection_scratch,
+        post_scratch,
+        attention_scratch,
+        post_kernel,
+        norm1_out,
+        attn_windows_input,
+        fused,
+        packed,
+        attn_packed_output,
+        wo_input,
+        attn_windows_output,
+        attn_token_output,
+        after_attn,
+        norm2_out,
+        w1_gate,
+        w3_out,
+        ffn_output,
+        block_output);
+
+    const std::string variant_name =
+        "block" + std::to_string(block) + (shifted ? "_shifted" : "_nonshifted");
+    print_block_variant(variant_name, timing, threads);
+    std::cout << "  nonfinite: norm1=" << count_nonfinite_bf16(norm1_out)
+              << " attn_windows_input=" << count_nonfinite_bf16(attn_windows_input)
+              << " fused_qkv=" << count_nonfinite_bf16(fused)
+              << " attn_windows_output=" << count_nonfinite_bf16(attn_windows_output)
+              << " attn_token_output=" << count_nonfinite_bf16(attn_token_output)
+              << " after_attn=" << count_nonfinite_bf16(after_attn)
+              << " norm2=" << count_nonfinite_bf16(norm2_out)
+              << " w1_gate_after_silu=" << count_nonfinite_bf16(w1_gate)
+              << " w3=" << count_nonfinite_bf16(w3_out)
+              << " ffn_output=" << count_nonfinite_bf16(ffn_output)
+              << " block_output=" << count_nonfinite_bf16(block_output)
+              << "\n";
+    std::cout << "  checksum_block_output=" << std::fixed << std::setprecision(6)
+              << sparse_checksum_bf16(block_output.data(), block_output.size()) << "\n";
+
+    std::cout << "\nCorrectness: Nova SME SwinBlock output vs PyTorch SwinBlock output dump\n";
+    print_float_check_line("block_output_vs_py", compare_bf16_to_f32(block_output.data(), ref_output.data(), hidden_count));
+
+    g_benchmark_sink += sparse_checksum_bf16(block_output.data(), block_output.size());
+    std::cout << "\ng_sink=" << std::fixed << std::setprecision(6) << g_benchmark_sink << "\n";
+    return 0;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && (std::string(argv[1]) == "block_dump" || std::string(argv[1]) == "block")) {
+        try {
+            return run_block_dump_mode(argc, argv);
+        } catch (const std::exception& ex) {
+            std::cerr << "Stage5 block dump bench failed: " << ex.what() << "\n";
+            return 1;
+        }
+    }
     if (argc > 1 && std::string(argv[1]) == "dump") {
         try {
             return run_dump_mode(argc, argv);

@@ -14,6 +14,7 @@ import torch
 
 ATTN_NAMES = ("wq", "wk", "wv", "wo")
 FFN_NAMES = ("w1", "w2", "w3")
+BLOCK_VECTOR_NAMES = ("norm1", "norm2")
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include",
         nargs="+",
-        choices=("attn", "ffn", "all"),
+        choices=("attn", "ffn", "block", "all"),
         default=["attn"],
         help="Weight groups to export. Default keeps legacy behavior: attn.",
     )
@@ -86,6 +87,16 @@ def candidate_keys(layer: int, module_name: str, weight_name: str) -> List[str]:
     ]
 
 
+def candidate_layer_keys(layer: int, suffix: str) -> List[str]:
+    layer_suffix = f"layers.{layer}.{suffix}"
+    return [
+        f"decoder.{layer_suffix}",
+        f"module.decoder.{layer_suffix}",
+        layer_suffix,
+        f"module.{layer_suffix}",
+    ]
+
+
 def find_tensor(state: Dict[str, torch.Tensor], layer: int, module_name: str, weight_name: str) -> torch.Tensor:
     for key in candidate_keys(layer, module_name, weight_name):
         value = state.get(key)
@@ -100,6 +111,23 @@ def find_tensor(state: Dict[str, torch.Tensor], layer: int, module_name: str, we
     raise KeyError(
         f"cannot find layer {layer} {module_name}.{weight_name}.weight; "
         f"candidate suffix={suffix}; available keys include: {available[:1000]}"
+    )
+
+
+def find_layer_tensor(state: Dict[str, torch.Tensor], layer: int, suffix: str) -> torch.Tensor:
+    for key in candidate_layer_keys(layer, suffix):
+        value = state.get(key)
+        if value is not None:
+            return value
+
+    layer_suffix = f"layers.{layer}.{suffix}"
+    matches = [value for key, value in state.items() if key.endswith(layer_suffix)]
+    if len(matches) == 1:
+        return matches[0]
+    available = ", ".join(key for key in state if key.endswith(suffix))
+    raise KeyError(
+        f"cannot find layer {layer} tensor suffix={suffix}; "
+        f"available keys include: {available[:1000]}"
     )
 
 
@@ -178,6 +206,39 @@ def export_one_weight(
     return entries
 
 
+def export_one_vector(
+    *,
+    out_root: Path,
+    dtype_arg: str,
+    layer: int,
+    name: str,
+    tensor: torch.Tensor,
+) -> List[dict]:
+    file_prefix = f"decoder_layers_{layer}_{name}_weight.bin"
+    raw = tensor.contiguous().view(-1)
+    entries = []
+
+    for dtype, out_dir in output_dirs(out_root, dtype_arg):
+        raw_path = out_dir / file_prefix
+        raw_bytes = write_tensor(raw_path, raw, dtype)
+        entries.append(
+            {
+                "block": layer,
+                "name": f"decoder.layers.{layer}.{name}.weight",
+                "dtype": dtype,
+                "shape": list(raw.shape),
+                "raw_file": str(raw_path.relative_to(out_root)),
+                "raw_bytes": raw_bytes,
+            }
+        )
+        print(
+            f"exported block={layer} {name}.weight dtype={dtype} raw={raw_path}",
+            flush=True,
+        )
+
+    return entries
+
+
 def export_weights(args: argparse.Namespace) -> List[dict]:
     state = load_state_dict(args.ckpt)
     out_root = args.out_root
@@ -224,6 +285,25 @@ def export_weights(args: argparse.Namespace) -> List[dict]:
                         layer=layer,
                         module_name="mlp",
                         weight_name=ffn_name,
+                        tensor=tensor,
+                    )
+                )
+
+        if wants_group(args, "block"):
+            for vector_name in BLOCK_VECTOR_NAMES:
+                tensor = find_layer_tensor(state, layer, f"{vector_name}.weight")
+                expected_shape = (args.hidden_size,)
+                if tuple(tensor.shape) != expected_shape:
+                    raise ValueError(
+                        f"layer {layer} {vector_name}.weight shape={tuple(tensor.shape)}, "
+                        f"expected={expected_shape}"
+                    )
+                entries.extend(
+                    export_one_vector(
+                        out_root=out_root,
+                        dtype_arg=args.dtype,
+                        layer=layer,
+                        name=vector_name,
                         tensor=tensor,
                     )
                 )

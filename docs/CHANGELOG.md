@@ -12,6 +12,493 @@
 
 ## 2026-05-17
 
+### 分析 Stage 4-B v1：FFN HBM / Fast-SiLU ablation 收益有限
+
+已读取 `logs_nova/stage4-b/v1.log`。本轮只覆盖 block0，构建配置为：
+
+```text
+SME=ON
+NUMA=ON
+threads=36
+m_block=64
+repeat=3
+warmup=1
+numactl --physcpubind=0-35 --localalloc
+```
+
+reference SiLU + 不同 memory policy 的结果：
+
+```text
+policy       w1 ms    w3 ms    gate ms  w2 ms    total ms  vs ddr
+ddr          165.600  156.170  156.527  252.750  731.049   baseline
+hbm_w1       149.623  147.227  158.117  244.862  699.831   -4.27%
+hbm_w3       149.407  149.321  154.146  262.249  715.124   -2.18%
+hbm_w1w3     167.172  164.490  153.451  250.722  735.837   +0.65%
+hbm_output   147.232  147.063  153.556  232.021  679.874   -7.00%
+hbm_all      162.361  151.817  153.553  233.154  700.887   -4.13%
+```
+
+fast-SiLU 结果：
+
+```text
+policy       silu_impl    gate ms  total ms  vs reference ddr
+ddr          fast_poly5   216.422  751.700   +2.82%
+hbm_w1w3     fast_poly5   217.404  736.880   +0.80%
+```
+
+正确性结论：
+
+```text
+reference_exp:
+  ffn_output_vs_py rmse/ref_std = 0.283117%
+  nonfinite = 0
+
+fast_poly5:
+  ffn_output_vs_py rmse/ref_std = 0.283118%
+  nonfinite = 0
+```
+
+分析结论：
+
+1. Stage 4-B 的正确性仍然健康，HBM 与 fast-SiLU 都没有引入 NaN 或明显误差放大。
+2. 原位 gate 主要降低内存占用，不应期待明显降低热路径时间。它把独立 `gated` buffer 替换成复用 `W1` output，但 gate 阶段的主要访问量仍然是读 `W1`、读 `W3`、写 gated，W2 阶段也仍然需要读 gated。
+3. `hbm_output` 是本轮最好的单项策略，主要收益体现在 `w2_projection` 从 `252.750ms` 降到 `232.021ms`。这说明 W2 的 output store 有一定带宽/写回压力，放到 HBM 可以缓解一部分。
+4. 之前预期最有价值的 `hbm_w1w3` 本轮没有收益，反而 `+0.65%`。这说明当前 FFN 不是简单的 “W1/W3 intermediate 放 HBM 就会更快” 的模型：W1/W3 projection 写 HBM、gate 读写 HBM、W2 读 HBM 的收益和代价基本抵消。
+5. `silu_gate` 在 DDR/HBM 策略下基本稳定在 `153ms~158ms`，说明当前 gate 更像是标量转换/exp/乘法开销主导，而不是单纯内存带宽主导。按 327,680,000 个 bf16 元素估算，gate 至少读写约 `1.875GiB`，`154ms` 仅对应约 `12GiB/s` 量级有效带宽，远低于机器可用 DDR/HBM 带宽，因此 HBM 很难直接加速当前 gate。
+6. 当前 `fast_poly5` 不适合作为优化路径。它虽然保持了几乎相同的 FFN 输出误差，但 gate 从约 `156ms` 退化到约 `216ms`。原因大概率是 `floor/ldexp`、分支和标量多项式计算破坏了编译器向量化，实际指令开销高于系统 `std::exp(float)` 路径。
+
+阶段性决策：
+
+1. 保留 `FUXI_NOVA_ENABLE_NUMA` 和 runtime memory policy，因为 HBM 对 `output` 仍有可测的小幅收益，并且后续完整 block/full model ablation 需要这个开关。
+2. 不把 `hbm_w1w3` 作为默认策略。当前最值得继续观察的是 `hbm_output` 和 `hbm_all`，但它们会影响 block 边界 layout/tier，需要在 block-level bench 中再判断。
+3. 暂时不启用 `FUXI_NOVA_ENABLE_FAST_SILU`。后续如果继续优化 SiLU，应改为真正的 SVE/vector SiLU，或把 gate 与 W2 输入 packing/SME A-side packing 融合，而不是继续优化当前标量 `fast_poly5`。
+4. 下一步更应该做 block-level dump bench，把 AdaLN、RMSNorm、Attention、FFN、residual 合成一个 SwinBlock 边界验证。单独 FFN ablation 已经说明 micro-level HBM 策略不足以决定最终全流程策略。
+
+### 实现 Stage 4-B：FFN HBM / Fast-SiLU ablation
+
+根据目标机固定 NUMA 布局：
+
+```text
+numa_domain = i
+DDR node    = i
+HBM node    = 16 + i
+CPU range   = 38*i .. 38*i+37
+```
+
+Stage 4-B 在 Stage 4-A production dump FFN bench 上加入低风险 ablation，并确保相关编译选项可以迁移到后续完整 `src/` 路径：
+
+```text
+1. 原位 gate:
+   W1 output buffer 直接被 SiLU(W1)*W3 覆盖为 gated。
+   这是默认语义路径，不做编译选项。
+
+2. HBM intermediate:
+   通过 FUXI_NOVA_ENABLE_NUMA 编译选项开启 libnuma-backed allocation。
+   运行时用 memory policy 选择哪些 FFN intermediate 放入 HBM。
+
+3. Fast SiLU:
+   通过 FUXI_NOVA_ENABLE_FAST_SILU 编译选项选择 reference_exp 或 fast_poly5 SiLU。
+```
+
+新增可复用组件：
+
+- `include/fuxi_nova/runtime_allocator.h`
+- `src/runtime_allocator.cpp`
+- `include/fuxi_nova/activation.h`
+
+`runtime_allocator` 提供：
+
+```text
+RuntimeMemoryTier::DDR
+RuntimeMemoryTier::HBM
+RuntimeBuffer<T>
+allocate_runtime_bytes(...)
+runtime_numa_enabled()
+```
+
+当 `FUXI_NOVA_ENABLE_NUMA=ON` 时，HBM allocation 使用 `numa_alloc_onnode(bytes, hbm_node)`；释放使用 `numa_free(ptr, bytes)`。当 `FUXI_NOVA_ENABLE_NUMA=OFF` 时，如果运行时请求 HBM，bench 会直接报错，不会静默回退 DDR。
+
+`activation.h` 提供：
+
+```text
+silu_reference(x)  // std::exp stable path
+silu_fast(x)       // range-reduced polynomial-exp approximation
+silu_selected(x)   // controlled by FUXI_NOVA_ENABLE_FAST_SILU
+```
+
+CMake 新增选项：
+
+```text
+FUXI_NOVA_ENABLE_NUMA      默认 OFF
+FUXI_NOVA_ENABLE_FAST_SILU 默认 OFF
+```
+
+`fuxi_nova_core` 会 public 传播：
+
+```text
+FUXI_NOVA_ENABLE_NUMA=0/1
+FUXI_NOVA_ENABLE_FAST_SILU=0/1
+```
+
+这保证后续完整模型 `src` 可以复用同一套 allocator 和 activation 选择，而不是仅在 bench 内做临时宏。
+
+`ffn_dump_flow_bench` 行为更新：
+
+- banner 更新为 `Stage4-B production dump FFN HBM/SiLU ablation bench`。
+- gate 改为默认原位执行：`W1` 输出 buffer 在 gate 阶段覆盖为 `gated`，W2 直接读取 `W1-as-gated`。
+- 因为原位 gate 会覆盖 W1，`w1_proj_vs_f32_ref` 会在 timed run 后额外重算一次 W1 用于 sampled correctness，并打印 `w1_recompute_for_check`。这一步不计入 hot total。
+- 输出新增：
+  - `memory=...`
+  - `numa_domain=...`
+  - `ddr_node=...`
+  - `hbm_node=...`
+  - `build: SME=... NUMA=... FAST_SILU=... silu_impl=...`
+  - `buffer_tiers: w1_gate=... w3=... output=... gate_alias=inplace_w1`
+
+新增运行参数：
+
+```text
+ffn_dump_flow_bench dump \
+  [dump_root] [weight_root] [block] [repeat] [warmup] [threads] [m_block] \
+  [gate=scalar] \
+  [memory=ddr|hbm_w1|hbm_w3|hbm_w1w3|hbm_output|hbm_all] \
+  [numa_domain=0]
+```
+
+推荐 baseline 编译：
+
+```bash
+cmake -S . -B build-stage4b \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF \
+  -DFUXI_NOVA_ENABLE_NUMA=OFF \
+  -DFUXI_NOVA_ENABLE_FAST_SILU=OFF
+cmake --build build-stage4b --target ffn_dump_flow_bench -j $(nproc)
+```
+
+推荐 HBM 编译：
+
+```bash
+cmake -S . -B build-stage4b-hbm \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF \
+  -DFUXI_NOVA_ENABLE_NUMA=ON \
+  -DFUXI_NOVA_ENABLE_FAST_SILU=OFF
+cmake --build build-stage4b-hbm --target ffn_dump_flow_bench -j $(nproc)
+```
+
+推荐 fast-SiLU 编译：
+
+```bash
+cmake -S . -B build-stage4b-hbm-fast \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF \
+  -DFUXI_NOVA_ENABLE_NUMA=ON \
+  -DFUXI_NOVA_ENABLE_FAST_SILU=ON
+cmake --build build-stage4b-hbm-fast --target ffn_dump_flow_bench -j $(nproc)
+```
+
+推荐 domain0 sweep：
+
+```bash
+for policy in ddr hbm_w1 hbm_w3 hbm_w1w3 hbm_output hbm_all; do
+  numactl --physcpubind=0-35 --localalloc \
+    ./build-stage4b-hbm/ffn_dump_flow_bench \
+    dump dump/stage4_a/py_ref/latest . 0 3 1 36 64 scalar ${policy} 0
+done
+```
+
+预期最有价值的策略是 `hbm_w1w3`：
+
+- `W1-as-gated` 放 HBM，使 gate 的 W1 read/write 和 W2 的 gated read 走 HBM。
+- `W3` 放 HBM，使 gate 的 W3 read 走 HBM。
+- `output` 仍保留 DDR，更接近后续 block boundary。
+
+本地验证：
+
+```text
+cmake -S fuxi_nova -B fuxi_nova/build-stage4b-local ... -DFUXI_NOVA_ENABLE_NUMA=OFF -DFUXI_NOVA_ENABLE_FAST_SILU=OFF
+cmake --build fuxi_nova/build-stage4b-local --target ffn_dump_flow_bench -j 8
+./fuxi_nova/build-stage4b-local/ffn_dump_flow_bench dump
+
+cmake -S fuxi_nova -B fuxi_nova/build-stage4b-fast-local ... -DFUXI_NOVA_ENABLE_NUMA=OFF -DFUXI_NOVA_ENABLE_FAST_SILU=ON
+cmake --build fuxi_nova/build-stage4b-fast-local --target ffn_dump_flow_bench -j 8
+./fuxi_nova/build-stage4b-fast-local/ffn_dump_flow_bench dump
+
+c++ -std=c++17 -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_NUMA=0 -DFUXI_NOVA_ENABLE_FAST_SILU=1 -Ifuxi_nova/include -fsyntax-only fuxi_nova/bench/ffn_dump_flow_bench.cpp
+```
+
+验证结果：
+
+- 本地非 SME baseline build 通过。
+- 本地非 SME fast-SiLU build 通过，banner 正确打印 `FAST_SILU=ON silu_impl=fast_poly5`。
+- SME=ON 语法检查通过。
+- HBM/libnuma 路径需要目标机验证。
+
+### 分析 Stage 4-A v1：production dump SwiGLU FFN 对拍通过
+
+已读取 `logs_nova/stage4-a/v1.log`。本轮对 block0/block1 的真实 PyTorch FFN dump 执行：
+
+```text
+ffn_input [80000,1536]
+  -> SME W1 projection [80000,4096]
+  -> SME W3 projection [80000,4096]
+  -> scalar SiLU(W1) * W3
+  -> SME W2 projection [80000,1536]
+  -> compare PyTorch ffn_output [80000,1536]
+```
+
+block0 correctness：
+
+```text
+input_quant_f32_bf16:
+  rmse/ref_std = 0.165757%
+  nonfinite    = 0
+
+w1_proj_vs_f32_ref:
+  rmse/ref_std = 0.216130%
+  p99_abs      = 0.001664
+  nonfinite    = 0
+
+w3_proj_vs_f32_ref:
+  rmse/ref_std = 0.188117%
+  p99_abs      = 0.001635
+  nonfinite    = 0
+
+ffn_output_vs_py:
+  rmse/ref_std = 0.283117%
+  mean_abs     = 0.000303
+  rmse         = 0.001010
+  p99_abs      = 0.003386
+  bad_abs>5e-2 = 1173 / 122880000
+  bad_abs>1e-1 = 0 / 122880000
+  nonfinite    = 0
+```
+
+block0 performance：
+
+```text
+w1_projection 163.157729 ms, 6.169692 TF/s
+w3_projection 155.289358 ms, 6.482305 TF/s
+silu_gate     154.323295 ms, 2123.334648 Melem/s
+w2_projection 255.164498 ms, 3.945035 TF/s
+full_total    727.936650 ms, 4.148574 TF/s
+```
+
+block1 correctness：
+
+```text
+input_quant_f32_bf16:
+  rmse/ref_std = 0.164036%
+  nonfinite    = 0
+
+w1_proj_vs_f32_ref:
+  rmse/ref_std = 0.210121%
+  p99_abs      = 0.003775
+  nonfinite    = 0
+
+w3_proj_vs_f32_ref:
+  rmse/ref_std = 0.190136%
+  p99_abs      = 0.004408
+  nonfinite    = 0
+
+ffn_output_vs_py:
+  rmse/ref_std = 0.275035%
+  mean_abs     = 0.000389
+  rmse         = 0.000697
+  p99_abs      = 0.002769
+  bad_abs>5e-2 = 0 / 122880000
+  bad_abs>1e-1 = 0 / 122880000
+  nonfinite    = 0
+```
+
+block1 performance：
+
+```text
+w1_projection 147.407370 ms, 6.828919 TF/s
+w3_projection 144.732443 ms, 6.955130 TF/s
+silu_gate     154.384542 ms, 2122.492285 Melem/s
+w2_projection 273.473990 ms, 3.680909 TF/s
+full_total    720.000415 ms, 4.194302 TF/s
+```
+
+结论：
+
+- Stage 4-A correctness 可以判定通过。W1/W3 sampled projection vs f32 reference 的 `rmse/ref_std` 约 `0.19%~0.22%`，说明 FFN 权重导出、转置、SME GEMM 语义和输入 layout 对齐。
+- 最终 `ffn_output_vs_py` 的 `rmse/ref_std` 只有 `0.28%` 左右，绝对误差很小，且 `nonfinite=0`。这个误差低于 Stage 3.6-A Attention+Wo，对 BF16 Nova vs FP32 PyTorch 来说非常健康。
+- `max_rel/p99_rel` 仍会被 reference 近零元素放大，不作为主判据。FFN 输出判断继续以 `rmse/ref_std`、`p99_abs`、`bad_abs`、`nonfinite` 为主。
+- 性能上 block0/block1 全流程都约 `720ms`。W1/W3 每个约 `145~163ms`，W2 约 `255~273ms`，scalar SiLU gate 稳定约 `154ms`。当前 FFN v0 的主要可优化点是：
+  - W2 GEMM 明显比 W1/W3 慢，虽然 FLOPs 相同，可能与 `K=4096,N=1536` 的 kernel/cache 行为、A-side gated intermediate 访存、或 packed-B 访问形态有关。
+  - scalar SiLU gate 占全流程约 `21%`，后续可做 SVE/Fast-SiLU gate 版本。
+  - v0 同时物化 `W1/W3/gated` 三个 625MiB 中间 buffer，内存写读量高；下一步 HBM/alias ablation 很有价值。
+
+工作重心判断：
+
+- Attention 和 FFN 两个最大重复子模块都已经通过 production dump correctness，可以进入 block-level glue 的前置准备。
+- 短期建议先做 Stage 4-B：FFN HBM/alias/SVE gate ablation。目标不是重新设计 streaming FFN，而是在不改变语义的前提下量化三个低风险优化：
+  - `gated` 直接覆盖 `W1`，减少一个 625MiB buffer。
+  - `W1/W3` 或 `W1-as-gated/W3` 放入 HBM，观察 1p 和后续 16p 变化。
+  - scalar SiLU gate 替换为 SVE/Fast-SiLU gate，对比精度和时间。
+- Stage 4-B 后再进入 minimal block dump bench，会更清楚 block 中 FFN 部分应该采用哪种内存策略。
+
+### 实现 Stage 4-A：production dump SwiGLU FFN 对拍
+
+根据 Stage 3.6-A 的结论，Attention 子模块 correctness 已经足够健康，下一步转向 FFN。Stage 4-A 的目标不是写孤立 FFN microbench，而是沿用 production dump 对拍方式验证真实 `SwiGLU_FFN.forward()`：
+
+```text
+ffn_input [80000,1536]
+  -> SME W1 projection [80000,4096]
+  -> SME W3 projection [80000,4096]
+  -> scalar SiLU(W1) * W3
+  -> SME W2 projection [80000,1536]
+  -> compare PyTorch ffn_output [80000,1536]
+```
+
+边界定义：
+
+- 只验证 `SwiGLU_FFN.forward()` 本体。
+- 不包含 `RMSNorm + scale2`。
+- 不包含 `gate2 * x_mlp + residual`。
+- 不启用 HBM，不做 streaming FFN，不做 W1/W3/gated buffer alias。
+- dump 使用 PyTorch block 内 flat token-major `[80000,1536]` 顺序；对 FFN GEMM correctness 不影响，后续 block-level bench 再处理 token-major/window-major 边界。
+
+PyTorch dump 侧变更：
+
+- `fuxi_py/model.py` 的 `NovaDumpManager` 新增 `wants_block_ffn()`。
+- 新增 selector：`ffn`、`block0.ffn`、`block00.ffn` 等。
+- `SwinBlock.forward()` 在 `self.mlp(x_mod)` 前 dump：
+
+```text
+102_block00_ffn_input_f32_FfnTokenMajor_80000x1536.bin
+112_block01_ffn_input_f32_FfnTokenMajor_80000x1536.bin
+```
+
+- `SwinBlock.forward()` 在 `self.mlp(x_mod)` 后、`gate2/residual` 前 dump：
+
+```text
+103_block00_ffn_output_f32_FfnTokenMajor_80000x1536.bin
+113_block01_ffn_output_f32_FfnTokenMajor_80000x1536.bin
+```
+
+权重导出变更：
+
+- `tools/export_attn_weights.py` 保留 legacy 默认行为 `--include attn`。
+- 新增 `--include ffn` / `--include attn ffn` / `--include all`。
+- 新增导出 `decoder.layers.{block}.mlp.w1/w2/w3.weight`，文件名为：
+
+```text
+weights/decoder_layers_0_mlp_w1_weight.bin
+weights/decoder_layers_0_mlp_w1_weight.bin.transposed
+weights/decoder_layers_0_mlp_w2_weight.bin
+weights/decoder_layers_0_mlp_w2_weight.bin.transposed
+weights/decoder_layers_0_mlp_w3_weight.bin
+weights/decoder_layers_0_mlp_w3_weight.bin.transposed
+```
+
+- `--dtype both` 会同时写 `weights/` bf16 和 `weights_f32/` f32。`weights_f32/` 用于 bench 内 sampled projection vs f32 reference。
+
+Nova bench 侧变更：
+
+- 新增 `bench/ffn_dump_flow_bench.cpp`。
+- 新增 CMake target `ffn_dump_flow_bench`。
+- 第一版实现使用现有 `fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range()`：
+  - W1: `M=80000, K=1536, N=4096`
+  - W3: `M=80000, K=1536, N=4096`
+  - W2: `M=80000, K=4096, N=1536`
+- W1/W3/W2 的 B-side 权重在 bench 启动时做 `pack_b_2way`，打印为 `static_ffn_weight_pack_b_2way`，不计入 hot total。
+- SiLU gate 暂时使用 scalar 多线程稳定 exp 公式，便于 correctness；这不是最终 SVE/Fast-SiLU 性能版本。
+- 输出指标包括：
+  - `input_quant_f32_bf16`
+  - `w1_projection` / `w3_projection` / `w2_projection` 和对应 TF/s
+  - `silu_gate` 和 Melem/s
+  - `full_total` 和 FFN 总 TF/s
+  - `w1_proj_vs_f32_ref` / `w3_proj_vs_f32_ref`，当 `weights_f32/` 存在时启用
+  - `ffn_output_vs_py`
+  - `nonfinite` 和 sparse checksum
+
+新增上传脚本：
+
+```text
+tools/upload_stage4_a_assets.sh
+```
+
+默认上传：
+
+```text
+dump/stage4_a/py_ref/latest/
+weights/
+weights_f32/
+weights_export_manifest.json
+```
+
+推荐生成 dump：
+
+```bash
+cd fuxi_py
+mkdir -p ../fuxi_nova/dump/stage4_a/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage4_a/py_ref/latest \
+FUXI_NOVA_DUMP=block0.ffn,block1.ffn \
+python3 main.py
+```
+
+推荐导出权重：
+
+```bash
+cd fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 \
+  --include ffn \
+  --dtype both
+```
+
+推荐目标机运行：
+
+```bash
+cmake -S . -B build-stage4a \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build build-stage4a --target ffn_dump_flow_bench -j $(nproc)
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage4a/ffn_dump_flow_bench \
+  dump dump/stage4_a/py_ref/latest . 0 3 1 36 64 scalar
+```
+
+本地验证：
+
+```text
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_pycache python3 -m py_compile fuxi_py/model.py fuxi_nova/tools/export_attn_weights.py
+bash -n fuxi_nova/tools/upload_stage4_a_assets.sh
+cmake -S fuxi_nova -B fuxi_nova/build-stage4a-local -DCMAKE_BUILD_TYPE=Release -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_BUILD_SMOKE=OFF -DFUXI_NOVA_ENABLE_SME=OFF -DFUXI_NOVA_ENABLE_SVE=OFF -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build fuxi_nova/build-stage4a-local --target ffn_dump_flow_bench -j 8
+./fuxi_nova/build-stage4a-local/ffn_dump_flow_bench dump
+```
+
+验证结果：
+
+- Python 语法检查通过。第一次未设置 `PYTHONPYCACHEPREFIX` 时失败原因是 macOS Python 试图写用户缓存目录，不是代码语法错误。
+- shell 语法检查通过。
+- 本地非 SME CMake configure/build 通过。
+- 本地 `SME=OFF` 运行会打印 bench 参数和 size summary 后正常退出，提示需要在目标机用 `FUXI_NOVA_ENABLE_SME=ON` 构建。
+
 ### 分析 Stage 3.6-A v2：production dump attention+Wo 对拍通过
 
 已读取 `logs_nova/stage3-6/v2.log`。本轮使用 PyTorch 全模型运行导出的 `x_windows`/`attn_windows` dump，并在 Nova 中执行：

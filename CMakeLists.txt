@@ -9,6 +9,8 @@ option(FUXI_NOVA_BUILD_BENCH "Build FuxiNova benchmark executables" OFF)
 option(FUXI_NOVA_ENABLE_SME "Enable Arm SME benchmark kernels; requires target compiler and CPU support" OFF)
 option(FUXI_NOVA_ENABLE_SVE "Enable Arm SVE benchmark kernels; requires target compiler and CPU support" OFF)
 option(FUXI_NOVA_ENABLE_KBLAS "Enable KBLAS benchmark paths; requires target KML installation" OFF)
+option(FUXI_NOVA_ENABLE_NUMA "Enable libnuma-backed DDR/HBM runtime allocation hooks" OFF)
+option(FUXI_NOVA_ENABLE_FAST_SILU "Use fast polynomial-exp SiLU approximation in FuxiNova elementwise paths" OFF)
 option(FUXI_NOVA_ENABLE_OPENMP_BENCH "Deprecated compatibility option; FuxiNova benchmark kernels use internal persistent workers by default" OFF)
 option(FUXI_NOVA_ENABLE_SME_OPENMP_KERNELS "Experimental: build SME kernel wrappers with OpenMP worker scheduling; may perturb non-OpenMP benchmark timing" OFF)
 set(FUXI_NOVA_SME_MARCH "armv9-a+sme" CACHE STRING "Architecture flag used when FUXI_NOVA_ENABLE_SME=ON")
@@ -66,9 +68,15 @@ if(FUXI_NOVA_ENABLE_KBLAS)
     endif()
 endif()
 
+if(FUXI_NOVA_ENABLE_NUMA)
+    find_path(FUXI_NOVA_NUMA_INCLUDE_DIR NAMES numa.h REQUIRED)
+    find_library(FUXI_NOVA_NUMA_LIBRARY NAMES numa REQUIRED)
+endif()
+
 add_library(fuxi_nova_core
     src/debug_dump.cpp
     src/memory_plan.cpp
+    src/runtime_allocator.cpp
     src/weight_store.cpp
 )
 
@@ -82,6 +90,20 @@ target_compile_features(fuxi_nova_core PUBLIC cxx_std_17)
 target_compile_options(fuxi_nova_core PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
 )
+
+if(FUXI_NOVA_ENABLE_NUMA)
+    target_include_directories(fuxi_nova_core PUBLIC ${FUXI_NOVA_NUMA_INCLUDE_DIR})
+    target_link_libraries(fuxi_nova_core PUBLIC ${FUXI_NOVA_NUMA_LIBRARY})
+    target_compile_definitions(fuxi_nova_core PUBLIC FUXI_NOVA_ENABLE_NUMA=1)
+else()
+    target_compile_definitions(fuxi_nova_core PUBLIC FUXI_NOVA_ENABLE_NUMA=0)
+endif()
+
+if(FUXI_NOVA_ENABLE_FAST_SILU)
+    target_compile_definitions(fuxi_nova_core PUBLIC FUXI_NOVA_ENABLE_FAST_SILU=1)
+else()
+    target_compile_definitions(fuxi_nova_core PUBLIC FUXI_NOVA_ENABLE_FAST_SILU=0)
+endif()
 
 if(FUXI_NOVA_ENABLE_SME)
     add_library(fuxi_nova_sme_kernels STATIC
@@ -244,6 +266,9 @@ if(FUXI_NOVA_BUILD_BENCH)
 
     add_executable(attention_dump_flow_bench bench/sme_attention_full_flow_bench.cpp)
     configure_fuxi_nova_bench(attention_dump_flow_bench)
+
+    add_executable(ffn_dump_flow_bench bench/ffn_dump_flow_bench.cpp)
+    configure_fuxi_nova_bench(ffn_dump_flow_bench)
 
     add_executable(qkv_projection_layout_isolation_bench bench/qkv_projection_flow_bench.cpp)
     configure_fuxi_nova_qkv_projection_layout_isolation_bench(qkv_projection_layout_isolation_bench)

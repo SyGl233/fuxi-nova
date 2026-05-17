@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Fuxi attention weights from a PyTorch checkpoint for FuxiNova benches."""
+"""Export Fuxi block weights from a PyTorch checkpoint for FuxiNova benches."""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ import torch
 
 
 ATTN_NAMES = ("wq", "wk", "wv", "wo")
+FFN_NAMES = ("w1", "w2", "w3")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export block attention weights from a Fuxi PyTorch checkpoint."
+        description="Export block attention/FFN weights from a Fuxi PyTorch checkpoint."
     )
     parser.add_argument(
         "--ckpt",
@@ -45,10 +46,23 @@ def parse_args() -> argparse.Namespace:
         help="Output dtype. Default: bf16.",
     )
     parser.add_argument(
+        "--include",
+        nargs="+",
+        choices=("attn", "ffn", "all"),
+        default=["attn"],
+        help="Weight groups to export. Default keeps legacy behavior: attn.",
+    )
+    parser.add_argument(
         "--hidden-size",
         type=int,
         default=1536,
         help="Expected attention weight size. Default: 1536.",
+    )
+    parser.add_argument(
+        "--ffn-hidden-size",
+        type=int,
+        default=4096,
+        help="Expected SwiGLU hidden size. Default: 4096.",
     )
     return parser.parse_args()
 
@@ -62,8 +76,8 @@ def load_state_dict(ckpt_path: Path) -> Dict[str, torch.Tensor]:
     return ckpt
 
 
-def candidate_keys(layer: int, attn_name: str) -> List[str]:
-    suffix = f"layers.{layer}.attn.{attn_name}.weight"
+def candidate_keys(layer: int, module_name: str, weight_name: str) -> List[str]:
+    suffix = f"layers.{layer}.{module_name}.{weight_name}.weight"
     return [
         f"decoder.{suffix}",
         f"module.decoder.{suffix}",
@@ -72,20 +86,20 @@ def candidate_keys(layer: int, attn_name: str) -> List[str]:
     ]
 
 
-def find_tensor(state: Dict[str, torch.Tensor], layer: int, attn_name: str) -> torch.Tensor:
-    for key in candidate_keys(layer, attn_name):
+def find_tensor(state: Dict[str, torch.Tensor], layer: int, module_name: str, weight_name: str) -> torch.Tensor:
+    for key in candidate_keys(layer, module_name, weight_name):
         value = state.get(key)
         if value is not None:
             return value
 
-    suffix = f"layers.{layer}.attn.{attn_name}.weight"
+    suffix = f"layers.{layer}.{module_name}.{weight_name}.weight"
     matches = [value for key, value in state.items() if key.endswith(suffix)]
     if len(matches) == 1:
         return matches[0]
-    available = ", ".join(key for key in state if key.endswith(f"attn.{attn_name}.weight"))
+    available = ", ".join(key for key in state if key.endswith(f"{module_name}.{weight_name}.weight"))
     raise KeyError(
-        f"cannot find layer {layer} attn.{attn_name}.weight; "
-        f"candidate suffix={suffix}; available attention keys include: {available[:1000]}"
+        f"cannot find layer {layer} {module_name}.{weight_name}.weight; "
+        f"candidate suffix={suffix}; available keys include: {available[:1000]}"
     )
 
 
@@ -118,47 +132,100 @@ def output_dirs(out_root: Path, dtype: str) -> List[tuple[str, Path]]:
     return [("bf16", out_root / "weights"), ("f32", out_root / "weights_f32")]
 
 
+def wants_group(args: argparse.Namespace, group: str) -> bool:
+    requested = set(args.include)
+    return "all" in requested or group in requested
+
+
+def export_one_weight(
+    *,
+    out_root: Path,
+    dtype_arg: str,
+    layer: int,
+    module_name: str,
+    weight_name: str,
+    tensor: torch.Tensor,
+) -> List[dict]:
+    file_prefix = f"decoder_layers_{layer}_{module_name}_{weight_name}_weight.bin"
+    raw = tensor.contiguous()
+    transposed = tensor.t().contiguous()
+    entries = []
+
+    for dtype, out_dir in output_dirs(out_root, dtype_arg):
+        raw_path = out_dir / file_prefix
+        transposed_path = out_dir / f"{file_prefix}.transposed"
+        raw_bytes = write_tensor(raw_path, raw, dtype)
+        transposed_bytes = write_tensor(transposed_path, transposed, dtype)
+        entries.append(
+            {
+                "block": layer,
+                "name": f"decoder.layers.{layer}.{module_name}.{weight_name}.weight",
+                "dtype": dtype,
+                "shape": list(raw.shape),
+                "raw_file": str(raw_path.relative_to(out_root)),
+                "raw_bytes": raw_bytes,
+                "transposed_file": str(transposed_path.relative_to(out_root)),
+                "transposed_shape": list(transposed.shape),
+                "transposed_bytes": transposed_bytes,
+            }
+        )
+        print(
+            f"exported block={layer} {module_name}.{weight_name} dtype={dtype} "
+            f"raw={raw_path} transposed={transposed_path}",
+            flush=True,
+        )
+
+    return entries
+
+
 def export_weights(args: argparse.Namespace) -> List[dict]:
     state = load_state_dict(args.ckpt)
     out_root = args.out_root
     entries = []
 
     for layer in args.blocks:
-        for attn_name in ATTN_NAMES:
-            tensor = find_tensor(state, layer, attn_name)
-            expected_shape = (args.hidden_size, args.hidden_size)
-            if tuple(tensor.shape) != expected_shape:
-                raise ValueError(
-                    f"layer {layer} attn.{attn_name}.weight shape={tuple(tensor.shape)}, "
-                    f"expected={expected_shape}"
+        if wants_group(args, "attn"):
+            for attn_name in ATTN_NAMES:
+                tensor = find_tensor(state, layer, "attn", attn_name)
+                expected_shape = (args.hidden_size, args.hidden_size)
+                if tuple(tensor.shape) != expected_shape:
+                    raise ValueError(
+                        f"layer {layer} attn.{attn_name}.weight shape={tuple(tensor.shape)}, "
+                        f"expected={expected_shape}"
+                    )
+                entries.extend(
+                    export_one_weight(
+                        out_root=out_root,
+                        dtype_arg=args.dtype,
+                        layer=layer,
+                        module_name="attn",
+                        weight_name=attn_name,
+                        tensor=tensor,
+                    )
                 )
 
-            file_prefix = f"decoder_layers_{layer}_attn_{attn_name}_weight.bin"
-            raw = tensor.contiguous()
-            transposed = tensor.t().contiguous()
-
-            for dtype, out_dir in output_dirs(out_root, args.dtype):
-                raw_path = out_dir / file_prefix
-                transposed_path = out_dir / f"{file_prefix}.transposed"
-                raw_bytes = write_tensor(raw_path, raw, dtype)
-                transposed_bytes = write_tensor(transposed_path, transposed, dtype)
-                entries.append(
-                    {
-                        "block": layer,
-                        "name": f"decoder.layers.{layer}.attn.{attn_name}.weight",
-                        "dtype": dtype,
-                        "shape": list(raw.shape),
-                        "raw_file": str(raw_path.relative_to(out_root)),
-                        "raw_bytes": raw_bytes,
-                        "transposed_file": str(transposed_path.relative_to(out_root)),
-                        "transposed_shape": list(transposed.shape),
-                        "transposed_bytes": transposed_bytes,
-                    }
+        if wants_group(args, "ffn"):
+            for ffn_name in FFN_NAMES:
+                tensor = find_tensor(state, layer, "mlp", ffn_name)
+                expected_shape = (
+                    (args.ffn_hidden_size, args.hidden_size)
+                    if ffn_name in ("w1", "w3")
+                    else (args.hidden_size, args.ffn_hidden_size)
                 )
-                print(
-                    f"exported block={layer} {attn_name} dtype={dtype} "
-                    f"raw={raw_path} transposed={transposed_path}",
-                    flush=True,
+                if tuple(tensor.shape) != expected_shape:
+                    raise ValueError(
+                        f"layer {layer} mlp.{ffn_name}.weight shape={tuple(tensor.shape)}, "
+                        f"expected={expected_shape}"
+                    )
+                entries.extend(
+                    export_one_weight(
+                        out_root=out_root,
+                        dtype_arg=args.dtype,
+                        layer=layer,
+                        module_name="mlp",
+                        weight_name=ffn_name,
+                        tensor=tensor,
+                    )
                 )
 
     return entries
@@ -171,11 +238,12 @@ def main() -> None:
     entries = export_weights(args)
 
     manifest = {
-        "schema": "fuxi_nova_attn_weight_export_v1",
+        "schema": "fuxi_nova_block_weight_export_v2",
         "checkpoint": str(args.ckpt),
         "out_root": str(args.out_root),
         "blocks": args.blocks,
         "dtype": args.dtype,
+        "include": args.include,
         "entries": entries,
     }
     manifest_path = args.out_root / "weights_export_manifest.json"

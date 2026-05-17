@@ -391,7 +391,7 @@ mode:
   all
 
 correctness:
-  check
+  check    # layout self-check；SME path 会额外做 sampled scalar QKV projection check
   nocheck
 ```
 
@@ -576,7 +576,11 @@ numactl --physcpubind=0-35 --localalloc \
 numactl --physcpubind=0-35 --localalloc \
   ./build-qkv/qkv_projection_flow_bench 5 1 128 sme 36 nocheck 64 sve
 
-# 小规模对拍
+# SME sampled correctness。windows 必须让 M=windows*625 能被 m_block 整除；64/128 可用，2 不可用。
+numactl --physcpubind=0-35 --localalloc \
+  ./build-qkv/qkv_projection_flow_bench 1 0 64 sme 36 check 64 scalar
+
+# KBLAS+SME 小规模对拍；需要 FUXI_NOVA_ENABLE_KBLAS=ON，但 KBLAS/OpenMP runtime 可能污染 postprocess timing。
 numactl --physcpubind=0-35 --localalloc \
   ./build-qkv/qkv_projection_flow_bench 1 0 64 both 36 check 64 both
 ```
@@ -590,6 +594,7 @@ projection_kernel_est
 direct_rope_pack
 total
 fused_qkv_nonfinite
+SME sampled scalar QKV projection check
 SME vs KBLAS Q/K/V packed check
 layout_only_synthetic_fused_qkv_scalar_post / _sve_post
 kblas_fused_qkv_then_direct_pack_scalar_post / _sve_post
@@ -599,6 +604,7 @@ sme_scratch_fused_qkv_then_direct_pack_scalar_post / _sve_post
 解释边界：
 
 - `static_weight_pack_b_2way` 是离线/static pack，不计入 hot total。
+- `m_block=64` 是当前 QKV projection 默认值。Stage 3.4-B m_block sweep 显示 `64` 优于 `128`，并略优于 `320`。
 - 当前 SME 路径仍是学习版 scratch-pack GEMM，不是最终 producer-direct-packed kernel。
 - 当前 `direct_rope_pack` 通过 per-thread scratch 把 fused QKV row-major 源转换成 attention packed Q/K/V；它不是最终形态。
 - `post=sve` 不是复用 Stage 3.4-A 的 compact in-place SVE RoPE，而是在 `fused QKV row-major -> scratch -> packed Q/K/V` direct postprocess 内部直接向量化每个 head row 的 RoPE。

@@ -808,7 +808,7 @@ Timings run_sme_variant(
 }
 #endif
 
-#if FUXI_NOVA_ENABLE_SME && FUXI_NOVA_ENABLE_KBLAS
+#if FUXI_NOVA_ENABLE_SME
 bool sme_shape_supported(int m, int m_block, int n, int k, int svcntw) {
     return (m % m_block) == 0 &&
            (m_block % (4 * svcntw)) == 0 &&
@@ -860,7 +860,134 @@ CheckStats compare_bf16(const std::vector<std::uint16_t>& got, const std::vector
     return stats;
 }
 
+void add_unique_index(std::vector<int>& indices, int value, int extent) {
+    if (extent <= 0) {
+        return;
+    }
+    value = std::max(0, std::min(value, extent - 1));
+    if (std::find(indices.begin(), indices.end(), value) == indices.end()) {
+        indices.push_back(value);
+    }
+}
+
+std::vector<int> make_even_sample_indices(int extent, int max_count) {
+    std::vector<int> indices;
+    if (extent <= 0 || max_count <= 0) {
+        return indices;
+    }
+    const int count = std::min(extent, max_count);
+    indices.reserve(static_cast<std::size_t>(count));
+    if (count == 1) {
+        indices.push_back(0);
+        return indices;
+    }
+    for (int i = 0; i < count; ++i) {
+        add_unique_index(indices, static_cast<int>((static_cast<long long>(i) * (extent - 1)) / (count - 1)), extent);
+    }
+    return indices;
+}
+
+std::vector<int> make_projection_sample_rows(int m) {
+    std::vector<int> rows = make_even_sample_indices(m, 64);
+    add_unique_index(rows, 0, m);
+    add_unique_index(rows, 1, m);
+    add_unique_index(rows, kValidTokens - 1, m);
+    add_unique_index(rows, kValidTokens, m);
+    add_unique_index(rows, m / 2, m);
+    add_unique_index(rows, m - 1, m);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+std::vector<int> make_projection_sample_cols() {
+    std::vector<int> cols = make_even_sample_indices(kQkvDim, 96);
+    const int anchors[] = {
+        0,
+        1,
+        kHeadDim - 1,
+        kHeadDim,
+        kHidden - 1,
+        kHidden,
+        kHidden + kHeadDim - 1,
+        2 * kHidden - 1,
+        2 * kHidden,
+        2 * kHidden + kHeadDim - 1,
+        kQkvDim - 1,
+    };
+    for (int col : anchors) {
+        add_unique_index(cols, col, kQkvDim);
+    }
+    std::sort(cols.begin(), cols.end());
+    return cols;
+}
+
+std::uint16_t scalar_projection_value(
+    const std::vector<std::uint16_t>& hidden,
+    const std::vector<std::uint16_t>& weight,
+    int row,
+    int col) {
+    float acc = 0.0f;
+    const std::uint16_t* hidden_row = hidden.data() + static_cast<std::size_t>(row) * kHidden;
+    for (int kk = 0; kk < kHidden; ++kk) {
+        acc += bf16_to_f32(hidden_row[kk]) * bf16_to_f32(weight[static_cast<std::size_t>(kk) * kQkvDim + col]);
+    }
+    return f32_to_bf16(acc);
+}
+
+CheckStats compare_projection_sampled(
+    const std::vector<std::uint16_t>& fused,
+    const std::vector<std::uint16_t>& hidden,
+    const std::vector<std::uint16_t>& weight,
+    int m) {
+    const std::vector<int> rows = make_projection_sample_rows(m);
+    const std::vector<int> cols = make_projection_sample_cols();
+    std::vector<std::uint16_t> got;
+    std::vector<std::uint16_t> ref;
+    got.reserve(rows.size() * cols.size());
+    ref.reserve(rows.size() * cols.size());
+
+    for (int row : rows) {
+        for (int col : cols) {
+            got.push_back(fused[static_cast<std::size_t>(row) * kQkvDim + col]);
+            ref.push_back(scalar_projection_value(hidden, weight, row, col));
+        }
+    }
+    return compare_bf16(got, ref);
+}
+
 void print_check_line(const char* name, const CheckStats& stats);
+
+#if FUXI_NOVA_ENABLE_SME
+void run_sme_projection_sampled_check(
+    int m,
+    int m_block,
+    const std::vector<std::uint16_t>& hidden,
+    const std::vector<std::uint16_t>& weight,
+    const std::vector<std::uint16_t>& weight_packed,
+    ThreadTeam& team,
+    AlignedScratch& scratch) {
+    std::vector<std::uint16_t> fused_sme(static_cast<std::size_t>(m) * kQkvDim);
+    const int m_blocks = m / m_block;
+
+    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
+            block_begin * m_block,
+            block_end * m_block,
+            m_block,
+            kQkvDim,
+            kHidden,
+            hidden.data(),
+            kHidden,
+            weight_packed.data(),
+            fused_sme.data(),
+            kQkvDim,
+            scratch.ptrs[static_cast<std::size_t>(tid)]);
+    });
+
+    std::cout << "\nCorrectness: SME fused QKV sampled vs scalar bf16 reference\n";
+    print_check_line("QKV", compare_projection_sampled(fused_sme, hidden, weight, m));
+}
+#endif
 
 #if FUXI_NOVA_ENABLE_SME && FUXI_NOVA_ENABLE_KBLAS
 void run_kblas_vs_sme_check(
@@ -1183,6 +1310,16 @@ int main(int argc, char** argv) {
                       << " ms (offline/static; not counted in hot total)\n";
 
             AlignedScratch scratch(threads, m_block);
+            if (run_check && sme_shape_supported(m, m_block, kQkvDim, kHidden, sme_info.svcntw)) {
+                run_sme_projection_sampled_check(
+                    m,
+                    m_block,
+                    hidden,
+                    weight,
+                    weight_packed,
+                    team,
+                    scratch);
+            }
 #if FUXI_NOVA_ENABLE_KBLAS
             if (run_check && (mode == "both" || mode == "sme") &&
                 sme_shape_supported(m, m_block, kQkvDim, kHidden, sme_info.svcntw)) {

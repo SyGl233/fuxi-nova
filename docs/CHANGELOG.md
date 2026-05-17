@@ -12,6 +12,81 @@
 
 ## 2026-05-17
 
+### 修复 SME-only sampled correctness 编译错误
+
+目标机 `FUXI_NOVA_ENABLE_SME=ON`、`FUXI_NOVA_ENABLE_KBLAS=OFF` 编译 `qkv_projection_flow_bench` 时出现：
+
+```text
+error: 'sme_shape_supported' was not declared in this scope
+```
+
+原因是 `sme_shape_supported()` 原先只在 `FUXI_NOVA_ENABLE_SME && FUXI_NOVA_ENABLE_KBLAS` 条件下编译；新增的 SME-only sampled correctness 在 `KBLAS=OFF` 时也会调用它。
+
+修复：
+
+- 将 `sme_shape_supported()` 的条件编译范围改为 `FUXI_NOVA_ENABLE_SME`。
+- KBLAS 对拍路径仍继续受 `FUXI_NOVA_ENABLE_KBLAS` 控制。
+
+### 分析 Stage 3.4-B m_block sweep，并加入 SME-only sampled correctness
+
+已读取 `logs_nova/stage3-4/B-mblock-sweep.log`。本轮在 SME-only 干净构建下比较 `m_block=64/128/320`：
+
+```text
+m_block=64:
+  projection_pack_only   5.986379 ms
+  projection_kernel_est 117.994654 ms
+  projection            123.981033 ms
+  projection_TF/s         9.134156
+  direct_rope_pack       13.255583 ms
+  total                 137.238430 ms
+
+m_block=128:
+  projection_pack_only   5.679325 ms
+  projection_kernel_est 128.786968 ms
+  projection            134.466293 ms
+  projection_TF/s         8.421903
+  direct_rope_pack       13.989447 ms
+  total                 148.457150 ms
+
+m_block=320:
+  projection_pack_only   6.754330 ms
+  projection_kernel_est 118.935454 ms
+  projection            125.689784 ms
+  projection_TF/s         9.009977
+  direct_rope_pack       12.782184 ms
+  total                 138.473238 ms
+```
+
+结论：
+
+- `m_block=64` 仍是当前默认选择。它的 projection 和 total 都是三组里最优，虽然相对 `320` 的优势不大。
+- `m_block=128` 明显退化，`projection_kernel_est` 增加约 `10.8ms`，说明增大 A block 并没有改善当前 kernel 的 reuse/调度，反而可能增加 L2/调度压力。
+- `m_block=320` 接近 `64`，但 `projection_pack_only` 更高，且 block scratch 规模超过单核 768KiB L2，不适合作为默认策略。
+
+代码调整：
+
+- `qkv_projection_flow_bench` 增加 SME-only sampled correctness。`check` 模式下，SME path 会额外运行一次 QKV projection，并从 fused QKV 中抽样 row/col，用 scalar bf16 reference 逐点对比。
+- sampled check 不依赖 KBLAS，因此可以在 `KBLAS=OFF` 的干净 SME build 中验证 QKV projection 数值，不再为了 correctness 把 OpenMP/KBLAS runtime 带入 benchmark。
+- 抽样覆盖 evenly spaced rows/cols，并显式覆盖 Q/K/V 边界、head_dim 边界、首尾 row/col。输出仍复用 `max_abs/max_rel/p50/p90/p99/bad>1%/bad>5%/nonfinite` 格式。
+
+建议目标机 correctness 命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build/qkv_projection_flow_bench 1 0 64 sme 36 check 64 scalar
+```
+
+注意：
+
+- `windows` 必须让 `M=windows*625` 能被 `m_block` 整除。`windows=64` 和 `128` 对 `m_block=64` 可用，`windows=2` 不可用。
+- sampled correctness 不是最终 dump 对拍。它的作用是先证明 SME QKV projection 本身与 scalar bf16 reference 在抽样点上数值可接受；后续接入 `fuxi_cpp/fuxi_py` hidden dump 后，还需要做端到端 tensor dump 对拍。
+
+工作重心调整：
+
+- 当前 SME QKV projection 性能已经足够作为第一版主线，不应继续把主要时间投入微调单点性能。
+- 下一阶段应尽快实现 pure SME-based Attention full flow：`QKV projection -> RoPE/attention pack -> per window-head attention core -> output layout`，并预留 dump input/output 对拍接口。
+- 细致优化，例如 producer-direct packed、RoPE 融合到 GEMM store、FlashAttention/online softmax，可以放到 full flow 跑通并能和 `fuxi_cpp/fuxi_py` 对拍之后再做。
+
 ### 分析 Stage 3.4-B v6：SME QKV projection 路径恢复到可用性能
 
 已读取 `logs_nova/stage3-4/B-v6.log`。本轮使用 SME-only 干净构建：

@@ -12,6 +12,112 @@
 
 ## 2026-05-17
 
+### 分析 Stage 3.6-A v2：production dump attention+Wo 对拍通过
+
+已读取 `logs_nova/stage3-6/v2.log`。本轮使用 PyTorch 全模型运行导出的 `x_windows`/`attn_windows` dump，并在 Nova 中执行：
+
+```text
+x_windows [128,625,1536]
+  -> SME QKV projection
+  -> RoPE + Q/K/V attention pack
+  -> SME QK
+  -> softmax/mask
+  -> SME PV
+  -> concat heads
+  -> SME Wo
+  -> compare PyTorch self.attn.forward output
+```
+
+验证边界仍限定为 `self.attn.forward()`，不包含外层 `torch.roll`、`window_reverse` 或 residual/gate。block0 使用 no-mask，block1 使用 shifted last-row latitude mask。
+
+block0 结果：
+
+```text
+input_quant_f32_bf16:
+  rmse/ref_std = 0.165734%
+  nonfinite    = 0
+
+freqs_cos/sin_cpp_py:
+  rmse/ref_std = 0.000002%
+  nonfinite    = 0
+
+qkv_proj_vs_f32_ref:
+  rmse/ref_std = 0.196382%
+  p99_abs      = 5.610718
+  ref_std      = 643.797119
+  nonfinite    = 0
+
+attn_output_vs_py:
+  rmse/ref_std = 0.766494%
+  mean_abs     = 0.004951
+  rmse         = 0.008220
+  p99_abs      = 0.031523
+  bad_abs>5e-2 = 316088 / 122880000
+  bad_abs>1e-1 = 23409 / 122880000
+  nonfinite    = 0
+```
+
+block0 性能：
+
+```text
+projection              121.015470 ms, 9.357994 TF/s
+direct_rope_pack         12.403921 ms
+attention_wall          497.324564 ms
+wo_projection            43.085035 ms, 8.761449 TF/s
+full_total_with_wo_wall 677.950975 ms
+```
+
+block1 结果：
+
+```text
+input_quant_f32_bf16:
+  rmse/ref_std = 0.167362%
+  nonfinite    = 0
+
+freqs_cos/sin_cpp_py:
+  rmse/ref_std = 0.000002%
+  nonfinite    = 0
+
+qkv_proj_vs_f32_ref:
+  rmse/ref_std = 0.186359%
+  p99_abs      = 0.089725
+  ref_std      = 9.937045
+  nonfinite    = 0
+
+attn_output_vs_py:
+  rmse/ref_std = 1.143113%
+  mean_abs     = 0.001966
+  rmse         = 0.003339
+  p99_abs      = 0.012638
+  bad_abs>5e-2 = 5556 / 122880000
+  bad_abs>1e-1 = 292 / 122880000
+  nonfinite    = 0
+```
+
+block1 性能：
+
+```text
+projection               183.255451 ms, 6.179691 TF/s
+direct_rope_pack          14.901575 ms
+attention_wall          1600.588143 ms
+wo_projection            103.232087 ms, 3.656686 TF/s
+full_total_with_wo_wall 1906.625099 ms
+```
+
+结论：
+
+- Stage 3.6-A correctness 可以判定通过。`qkv_proj_vs_f32_ref` 的 `rmse/ref_std` 约 `0.19%`，说明 QKV 权重读取、转置、Q/K/V 排列和 SME projection 语义基本正确。
+- RoPE 频率与 PyTorch dump 对齐到 `~2e-6%` 量级，说明当前 Nova 内部生成频率常量可继续使用，不需要把 `freqs_cos/sin` 作为生产输入。
+- 最终 `attn_output_vs_py` 的 `rmse/ref_std` 分别为 `0.766%` 和 `1.143%`，且绝对误差很小、无 NaN/Inf。考虑 Nova 主路径使用 bf16 输入/权重/SME 累加再输出，而 PyTorch reference 是 f32 路径，这个误差水平是健康的。
+- `max_rel` 和 `p99_rel` 仍然很大，但主要来自 reference 接近 0 的位置，不能作为主要判断标准。后续应继续以 `rmse/ref_std`、`p99_abs`、`bad_abs` 和 `nonfinite` 为主。
+- block0 性能健康，`attention+Wo` 全流程约 `678ms`。block1 性能明显异常，`attention_wall` 约 `1601ms`，主要由 `attention_softmax_thread_avg=1188ms` 拉高，同时 `wo_projection` 也从 `43ms` 退化到 `103ms`。由于 block1 只有最后一行窗口启用 mask，mask 本身不应造成 3 倍级别退化，后续需要用重复运行、block1 forced-nomask、block0 forced-mask 等诊断拆分“数据分布/调度抖动/softmax 分支/频率状态”的影响。
+
+工作重心判断：
+
+- correctness 已足够支撑进入下一阶段，不应再停留在 synthetic attention microbench。
+- 下一步应把当前 attention+Wo path 接入 block-level dump bench，继续验证 attention 外围的 norm/gate/residual/MLP 数据流。
+- 性能优化可以并行记录，但短期只做必要诊断；真正的大优化方向仍是后续 FlashAttention/online softmax、producer-direct packed layout、以及减少 full QKV/P/O 中间物化。
+
 ### 修复 SME-only sampled correctness 编译错误
 
 目标机 `FUXI_NOVA_ENABLE_SME=ON`、`FUXI_NOVA_ENABLE_KBLAS=OFF` 编译 `qkv_projection_flow_bench` 时出现：
@@ -1782,3 +1888,339 @@ canonical_rows_padded_640  flop_overhead=2.400%
 ```
 
 该结果只用于验证 shape/padding policy。最终 SME tail/padding 性能仍必须在目标机上测量。
+
+### 实现 Stage 3.5-A attention full-flow bench
+
+新增 `bench/sme_attention_full_flow_bench.cpp` 和 CMake target `sme_attention_full_flow_bench`。
+
+本阶段目标是尽快形成一条可对拍、可投产的 pure SME-based Attention 主线，而不是继续微调单个 microbench。当前 pipeline 为：
+
+```text
+Hidden [windows*625,1536]
+  -> SME fused QKV projection [windows*625,4608]
+  -> direct RoPE + attention-pack Q/K/V [windows,24,640,64]
+  -> SME QK -> softmax -> SME PV
+  -> O packed [windows,24,640,64]
+```
+
+实现决策：
+
+- 不接 Wo projection，Stage 3.5-A 只覆盖 attention core 主体。
+- 不做 FlashAttention，仍完整物化每个 window-head 的 `S/P [640,640]`。
+- 不启用 HBM，继续保持 DDR-first，HBM 留作后续 ablation。
+- 复用 Stage 3.4-B 的 `m_block=64` SME QKV projection 路径和 direct RoPE+pack 路径。
+- 复用 Stage 3.2 的 attention 语义：`S / 8 + optional mask` 后只对前 `625` 个 valid token 做 softmax。
+- mask 语义保持不变：偶数层不 mask；奇数层只对最后一行纬度 window 加 shifted-window mask，经度方向自然回绕。
+- 每个 window-head 内仍显式做 `Q/KT/V/P` 的 SME micro-pack。这是 v0 可运行路径，长期应由 producer-direct-packed 和 online/FlashAttention 消除。
+
+计时口径：
+
+- `projection` 是当前真实 QKV projection hot path，包含 scratch A pack。
+- `projection_pack_only_diag` 和 `projection_kernel_est_diag` 只是延续 Stage 3.4-B 的诊断口径，不计入 `full_total_wall`。
+- `attention_*_thread_avg` 是 worker 活跃时间按线程数平均，不应与 `attention_wall` 严格相加。
+- `attention_wall` 和 `full_total_wall` 是判断并行端到端性能的主指标。
+
+correctness：
+
+- `check` 模式会做 sampled SME fused QKV vs scalar bf16 reference。
+- `check` 模式还会抽样若干 `(window, head)`，用 portable bf16 reference 对比 attention 输出 `O [640,64]`。
+- 当前 correctness 仍基于 synthetic hidden/weight；下一步应接真实 hidden dump 和真实 packed weight。
+
+文档更新：
+
+- `docs/08_benchmark_guide.md` 已加入 `sme_attention_full_flow_bench` 的参数、编译方式、推荐运行命令和输出解释。
+
+本地验证：
+
+```text
+cmake -S . -B build-stage35-local -DCMAKE_BUILD_TYPE=Release -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_BUILD_SMOKE=OFF -DFUXI_NOVA_ENABLE_SVE=OFF -DFUXI_NOVA_ENABLE_SME=OFF -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build build-stage35-local --target sme_attention_full_flow_bench -j 8
+./build-stage35-local/sme_attention_full_flow_bench 1 0 64 2 nocheck 64 scalar nomask
+```
+
+结果确认：
+
+```text
+build: SVE=OFF SME=OFF SME_OPENMP_WORKER=OFF
+SME build=OFF. Reconfigure with -DFUXI_NOVA_ENABLE_SME=ON on the target machine.
+This target intentionally has no scalar full-flow mode because Stage 3.5-A is validating the SME production path.
+```
+
+目标机建议运行：
+
+```bash
+cmake -S . -B build-attn \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=ON \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build build-attn --target sme_attention_full_flow_bench -j $(nproc)
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 3 1 128 36 nocheck 64 sve both
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 1 0 64 36 check 64 scalar both
+```
+
+### Stage 3.5-A2 correctness 增强
+
+根据 `logs_nova/stage3-5/A-v1.log` 的结果，Stage 3.5-A 性能和基础 correctness 都较健康：
+
+```text
+128 windows, post=sve, nocheck:
+  nomask_even full_total_wall              675.030071 ms
+  shifted_last_row_mask_odd full_total_wall 702.020031 ms
+
+64 windows, post=scalar, check:
+  QKV max_abs=0.000122 max_rel=0.507614% bit_mismatch=3 / 7140
+  sampled O slices max_rel < 1%, nonfinite=0
+```
+
+但 A-v1 的 correctness 仍有两个盲区：
+
+- attention O reference 从已经生成好的 packed Q/K/V 出发，不能独立验证 `fused QKV -> RoPE -> packed Q/K/V` 的语义。
+- `windows=64` 不覆盖最后一行纬度 window，所以 `shifted_last_row_mask_odd` 的 `masked_windows=0`，实际没有验证 mask 路径。
+
+本次在 `sme_attention_full_flow_bench` 的 `check` 模式中新增 Stage 3.5-A2 检查：
+
+- `sampled direct RoPE+attention-pack vs scalar fused-QKV reference`：抽样多个 window、token、head，并对全部 `head_dim=64` 维度比较 `Q_rope_pack`、`K_rope_pack`、`V_pack`。
+- padding check：抽样 padding token，检查 `Q_padding`、`K_padding`、`V_padding` 是否全为 0。
+- `O_packed[...]`：保留原有口径，从 packed Q/K/V 出发做 portable bf16 attention reference，用于隔离验证 QK/softmax/PV core。
+- `O_fused[...]`：新增语义 reference，从 fused QKV 出发，用 scalar RoPE 生成 Q/K/V，再做 portable bf16 attention reference，用于覆盖 RoPE/pack 语义。
+- attention coverage 输出：打印 `masked_slices` 和 `masked_windows_available`。若 `windows=64` 导致没有覆盖最后一行纬度窗口，会显式输出 warning。
+
+推荐 A2 目标机运行：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 1 0 128 36 check 64 scalar both
+```
+
+解释：
+
+- `windows=128` 是为了覆盖 window `112..127` 的最后一行纬度窗口，从而真正验证 shifted mask。
+- `post=scalar` 作为 correctness 路径更容易解释；若要同时验证 SVE RoPE 后处理，可另跑 `post=sve`。
+- A2 仍然使用 synthetic hidden/weight。下一阶段接真实 hidden dump 后，还需要做 dump-level correctness。
+
+本地验证：
+
+```text
+cmake --build build-stage35-local --target sme_attention_full_flow_bench -j 8
+./build-stage35-local/sme_attention_full_flow_bench 1 0 64 2 nocheck 64 scalar nomask
+```
+
+结果确认本地 `SME=OFF` 路径仍可编译并正常退出。
+
+### 分析 Stage 3.5-A2 结果并实现 Stage 3.5-B Wo projection
+
+`logs_nova/stage3-5/A-v2.log` 显示 A2 correctness 覆盖后仍然健康。
+
+性能摘要：
+
+```text
+post=scalar, windows=128, check:
+  nomask_even full_total_wall              673.443004 ms
+  shifted_last_row_mask_odd full_total_wall 720.226554 ms
+
+post=sve, windows=128, check:
+  nomask_even full_total_wall              682.061576 ms
+  shifted_last_row_mask_odd full_total_wall 700.846496 ms
+```
+
+correctness 摘要：
+
+```text
+QKV:
+  compared=7140, bit_mismatch=3, nonfinite=0
+
+RoPE/pack:
+  rope_pack_sample_coverage windows=6 tokens=7 heads=4 dims=all includes_last_row_window=yes
+  Q_rope_pack/K_rope_pack/V_pack bit_mismatch=0
+  Q_padding/K_padding/V_padding bit_mismatch=0
+
+Attention:
+  nomask_even masked_slices=0
+  shifted_last_row_mask_odd masked_slices=3, masked_windows_available=16
+  O_packed 和 O_fused 的误差一致，max_rel < 1%，nonfinite=0
+```
+
+结论：
+
+- A2 已经补上 A-v1 的主要盲区：RoPE/pack 语义独立通过，padding 清零通过，last-row shifted mask 也被覆盖。
+- `O_packed` 与 `O_fused` 的结果一致，说明 attention core correctness 不再只依赖“共享 packed Q/K/V”这一弱口径。
+- 该结果仍然是 synthetic hidden/weight 下的 correctness。接真实 dump 后仍需要做 dump-level 对拍。
+
+新增 Stage 3.5-B：
+
+- `sme_attention_full_flow_bench` 增加第 9 个参数 `wo`，默认 `nowo`，因此旧 Stage 3.5-A 命令保持兼容。
+- `wo=wo` 时，pipeline 变为：
+
+```text
+Hidden -> SME QKV -> RoPE/pack -> SME QK -> softmax -> SME PV -> O packed
+  -> concat heads [windows*625,1536]
+  -> SME Wo projection [windows*625,1536]
+```
+
+实现细节：
+
+- `O packed [window,head,token,dim]` 先显式重排为 `Wo input [window*625+token, head*64+dim]`。
+- Wo projection 复用现有 `gemm_4za_scratch_packed_b_range`，shape 为 `M x 1536` 乘 `1536 x 1536`。
+- Wo 权重仍使用 synthetic bf16，并做 offline/static `pack_b_2way`，不计入 hot path。
+- 输出新增 `wo_input_layout`、`wo_projection`、`wo_total`、`pre_wo_total_wall_est`、`full_total_with_wo_wall` 和 `wo_projection_TF/s`。
+- correctness 新增 `Wo_input` layout sampled check 和 `Wo_proj` sampled scalar dot-product check。
+
+推荐 Stage 3.5-B 目标机运行：
+
+```bash
+# 性能
+numactl --physcpubind=0-35 --localalloc \
+  ./build/sme_attention_full_flow_bench 3 1 128 36 nocheck 64 sve both wo
+
+# correctness
+numactl --physcpubind=0-35 --localalloc \
+  ./build/sme_attention_full_flow_bench 1 0 128 36 check 64 scalar both wo
+```
+
+当前边界：
+
+- 这仍不是最终生产 layout。Wo 前的 `O packed -> concat heads` 是显式 reorder，长期应让 PV 或 attention epilogue 直接生成 Wo 所需的 row-major/packed layout。
+- Wo projection 当前和 QKV projection 一样使用 scratch-pack A 的通用 SME GEMM 路径，先用于投产和对拍，不在本阶段继续做 kernel 特化。
+- 还没有接真实 `wo` 权重和 dump。下一步应从 synthetic correctness 转到真实 dump correctness。
+
+本地验证：
+
+```text
+cmake --build build-stage35-local --target sme_attention_full_flow_bench -j 8
+./build-stage35-local/sme_attention_full_flow_bench 1 0 64 2 nocheck 64 scalar nomask wo
+```
+
+结果确认本地 `SME=OFF` 路径仍可编译并正常退出，且命令行能识别 `wo=on`。
+
+新增 Stage 3.6-A 准备：PyTorch production attention dump
+
+- 在 `fuxi_py/model.py` 增加环境变量控制的 `NovaDumpManager`，默认关闭；只有设置 `FUXI_NOVA_DUMP_ROOT` 时才写出 FuxiNova production dump。
+- `SwinBlock` 新增 `block_index`，在构造 30 个 block 时写入层号。
+- dump 点放在 `SwinBlock.swin_attention()` 内部的 `self.attn.forward()` 边界：
+
+```text
+x_windows = window_partition(shifted_x, window_size).view(-1,625,1536)
+  -> dump blockXX_attn_input
+self.attn(x_windows, freqs_cos, freqs_sin, mask)
+  -> dump blockXX_attn_output
+```
+
+- 该 dump 明确对齐 Nova 当前已经实现的 attention core 语义：QKV projection、RoPE、QK、softmax/mask、PV、Wo。不覆盖外层 `torch.roll`、`window_reverse`、inverse roll。
+- dump dtype 统一为 `f32`，匹配当前 Python `model.float()` reference 语义；后续 Nova dump bench 读取后自行做 bf16 量化输入和误差统计。
+- 支持 selector：`block0.attn`、`block1.attn`、`attn`、`freqs`、`all`。默认 selector 为 `block0.attn,block1.attn`。
+- 可选 `freqs` dump 会写出 `freqs_cos/freqs_sin [80000,32]`，用于诊断 C++ 与 PyTorch RoPE 常量生成是否一致；生产 bench 默认仍应由 Nova 自行生成 freqs。
+- `fuxi_py/main.py` 增加路径覆盖环境变量：`FUXI_CKPT_PATH`、`FUXI_INPUT_BIN`、`FUXI_FORCING_DIR`、`FUXI_FORCING_TIME`；未设置时保持原默认路径。
+- `fuxi_nova/tools/export_attn_weights.py` 新增 PyTorch checkpoint attention 权重导出工具，可从 `.pt` 中导出 block0/block1 的 `wq/wk/wv/wo` 到 Nova 约定目录：
+
+```text
+weights/decoder_layers_0_attn_wq_weight.bin
+weights/decoder_layers_0_attn_wq_weight.bin.transposed
+...
+```
+
+其中 `.bin` 是 PyTorch `Linear.weight [out,in]` 原始顺序，`.bin.transposed` 是 Nova GEMM 使用的 `[in,out]` row-major 顺序。默认导出 bf16；可用 `--dtype both` 同时导出 `weights_f32/` 诊断文件。
+- 为本地生成 PyTorch dump，`fuxi_py/main.py` 的默认路径改为当前工作区内：
+
+```text
+fuxi_py/model/fuxi.pt
+fuxi_py/model/{mean,std,const,channel_mask}.nc
+fuxi_py/data/fp32_input.bin
+fuxi_py/data/fp32_forcing.bin
+```
+
+仍保留 `FUXI_CKPT_PATH`、`FUXI_INPUT_BIN`、`FUXI_FORCING_DIR`、`FUXI_FORCING_TIME` 覆盖。
+- 新增 `fuxi_nova/tools/upload_stage3_6_assets.sh`，用于从本地同步 Stage 3.6 dump 和可选权重到目标机默认路径 `920F:~/shy/fuxi_nova/...`。
+- 为节省本地磁盘空间，`fuxi_py/model.py` 的 legacy `Outputer.output_to_file()` 改为 no-op；`print_stats()` 只打印统计，不再写 `../test_output/*.bin`。后续 Python dump 只由 `FUXI_NOVA_DUMP_ROOT/FUXI_NOVA_DUMP` 控制。
+- `sme_attention_full_flow_bench.cpp` 新增 Stage 3.6-A `dump` 模式，并在 CMake 中新增 `attention_dump_flow_bench` target。该模式读取 PyTorch `x_windows/attn_windows` f32 dump 和真实 block attention 权重，复用 Stage 3.5-B SME pipeline 做端到端对拍。
+
+Stage 3.6-A bench 参数：
+
+```text
+attention_dump_flow_bench dump \
+  [dump_root=dump/stage3_6/py_ref/latest/rank000] \
+  [weight_root=.] \
+  [block=0] \
+  [repeat=3] \
+  [warmup=1] \
+  [threads=36] \
+  [m_block=64] \
+  [post=sve|scalar]
+```
+
+输出新增：
+
+```text
+input_quant_f32_bf16  PyTorch f32 x_windows dump 量化到 bf16 的误差
+freqs_cos/sin_cpp_py  可选 RoPE freqs dump 与 C++ 生成结果的误差
+attn_output_vs_py     Nova bf16/SME self.attn output vs PyTorch f32 attn_windows dump
+```
+
+本地验证：
+
+```text
+python3 -m py_compile fuxi_py/model.py fuxi_py/main.py fuxi_py/inference.py fuxi_nova/tools/export_attn_weights.py
+cmake -S fuxi_nova -B fuxi_nova/build-stage36-local -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_ENABLE_SME=OFF -DFUXI_NOVA_ENABLE_SVE=OFF
+cmake --build fuxi_nova/build-stage36-local --target attention_dump_flow_bench -j 8
+./fuxi_nova/build-stage36-local/attention_dump_flow_bench dump
+```
+
+本地 `SME=OFF` smoke 会在加载 dump 前退出，确认 target、参数入口和非 SME 编译路径正常。
+
+Stage 3.6-A v1 初步分析：
+
+```text
+block0:
+  input_quant_f32_bf16:
+    mean_abs=0.010977, rmse=0.069115, p99_abs=0.340179
+    max_rel=0.390625%, p99_rel=0.346470%, nonfinite=0
+  freqs_cos/sin_cpp_py:
+    max_abs=0, max_rel≈0.000012%, nonfinite=0
+  attn_output_vs_py:
+    max_abs=0.824091, mean_abs=0.004951, rmse=0.008220, p99_abs=0.031523
+    p50_rel=2.020865%, p90_rel=20.973635%, p99_rel=216.976410%
+    nonfinite=0
+```
+
+判断：
+
+- `freqs` 完全对齐，说明 RoPE 常量生成不是误差来源。
+- `nonfinite=0`，且性能路径正常，说明当前没有 NaN/Inf 或明显执行失败。
+- 相对误差很大不能直接判定语义错误，因为 PyTorch reference 输出存在大量接近 0 的元素；近零元素会把相对误差放大。
+- block0 reference 输出本地统计显示 `std≈1.072`、`p99_abs≈5.539`；因此 `mean_abs≈0.00495` 和 `p99_abs≈0.0315` 更像是 bf16 input/weight/GEMM/softmax 与 PyTorch f32 SDPA 之间的数值差异，而不是完全错位。
+- 但仍需补充更清晰的 v2 诊断，特别是 QKV projection 是否对齐 f32 reference。
+
+Stage 3.6-A v2 诊断改动：
+
+- `FloatCheckStats` 增加 `ref_mean/ref_std/rmse/ref_std`，让输出误差能按 reference 尺度归一化。
+- 增加 `bad_abs>5e-2` 和 `bad_abs>1e-1`，避免只看过严的 `bad_abs>1e-2`。
+- 若存在 `weights_f32/`，dump bench 会输出 sampled `qkv_proj_vs_f32_ref`，用 Python f32 dump input 和 f32 transposed QKV 权重计算 sampled reference，用于排查权重顺序、QKV 拼接顺序和 projection 语义。
+
+推荐 Python 生成 dump 命令：
+
+```bash
+cd fuxi_py
+mkdir -p ../fuxi_nova/dump/stage3_6/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage3_6/py_ref/latest \
+FUXI_NOVA_DUMP=block0.attn,block1.attn,freqs \
+python3 main.py
+```
+
+预期输出：
+
+```text
+../fuxi_nova/dump/stage3_6/py_ref/latest/rank000/
+  manifest.json
+  010_freqs_cos_f32_RopeFreqs_80000x32.bin
+  011_freqs_sin_f32_RopeFreqs_80000x32.bin
+  100_block00_attn_input_f32_AttnWindows_128x625x1536.bin
+  101_block00_attn_output_f32_AttnWindows_128x625x1536.bin
+  110_block01_attn_input_f32_AttnWindows_128x625x1536.bin
+  111_block01_attn_output_f32_AttnWindows_128x625x1536.bin
+```

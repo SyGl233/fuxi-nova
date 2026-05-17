@@ -1,8 +1,0 @@
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/fuxi_nova_core.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/memory_bandwidth_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/sme_tail_padding_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/sme_attention_slice_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/qkv_flow_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/qkv_projection_flow_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/edit_cache.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-rope-local/CMakeFiles/rebuild_cache.dir

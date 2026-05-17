@@ -1,2 +1,0 @@
-/usr/bin/ar qc libfuxi_nova_core.a CMakeFiles/fuxi_nova_core.dir/src/debug_dump.cpp.o CMakeFiles/fuxi_nova_core.dir/src/memory_plan.cpp.o CMakeFiles/fuxi_nova_core.dir/src/weight_store.cpp.o
-/usr/bin/ranlib libfuxi_nova_core.a

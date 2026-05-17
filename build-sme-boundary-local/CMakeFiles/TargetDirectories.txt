@@ -1,9 +1,0 @@
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/fuxi_nova_core.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/memory_bandwidth_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/sme_tail_padding_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/sme_attention_slice_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/qkv_flow_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/qkv_projection_flow_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/qkv_projection_layout_isolation_bench.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/edit_cache.dir
-/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova/build-sme-boundary-local/CMakeFiles/rebuild_cache.dir

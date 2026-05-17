@@ -4,7 +4,7 @@
 
 ## 总览
 
-当前 `bench/` 下有 6 个可执行 benchmark：
+当前 `bench/` 下有 7 个可执行 benchmark：
 
 ```text
 memory_bandwidth_bench          # 纯内存/NUMA/HBM 诊断
@@ -12,6 +12,7 @@ sme_tail_padding_bench          # Stage 3.1: SME tail/padding 策略
 sme_attention_slice_bench       # Stage 3.2: 单 window-head attention core
 qkv_flow_bench                  # Stage 3.4-A: post-GEMM Q/K/V layout flow
 qkv_projection_flow_bench       # Stage 3.4-B: Hidden -> fused QKV -> attention-ready Q/K/V
+sme_attention_full_flow_bench   # Stage 3.5-A: SME QKV -> RoPE/pack -> QK/softmax/PV attention core
 qkv_projection_layout_isolation_bench # Stage 3.4-B 诊断：同源码但隔离 KBLAS/SME/OpenMP 链接
 ```
 
@@ -92,6 +93,7 @@ cmake --build build --target sme_tail_padding_bench -j $(nproc)
 cmake --build build --target sme_attention_slice_bench -j $(nproc)
 cmake --build build --target qkv_flow_bench -j $(nproc)
 cmake --build build --target qkv_projection_flow_bench -j $(nproc)
+cmake --build build --target sme_attention_full_flow_bench -j $(nproc)
 cmake --build build --target qkv_projection_layout_isolation_bench -j $(nproc)
 ```
 
@@ -609,6 +611,277 @@ sme_scratch_fused_qkv_then_direct_pack_scalar_post / _sve_post
 - 当前 `direct_rope_pack` 通过 per-thread scratch 把 fused QKV row-major 源转换成 attention packed Q/K/V；它不是最终形态。
 - `post=sve` 不是复用 Stage 3.4-A 的 compact in-place SVE RoPE，而是在 `fused QKV row-major -> scratch -> packed Q/K/V` direct postprocess 内部直接向量化每个 head row 的 RoPE。
 - 如果 `direct_rope_pack` 显著慢于 `qkv_flow_bench` 或 `memory_bandwidth_bench` 的 pack-only，应先做 layout/postprocess variant，不应直接归因于 SME GEMM。
+
+## sme_attention_full_flow_bench
+
+目的：
+
+- Stage 3.5-A：把已验证的 QKV projection 路径和 attention core 路径串成一个 production-like 全流程。
+- Stage 3.5-B：在 A 路径之后追加 `O packed -> concat heads -> Wo projection`。
+- 验证 `Hidden -> fused QKV -> RoPE/pack -> QK -> softmax -> PV -> optional Wo` 的基础功能和分段性能。
+- 为后续接真实 hidden dump、producer-direct-packed 和 FlashAttention ablation 提供第一条可运行主线。
+
+pipeline：
+
+```text
+Hidden [windows*625,1536]
+  -> SME fused QKV projection [windows*625,4608]
+  -> direct RoPE + attention-pack Q/K/V [windows,24,640,64]
+  -> for each window-head:
+       SME QK: Q [640,64] x K^T [64,640] -> S [640,640]
+       softmax: S / 8 + optional shifted-last-row mask, only valid 625 tokens
+       SME PV: P [640,640] x V [640,64] -> O [640,64]
+  -> O packed [windows,24,640,64]
+  -> optional concat heads [windows*625,1536]
+  -> optional SME Wo [windows*625,1536]
+```
+
+编译：
+
+```bash
+cmake -S . -B build-attn \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=ON \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build build-attn --target sme_attention_full_flow_bench -j $(nproc)
+```
+
+参数：
+
+```text
+./build-attn/sme_attention_full_flow_bench \
+  [repeat=3] \
+  [warmup=1] \
+  [windows=128] \
+  [threads=36] \
+  [correctness=nocheck] \
+  [m_block=64] \
+  [post=scalar] \
+  [mask_mode=both] \
+  [wo=nowo]
+
+correctness:
+  check
+  nocheck
+
+post:
+  scalar    # 标量 direct RoPE+pack
+  sve       # SVE direct RoPE+pack；需要 FUXI_NOVA_ENABLE_SVE=ON
+
+mask_mode:
+  nomask    # 偶数层语义，所有 window 不加 mask
+  odd/mask  # 奇数层语义，只对最后一行纬度 window 加 shifted-window mask
+  both
+
+wo:
+  nowo/attn # Stage 3.5-A，停在 O packed
+  wo        # Stage 3.5-B，追加 O packed -> concat heads -> SME Wo
+```
+
+推荐运行：
+
+```bash
+# 主要性能路径，完整 128 windows x 24 heads
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 3 1 128 36 nocheck 64 sve both
+
+# Stage 3.5-B：追加 Wo projection
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 3 1 128 36 nocheck 64 sve both wo
+
+# Stage 3.5-A2 correctness 路径。推荐 windows=128，才能覆盖最后一行纬度 window 的 shifted mask。
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 1 0 128 36 check 64 scalar both
+
+# Stage 3.5-B correctness：同时验证 Wo input layout 和 Wo projection
+numactl --physcpubind=0-35 --localalloc \
+  ./build-attn/sme_attention_full_flow_bench 1 0 128 36 check 64 scalar both wo
+```
+
+输出重点：
+
+```text
+projection                       SME fused QKV projection，包含当前 scratch A pack
+projection_pack_only_diag        单独诊断 A pack 成本，不计入 full_total_wall
+projection_kernel_est_diag       projection - projection_pack_only_diag，仅作估算
+direct_rope_pack                 fused QKV -> Q/K/V attention packed layout
+attention_input_pack_thread_avg  每个 window-head 内 Q/KT/V SME micro-pack 的每线程平均活跃时间
+attention_qk_thread_avg          QK 的每线程平均活跃时间
+attention_softmax_thread_avg     softmax 的每线程平均活跃时间
+attention_p_pack_thread_avg      PV 前 P A-side pack 的每线程平均活跃时间
+attention_pv_thread_avg          PV 的每线程平均活跃时间
+attention_worker_thread_avg_total 以上 window-head 内分段的每线程平均总活跃时间
+attention_wall                   attention core 并行墙钟时间
+wo_input_layout                  O packed -> [windows*625,1536] concat-head layout，只有 wo=on 时输出
+wo_projection                    SME Wo projection，只有 wo=on 时输出
+wo_total                         wo_input_layout + wo_projection，只有 wo=on 时输出
+pre_wo_total_wall_est            QKV projection + RoPE/pack + attention core 的估算墙钟时间，只有 wo=on 时输出
+full_total_wall                  QKV projection + RoPE/pack + attention core 的墙钟时间，只有 wo=off 时输出
+full_total_with_wo_wall          QKV projection + RoPE/pack + attention core + Wo 的墙钟时间，只有 wo=on 时输出
+nonfinite                        fused QKV、packed Q/K/V、O 的 NaN/Inf 检查
+sampled QKV correctness          sampled fused QKV vs scalar dot-product reference
+sampled RoPE/pack correctness    sampled fused QKV -> scalar RoPE/pack vs packed Q/K/V，并检查 padding 清零
+sampled O packed-reference       O vs portable bf16 attention reference starting from packed Q/K/V
+sampled O fused-reference        O vs portable bf16 semantic reference starting from fused QKV + scalar RoPE
+sampled Wo correctness           Wo input concat layout 和 Wo projection sampled scalar check，只有 wo=on 时输出
+```
+
+解释边界：
+
+- `wo=nowo` 是 Stage 3.5-A attention-only 路径；`wo=wo` 是 Stage 3.5-B attention+Wo 路径。
+- 当前仍没有接真实 dump 输入。
+- 当前不是 FlashAttention，仍完整物化每个 slice 的 `S/P [640,640]`，并在每个 window-head 内显式做 `Q/KT/V/P` 的 SME micro-pack。
+- 当前 Wo 前需要显式做 `O packed [window,head,token,dim] -> [windows*625,1536]` 的 concat-head layout。长期应让 PV 或 attention epilogue 直接产生 Wo 所需 layout，避免这次额外 reorder。
+- `attention_*_thread_avg` 是 worker 活跃时间按线程数平均后的指标，不应与 `attention_wall` 严格相加。判断端到端性能时，A 路径看 `attention_wall/full_total_wall`，B 路径看 `full_total_with_wo_wall`。
+- `projection_pack_only_diag` 和 `projection_kernel_est_diag` 只用于延续 Stage 3.4-B 的分解口径。真实 hot path 当前仍以 `projection` 和 `full_total_wall` 为准。
+- Stage 3.5-A2 后，`check` 模式会显式提示 `masked_slices` 和 `masked_windows_available`。如果用 `windows=64`，不会覆盖最后一行纬度窗口，`shifted_last_row_mask_odd` 实际不会验证 mask；要验证 mask 必须用 `windows=128`。
+- 长期优化方向是让 QKV projection + RoPE 直接产出 attention consumer layout，进一步消除 `attention_input_pack_thread_avg`；再用 online/FlashAttention 消除 `S/P` 物化和 `p_pack`。
+
+## Stage 3.6-A：Production Dump Attention+Wo 对拍
+
+目标：用 Python 全流程生成的真实 `self.attn.forward()` 边界 dump，对拍 Nova SME attention+Wo。该 bench 不验证外层 `torch.roll/window_reverse/inverse roll`，只验证：
+
+```text
+x_windows [128,625,1536]
+  -> SME QKV projection
+  -> RoPE + attention pack
+  -> SME QK
+  -> softmax/mask
+  -> SME PV
+  -> O packed -> concat heads
+  -> SME Wo
+  -> attn_windows [128,625,1536]
+```
+
+### 1. 本地生成 PyTorch dump
+
+把输入资产放在：
+
+```text
+fuxi_py/model/fuxi.pt
+fuxi_py/model/{mean,std,const,channel_mask}.nc
+fuxi_py/data/fp32_input.bin
+fuxi_py/data/fp32_forcing.bin
+```
+
+运行：
+
+```bash
+cd fuxi_py
+mkdir -p ../fuxi_nova/dump/stage3_6/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage3_6/py_ref/latest \
+FUXI_NOVA_DUMP=block0.attn,block1.attn,freqs \
+python3 main.py
+```
+
+注意：Stage 3.6 后，`print_stats()` 只打印统计，不再写 legacy `../test_output/*.bin`。磁盘输出只由 `FUXI_NOVA_DUMP_ROOT/FUXI_NOVA_DUMP` 控制。
+
+### 2. 从同一 checkpoint 导出 attention 权重
+
+必须使用生成 dump 的同一个 `fuxi.pt`：
+
+```bash
+cd fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 \
+  --dtype bf16
+```
+
+bench 消费 `.bin.transposed`：
+
+```text
+weights/decoder_layers_0_attn_wq_weight.bin.transposed
+weights/decoder_layers_0_attn_wk_weight.bin.transposed
+weights/decoder_layers_0_attn_wv_weight.bin.transposed
+weights/decoder_layers_0_attn_wo_weight.bin.transposed
+```
+
+### 3. 上传到目标机
+
+```bash
+cd fuxi_nova
+tools/upload_stage3_6_assets.sh
+```
+
+默认上传到：
+
+```text
+920F:~/shy/fuxi_nova/dump/stage3_6/py_ref/latest/
+920F:~/shy/fuxi_nova/weights/
+```
+
+### 4. 目标机编译和运行
+
+编译：
+
+```bash
+cd ~/shy/fuxi_nova
+cmake -S . -B build-stage36 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SVE=ON \
+  -DFUXI_NOVA_ENABLE_SME=ON \
+  -DFUXI_NOVA_ENABLE_KBLAS=OFF
+cmake --build build-stage36 --target attention_dump_flow_bench -j $(nproc)
+```
+
+运行 block0 no-mask：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage36/attention_dump_flow_bench \
+  dump dump/stage3_6/py_ref/latest . 0 3 1 36 64 sve
+```
+
+运行 block1 shifted-last-row mask：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage36/attention_dump_flow_bench \
+  dump dump/stage3_6/py_ref/latest . 1 3 1 36 64 sve
+```
+
+参数顺序：
+
+```text
+attention_dump_flow_bench dump \
+  [dump_root=dump/stage3_6/py_ref/latest/rank000] \
+  [weight_root=.] \
+  [block=0] \
+  [repeat=3] \
+  [warmup=1] \
+  [threads=36] \
+  [m_block=64] \
+  [post=sve|scalar]
+```
+
+`dump_root` 可以指向 `latest` 或 `latest/rank000`；bench 会自动识别 `rank000/manifest.json`。
+
+输出重点：
+
+```text
+input_quant_f32_bf16  PyTorch f32 input dump 量化到 bf16 的误差
+freqs_cos/sin_cpp_py  可选 freqs dump 与 C++ 生成 RoPE 常量的误差
+qkv_proj_vs_f32_ref    如果存在 weights_f32/，sampled 检查 QKV projection vs f32 reference
+projection            真实 block attention QKV projection
+direct_rope_pack      真实 fused QKV -> packed Q/K/V
+attention_wall        QK + softmax + PV
+wo_projection         真实 block Wo projection
+attn_output_vs_py     Nova bf16/SME output vs PyTorch f32 attn_windows dump
+```
+
+解释边界：
+
+- block0 对应 Python `self.attn(x_windows, mask=None)`。
+- block1 的 `x_windows` 已经包含 Python 外层 `torch.roll(-12,-12)` 和 `window_partition` 的结果；bench 只应用 shifted-last-row mask，不验证 shift index mapping。
+- `attn_output_vs_py` 不应期待 bitwise 一致。PyTorch reference 是 f32 Linear + SDPA，Nova 是 bf16 input/weight + SME GEMM + bf16 softmax/PV/Wo。重点看 `nonfinite=0`、`p99_abs/p99_rel`、`bad_rel>5%` 是否可接受。
+- 近零 reference 会显著放大相对误差，因此 Stage 3.6-A v2 输出增加 `ref_std` 和 `rmse/ref_std`。判断是否错位时优先同时看 `mean_abs/rmse/p99_abs`、`rmse/ref_std`、`bad_abs>0.05/0.1`，不要只看 `max_rel/p99_rel`。
 
 ## 当前带宽结论对后续优化的影响
 

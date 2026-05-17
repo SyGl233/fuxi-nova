@@ -1,1 +1,0 @@
-/usr/bin/c++ -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/sme_tail_padding_bench.dir/bench/sme_tail_padding_bench.cpp.o -o sme_tail_padding_bench  libfuxi_nova_core.a

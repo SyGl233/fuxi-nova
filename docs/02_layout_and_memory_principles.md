@@ -103,6 +103,7 @@ static constexpr int kHeadDim = 64;
 static constexpr int kWindowH = 25;
 static constexpr int kWindowW = 25;
 static constexpr int kWindowTokens = 625;
+static constexpr int kWindowTokensPadded = 640;
 static constexpr int kWindows = 128;
 static constexpr int kAttnTile = 128;
 static constexpr int kBlocks = 30;
@@ -207,7 +208,7 @@ v1: producer directly writes consumer packed layout
 当前建议：
 
 1. 第一版正确性路径优先实现 v0，显式保留 pack stage 并计时。
-2. QKV 是第一批升级到 v1 的目标，因为 Q/K/V 总量约 `703.1 MiB bf16`，且 producer 和 attention consumer 紧邻。
+2. QKV 是第一批升级到 v1 的目标，因为 Q/K/V compact 总量约 `703.1 MiB bf16`，padded attention layout 总量约 `720.0 MiB bf16`，且 producer 和 attention consumer 紧邻。
 3. Block boundary 仍保持 `HiddenWindowMajor`，不因 QKV 或 FFN 的 packing 需求改变。
 4. 如果某个 v1 direct writer 失败或精度不稳定，必须能 fallback 到 v0 显式 pack 路径对拍。
 
@@ -220,18 +221,26 @@ Q/K/V logical shape:
   [window][head][window_token][head_dim]
 ```
 
-目标物理 layout 可能进一步按 tile 拆分：
+目标物理 layout 进一步按 tile 拆分，并在 attention consumer layout 中把 token 维度从 625 pad 到 640：
 
 ```text
 QPackedAttention:
+  valid tokens: 625
+  padded tokens: 640
   [window][head][q_block][q_local][dim_pair/interleave]
 
 KPackedAttention:
+  valid tokens: 625
+  padded tokens: 640
   [window][head][k_block][dim_pair][k_local]
 
 VPackedAttention:
+  valid tokens: 625
+  padded tokens: 640
   [window][head][v_block][v_local][dim/interleave]
 ```
+
+Padding 只进入 attention consumer packed layout，不进入 block boundary canonical layout。`HiddenWindowMajor` 仍保持 `[128,625,1536]`，避免 QKV/WO/FFN/RMSNorm/residual 被迫处理 2.4% dummy token。
 
 精确公式取决于最终选择的 SME attention kernel。关键要求是 QKV projection 加 RoPE 最终应该直接写出这个 layout：
 
@@ -242,7 +251,7 @@ HiddenWindowMajor
   -> QKV output in simple contiguous window/head layout
   -> RoPE
   -> explicit pack_qkv_attention
-  -> QPackedAttention / KPackedAttention / VPackedAttention
+  -> QPackedAttention / KPackedAttention / VPackedAttention [128,24,640,64]
 ```
 
 v1 优化路径：
@@ -251,7 +260,7 @@ v1 优化路径：
 HiddenWindowMajor
   -> fused QKV SME/KBLAS reference
   -> RoPE while registers/cache are hot
-  -> QPackedAttention / KPackedAttention / VPackedAttention
+  -> QPackedAttention / KPackedAttention / VPackedAttention [128,24,640,64]
 ```
 
 这可以避免：
@@ -274,7 +283,7 @@ FfnIntermediate:
   shape: [80000,4096]
 ```
 
-这与 PyTorch 模型概念上的 channel layout 一致，但 token 行顺序可以继承 `HiddenWindowMajor`。之前测量已经说明，把这些中间结果放入 HBM 是非常有效的。
+这与 PyTorch 模型概念上的 channel layout 一致，但 token 行顺序可以继承 `HiddenWindowMajor`。之前测量已经说明，把这些中间结果放入 HBM 是有效路径之一，但在 FuxiNova 第一版中 HBM 只作为 ablation 开关，不进入默认实现。
 
 未来可以设计 streaming layout，避免完整物化：
 
@@ -295,19 +304,39 @@ FuxiNova v0 应该先使用静态分配：
 - 每个 `BufferId` 的 HBM/DDR placement 显式指定。
 - 即使第一版 allocator 很简单，也要记录 buffer lifetime。
 
-第一版策略建议：
+第一版默认策略：DDR-first。
+
+理由：
+
+- 不做 FlashAttention 时，完整物化 `S/P [640,640]` 会造成很大的 attention workspace 压力，不能把 HBM 作为默认假设。
+- HBM 本身有论文 ablation 价值，应该作为显式开关衡量，而不是混入第一版 baseline。
+- 第一版目标是先得到正确、可跑、可对拍的去框架 Nova；HBM placement 在 correctness 稳定后再作为独立变量加入。
+
+默认 placement：
+
+| Buffer 类别 | 默认 tier | 原因 |
+|---|---|---|
+| Hidden ping/pong | DDR | v0 baseline 简单、容量安全 |
+| Attention Q/K/V/O workspace | DDR | materialized attention 基础路径可能产生大 workspace，HBM 不作为默认 |
+| FFN W1/W3 intermediates | DDR | HBM 后续作为 ablation 开关 |
+| Time embed / 小向量 | DDR | 字节量低 |
+| Weights | DDR | 每 NUMA 只有 4GB HBM；权重常驻 HBM 不作为第一版目标 |
+| Debug dumps | DDR | 非热路径 |
+| Final output | DDR | 外部接口和文件输出 |
+
+HBM ablation 策略：
 
 | Buffer 类别 | 初始 tier | 原因 |
 |---|---|---|
-| Hidden ping/pong | 容量允许时放 HBM | 30 个 block 中反复读写 |
-| Attention Q/K/V/O workspace | HBM candidate | layout/packing 和 attention core workspace |
-| FFN W1/W3 intermediates | HBM | 已经测得是最强 HBM 收益点 |
+| Hidden ping/pong | HBM candidate | 30 个 block 中反复读写 |
+| Attention Q/K/V/O workspace | HBM candidate | layout/packing 和 attention core workspace；必须避免 full S/P 进入 HBM |
+| FFN W1/W3 intermediates | HBM candidate | 已经测得是强 HBM 收益点 |
 | Time embed / 小向量 | DDR 或小 HBM scratch | 字节量低 |
 | Weights | 初始放 DDR | 每 NUMA 只有 4GB HBM；activation 收益已被证明 |
 | Debug dumps | DDR | 非热路径 |
 | Final output | DDR | 外部接口和文件输出 |
 
-这只是起点，不是最终 HBM optimizer。
+也就是说，`MemoryTier::HBM`、`HbmLease` 和后续 allocator 接口需要保留，但默认 build/runtime 不应该依赖 HBM。后续再用类似 `FUXI_NOVA_HBM=ON` 或 runtime config 打开 HBM ablation。
 
 ## 动态 HBM 兼容性
 
@@ -381,7 +410,7 @@ wrap tensor in dnnl::memory -> let library choose layout -> reorder back
 2. `HiddenTokenMajor` 保留为 reference/transition layout，不作为最终优化路径的核心 layout。
 3. 第一版 QKV flow benchmark 优先使用真实 hidden dump，而不是只使用 synthetic input。
 4. Dump 目录和命名采用 `04_reference_and_validation.md` 中定义的 FuxiNova 规范。
-5. 动态 HBM prefetch/overlap 不进入第一版实现；先保留接口，等待平台能力确认和 microbench 数据。
+5. HBM 不进入第一版默认路径；作为后续 ablation 开关。动态 HBM prefetch/overlap 不进入第一版实现，先保留接口，等待平台能力确认和 microbench 数据。
 6. 权重 packing 尽量离线静态完成；activation packing 先保留显式 pack stage，再把热点 producer 升级为 direct packed writer。
 
 仍需通过实现或 microbenchmark 回答的问题：

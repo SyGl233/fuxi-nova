@@ -152,8 +152,10 @@ std::vector<std::int64_t> MemoryPlan::default_stride(const std::vector<std::int6
     return stride;
 }
 
-MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers) {
+MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers, MemoryPlacementPolicy policy) {
     MemoryPlan plan;
+    const MemoryTier hot_tier =
+        policy == MemoryPlacementPolicy::HbmAblation ? MemoryTier::HBM : MemoryTier::DDR;
 
     plan.add_buffer(BufferSpec{
         BufferId::Embed,
@@ -168,7 +170,7 @@ MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers) {
         "SmallScratch",
         DType::BF16,
         Layout::Unknown,
-        MemoryTier::HBM,
+        hot_tier,
         {},
         4ULL * 1024ULL * 1024ULL,
     });
@@ -185,7 +187,7 @@ MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers) {
     const auto qkv_shape = fixed_shape({
         StaticConfig::kWindows,
         StaticConfig::kHeads,
-        StaticConfig::kWindowTokens,
+        StaticConfig::kWindowTokensPadded,
         StaticConfig::kHeadDim,
     });
     const auto ffn_shape = fixed_shape({
@@ -194,17 +196,16 @@ MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers) {
         StaticConfig::kFfnHidden,
     });
 
-    plan.add_buffer(BufferSpec{BufferId::HiddenPing, "HiddenPing", DType::BF16, Layout::HiddenWindowMajor, MemoryTier::HBM, hidden_shape});
-    plan.add_buffer(BufferSpec{BufferId::HiddenPong, "HiddenPong", DType::BF16, Layout::HiddenWindowMajor, MemoryTier::HBM, hidden_shape});
-    plan.add_buffer(BufferSpec{BufferId::AttentionQ, "AttentionQ", DType::BF16, Layout::QPackedAttention, MemoryTier::HBM, qkv_shape});
-    plan.add_buffer(BufferSpec{BufferId::AttentionK, "AttentionK", DType::BF16, Layout::KPackedAttention, MemoryTier::HBM, qkv_shape});
-    plan.add_buffer(BufferSpec{BufferId::AttentionV, "AttentionV", DType::BF16, Layout::VPackedAttention, MemoryTier::HBM, qkv_shape});
-    plan.add_buffer(BufferSpec{BufferId::AttentionO, "AttentionO", DType::BF16, Layout::OPackedAttention, MemoryTier::HBM, qkv_shape});
-    plan.add_buffer(BufferSpec{BufferId::FfnW1, "FfnW1", DType::BF16, Layout::FfnIntermediate, MemoryTier::HBM, ffn_shape});
-    plan.add_buffer(BufferSpec{BufferId::FfnW3, "FfnW3", DType::BF16, Layout::FfnIntermediate, MemoryTier::HBM, ffn_shape});
+    plan.add_buffer(BufferSpec{BufferId::HiddenPing, "HiddenPing", DType::BF16, Layout::HiddenWindowMajor, hot_tier, hidden_shape});
+    plan.add_buffer(BufferSpec{BufferId::HiddenPong, "HiddenPong", DType::BF16, Layout::HiddenWindowMajor, hot_tier, hidden_shape});
+    plan.add_buffer(BufferSpec{BufferId::AttentionQ, "AttentionQ", DType::BF16, Layout::QPackedAttention, hot_tier, qkv_shape});
+    plan.add_buffer(BufferSpec{BufferId::AttentionK, "AttentionK", DType::BF16, Layout::KPackedAttention, hot_tier, qkv_shape});
+    plan.add_buffer(BufferSpec{BufferId::AttentionV, "AttentionV", DType::BF16, Layout::VPackedAttention, hot_tier, qkv_shape});
+    plan.add_buffer(BufferSpec{BufferId::AttentionO, "AttentionO", DType::BF16, Layout::OPackedAttention, hot_tier, qkv_shape});
+    plan.add_buffer(BufferSpec{BufferId::FfnW1, "FfnW1", DType::BF16, Layout::FfnIntermediate, hot_tier, ffn_shape});
+    plan.add_buffer(BufferSpec{BufferId::FfnW3, "FfnW3", DType::BF16, Layout::FfnIntermediate, hot_tier, ffn_shape});
 
     return plan;
 }
 
 }  // namespace fuxi_nova
-

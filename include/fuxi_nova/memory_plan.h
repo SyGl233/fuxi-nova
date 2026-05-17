@@ -33,6 +33,11 @@ struct HbmLease {
     int slot = -1;
 };
 
+enum class MemoryPlacementPolicy {
+    DdrOnly,
+    HbmAblation,
+};
+
 class MemoryPlan {
 public:
     MemoryPlan() = default;
@@ -102,7 +107,8 @@ private:
     bool allocated_ = false;
 };
 
-MemoryPlan make_stage1_default_memory_plan(bool include_large_buffers = false);
+MemoryPlan make_stage1_default_memory_plan(
+    bool include_large_buffers = false,
+    MemoryPlacementPolicy policy = MemoryPlacementPolicy::DdrOnly);
 
 }  // namespace fuxi_nova
-

@@ -33,21 +33,21 @@
 Packing 分层：
 
 - `HiddenWindowMajor` 是 block boundary canonical layout。
-- `QPackedAttention/KPackedAttention/VPackedAttention` 是 attention consumer packed layout，可以作为 stage 边界。
+- `QPackedAttention/KPackedAttention/VPackedAttention` 是 attention consumer packed layout，可以作为 stage 边界，并使用 `[128,24,640,64]` padded token 维度。
 - `SmeA2Way/SmeB2Way`、VL interleave、tile padding 属于 kernel micro packing，不在全局主图中展开。
 
 ## 3. HBM Workspace 生命周期
 
 ![HBM workspace 生命周期](diagrams/hbm_workspace_lifetime.svg)
 
-这张图表达 HBM slot 的生命周期和 alias 关系。
+这张图表达 HBM ablation slot 的生命周期和 alias 关系。FuxiNova 第一版默认 DDR-first；图中的 HBM 是后续 ablation 版本的 placement 参考。
 
 关键点：
 
-- `HiddenPing` 和 `HiddenPong` 是跨 block 常驻 HBM activation。
+- `HiddenPing` 和 `HiddenPong` 是跨 block 常驻 activation，默认 DDR，HBM ablation 可放入 HBM。
 - `AttentionQ/K/V/O` 只在 attention 阶段需要。
 - `FfnW1/FfnW3` 只在 FFN 阶段需要。
-- Attention workspace 和 FFN workspace 生命周期不重叠，应该通过静态 memory plan alias 复用。
+- Attention workspace 和 FFN workspace 生命周期不重叠，HBM ablation 版本应该通过静态 memory plan alias 复用。
 
 ## 文件列表
 

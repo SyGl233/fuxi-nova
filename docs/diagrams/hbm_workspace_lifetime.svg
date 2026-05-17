@@ -46,25 +46,25 @@
 
   <text x="40" y="290" class="label">Slot A</text>
   <rect x="520" y="265" width="300" height="38" rx="10" class="attn" />
-  <text x="540" y="290" class="bar-text">AttentionQ 234.4 MiB</text>
+  <text x="540" y="290" class="bar-text">AttentionQ 240.0 MiB, padded 640</text>
   <rect x="1120" y="265" width="300" height="38" rx="10" class="ffn" />
   <text x="1140" y="290" class="bar-text">FfnW1 / Gated 625.0 MiB</text>
 
   <text x="40" y="345" class="label">Slot B</text>
   <rect x="520" y="320" width="300" height="38" rx="10" class="attn" />
-  <text x="540" y="345" class="bar-text">AttentionK 234.4 MiB</text>
+  <text x="540" y="345" class="bar-text">AttentionK 240.0 MiB, padded 640</text>
   <rect x="1120" y="320" width="300" height="38" rx="10" class="ffn" />
   <text x="1140" y="345" class="bar-text">FfnW3 625.0 MiB</text>
 
   <text x="40" y="400" class="label">Slot C</text>
   <rect x="520" y="375" width="300" height="38" rx="10" class="attn" />
-  <text x="540" y="400" class="bar-text">AttentionV 234.4 MiB</text>
+  <text x="540" y="400" class="bar-text">AttentionV 240.0 MiB, padded 640</text>
   <rect x="1120" y="375" width="300" height="38" rx="10" class="optional" />
   <text x="1140" y="400" class="bar-text">FFN scratch / pack scratch</text>
 
   <text x="40" y="455" class="label">Slot D</text>
   <rect x="820" y="430" width="300" height="38" rx="10" class="attn" />
-  <text x="840" y="455" class="bar-text">O_packed 234.4 MiB, v0 optional</text>
+  <text x="840" y="455" class="bar-text">O_packed 240.0 MiB, v0 optional</text>
   <rect x="1120" y="430" width="300" height="38" rx="10" class="optional" />
   <text x="1140" y="455" class="bar-text">small scratch if O_packed removed</text>
 
@@ -78,6 +78,6 @@
 
   <rect x="40" y="635" width="1380" height="84" rx="18" class="note" />
   <text x="65" y="668" class="bar-text">复用结论</text>
-  <text x="65" y="696" class="small">HiddenPing/Pong 是常驻 HBM 热 activation；Q/K/V/O 只在 attention 阶段需要；FfnW1/FfnW3 只在 FFN 阶段需要。</text>
+  <text x="65" y="696" class="small">HiddenPing/Pong 默认在 DDR；HBM ablation 可将其作为常驻热 activation。Q/K/V/O 只在 attention 阶段需要。</text>
   <text x="65" y="720" class="small">因此 FfnW1/FfnW3 应 alias AttentionQ/AttentionK 等 slot，而不是额外常驻分配。这样静态 HBM plan 可控制在 4GB 内。</text>
 </svg>

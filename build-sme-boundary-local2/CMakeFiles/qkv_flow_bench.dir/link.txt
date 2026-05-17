@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/qkv_flow_bench.dir/bench/qkv_flow_bench.cpp.o -o qkv_flow_bench  libfuxi_nova_core.a

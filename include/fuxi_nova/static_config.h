@@ -25,6 +25,7 @@ struct StaticConfig {
     static constexpr int kWindowH = 25;
     static constexpr int kWindowW = 25;
     static constexpr int kWindowTokens = kWindowH * kWindowW;
+    static constexpr int kWindowTokensPadded = 640;
     static constexpr int kWindowGridH = kGridH / kWindowH;
     static constexpr int kWindowGridW = kGridW / kWindowW;
     static constexpr int kWindows = kWindowGridH * kWindowGridW;
@@ -34,6 +35,8 @@ struct StaticConfig {
 
 static_assert(StaticConfig::kHidden == StaticConfig::kHeads * StaticConfig::kHeadDim);
 static_assert(StaticConfig::kTokens == StaticConfig::kWindows * StaticConfig::kWindowTokens);
+static_assert(StaticConfig::kWindowTokensPadded >= StaticConfig::kWindowTokens);
+static_assert(StaticConfig::kWindowTokensPadded % StaticConfig::kAttnTile == 0);
 static_assert(StaticConfig::kBlocks == 30);
 
 constexpr std::size_t mib(std::size_t bytes) {
@@ -50,10 +53,16 @@ constexpr std::size_t bytes_hidden_bf16() {
            StaticConfig::kWindowTokens * StaticConfig::kHidden * sizeof(std::uint16_t);
 }
 
+constexpr std::size_t bytes_attention_qkv_bf16(bool padded = true) {
+    return static_cast<std::size_t>(StaticConfig::kWindows) *
+           StaticConfig::kHeads *
+           (padded ? StaticConfig::kWindowTokensPadded : StaticConfig::kWindowTokens) *
+           StaticConfig::kHeadDim * sizeof(std::uint16_t);
+}
+
 constexpr std::size_t bytes_ffn_intermediate_bf16() {
     return static_cast<std::size_t>(StaticConfig::kWindows) *
            StaticConfig::kWindowTokens * StaticConfig::kFfnHidden * sizeof(std::uint16_t);
 }
 
 }  // namespace fuxi_nova
-

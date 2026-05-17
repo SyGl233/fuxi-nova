@@ -29,7 +29,7 @@
   <text x="60" y="150" class="box-title">X_in</text>
   <text x="60" y="176" class="box-text">[128,625,1536]</text>
   <text x="60" y="198" class="box-text">HiddenWindowMajor</text>
-  <text x="60" y="220" class="box-text">BF16 HBM, 234.4 MiB</text>
+  <text x="60" y="220" class="box-text">BF16 DDR default, 234.4 MiB</text>
 
   <rect x="270" y="120" width="190" height="100" rx="15" class="virtual" />
   <text x="290" y="150" class="box-title">RMSNorm + scale1</text>
@@ -45,9 +45,9 @@
 
   <rect x="730" y="120" width="205" height="100" rx="15" class="hbm" />
   <text x="750" y="150" class="box-title">Q / K / V packed</text>
-  <text x="750" y="176" class="box-text">each: [128,24,625,64]</text>
-  <text x="750" y="198" class="box-text">each: 234.4 MiB BF16</text>
-  <text x="750" y="220" class="box-text">total: 703.1 MiB HBM</text>
+  <text x="750" y="176" class="box-text">each: [128,24,640,64]</text>
+  <text x="750" y="198" class="box-text">each: 240.0 MiB BF16</text>
+  <text x="750" y="220" class="box-text">total: 720.0 MiB DDR default, valid=625</text>
 
   <rect x="975" y="120" width="220" height="100" rx="15" class="compute" />
   <text x="995" y="150" class="box-title">Online Attention</text>
@@ -57,8 +57,8 @@
 
   <rect x="1235" y="120" width="150" height="100" rx="15" class="hbm" />
   <text x="1255" y="150" class="box-title">O_packed</text>
-  <text x="1255" y="176" class="box-text">[128,24,625,64]</text>
-  <text x="1255" y="198" class="box-text">234.4 MiB BF16</text>
+  <text x="1255" y="176" class="box-text">[128,24,640,64]</text>
+  <text x="1255" y="198" class="box-text">240.0 MiB BF16</text>
   <text x="1255" y="220" class="box-text">v0 可物化</text>
 
   <rect x="1425" y="120" width="140" height="100" rx="15" class="compute" />
@@ -77,7 +77,7 @@
   <text x="1445" y="360" class="box-title">X_mid</text>
   <text x="1445" y="386" class="box-text">[128,625,1536]</text>
   <text x="1445" y="408" class="box-text">HiddenWindowMajor</text>
-  <text x="1445" y="430" class="box-text">234.4 MiB HBM</text>
+  <text x="1445" y="430" class="box-text">234.4 MiB DDR default</text>
 
   <rect x="1235" y="330" width="150" height="100" rx="15" class="virtual" />
   <text x="1255" y="360" class="box-title">RMSNorm + scale2</text>
@@ -93,7 +93,7 @@
   <text x="750" y="360" class="box-title">FfnW1 / FfnW3</text>
   <text x="750" y="386" class="box-text">each: [128,625,4096]</text>
   <text x="750" y="408" class="box-text">each: 625.0 MiB BF16</text>
-  <text x="750" y="430" class="box-text">HBM, 可复用 QKV slot</text>
+  <text x="750" y="430" class="box-text">DDR default; HBM ablation 可复用 QKV slot</text>
 
   <rect x="500" y="330" width="190" height="100" rx="15" class="compute" />
   <text x="520" y="360" class="box-title">Fast SiLU + Mul</text>
@@ -151,5 +151,5 @@
   <text x="845" y="842" class="box-text">这比单独优化某个 kernel 更接近全模型数据流优化。</text>
 
   <rect x="40" y="925" width="1525" height="28" rx="8" fill="#f1f5f9" stroke="#cbd5e1" />
-  <text x="58" y="945" class="small">颜色：绿色=HBM activation/workspace；橙色=compute；灰色虚线=virtual/fused 中间结果；黄色=tile-local L2/register；红色=禁止物化的大 tensor。</text>
+  <text x="58" y="945" class="small">颜色：绿色=HBM ablation candidate；橙色=compute；灰色虚线=virtual/fused 中间结果；黄色=tile-local L2/register；红色=禁止物化的大 tensor。</text>
 </svg>

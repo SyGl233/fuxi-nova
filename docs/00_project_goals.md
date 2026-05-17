@@ -61,7 +61,7 @@ FuxiNova 应该明确避免以下目标：
 4. 把 tensor layout 视为全局契约。只要可行，producer 应该直接写出 consumer 需要的 layout。
 5. 每一次 layout conversion 都必须显式命名、显式计时、显式统计字节量。
 6. 推理热路径中不做内存分配和释放。
-7. 第一版先使用静态 HBM 分配，但 memory API 要预留未来动态 HBM prefetch/lease 调度能力。
+7. 第一版默认使用 DDR-first 静态分配；HBM 不进入默认路径，只作为后续 ablation 开关。memory API 仍预留未来 HBM placement、prefetch 和 lease 调度能力。
 8. 热 GEMM 类工作优先使用 SME kernel。KBLAS 保留为开发 fallback 和性能 baseline，而不是最终论文主路径。
 9. 逐步与 PyTorch 和现有 C++ 二进制 dump 对拍。
 10. 优先优化 16 进程 NUMA 吞吐，同时不能显著牺牲 1 进程性能。

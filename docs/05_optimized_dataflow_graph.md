@@ -27,6 +27,7 @@
 | `kTokens` | `80000` | `200 * 400` |
 | `kWindows` | `128` | `8 * 16` |
 | `kWindowTokens` | `625` | `25 * 25` |
+| `kWindowTokensPadded` | `640` | attention packed layout 使用，canonical hidden 不使用 |
 | `kHidden` | `1536` | hidden dim |
 | `kHeads` | `24` | attention heads |
 | `kHeadDim` | `64` | `1536 / 24` |
@@ -61,7 +62,7 @@ PyTorch 代码中经常出现这些形状：
 hidden[window][window_token][channel]
 shape: [128,625,1536]
 size:  234.4 MiB bf16
-tier:  HBM for HiddenPing/HiddenPong
+tier:  DDR by default; HBM ablation optional
 ```
 
 这使 attention 的 window locality 成为默认属性，而不是每个 block 内反复执行 `window_partition`。
@@ -75,7 +76,7 @@ tier:  HBM for HiddenPing/HiddenPong
 | 层级 | 例子 | 是否应出现在全局主数据流 | 说明 |
 |---|---|---|---|
 | Canonical layout | `HiddenWindowMajor` | 是 | block boundary 保存格式，稳定、可对拍 |
-| Consumer packed layout | `QPackedAttention`、`KPackedAttention`、`VPackedAttention` | 可以 | 下游 attention core 的真实输入契约 |
+| Consumer packed layout | `QPackedAttention`、`KPackedAttention`、`VPackedAttention` | 可以 | 下游 attention core 的真实输入契约，可把 token 维度 pad 到 640 |
 | Kernel micro packing | `SmeA2Way`、`SmeB2Way`、VL interleave、tile padding | 默认不展开 | kernel 内部格式，不应污染全局数据流 |
 
 实现路线：
@@ -91,6 +92,19 @@ v1 optimized:
 ```
 
 权重 packing 应尽量离线静态完成；activation packing 先通过显式 pack stage 建立正确性和计时基线，再逐步把 QKV 等热点 producer 改成 direct packed writer。
+
+当前 padding 决策：
+
+```text
+HiddenWindowMajor canonical:
+  [128,625,1536] compact
+
+QPacked/KPacked/VPacked attention layout:
+  [128,24,640,64] padded
+  valid_token_count = 625
+```
+
+这样 attention core 获得规整的 640 token tile，同时避免 FFN/QKV/WO/RMSNorm/residual 处理 canonical padding 带来的 2.4% dummy token。
 
 ## 四、顶层优化数据流图
 
@@ -131,10 +145,10 @@ Conv output NCHW
 | `ExternalInput70` | `[70,1801,3600]` | F32 | 1731.3 MiB | `InputNCHW` | DDR | 文件输入和最终 reference 对拍 |
 | `Input85Norm` | `[85,1801,3600]` | BF16 | 1051.2 MiB | `InputNCHW` | DDR | v0 可物化；优化版应尽量 stream 到 patch |
 | `Const6` | `[6,1801,3600]` | BF16 | 74.2 MiB | `InputNCHW` | DDR | 静态 const 输入 |
-| `HiddenPing` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | HBM | block 输入/输出 ping-pong |
-| `HiddenPong` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | HBM | block 输入/输出 ping-pong |
+| `HiddenPing` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR default, HBM ablation | block 输入/输出 ping-pong |
+| `HiddenPong` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR default, HBM ablation | block 输入/输出 ping-pong |
 | `H0Skip` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR, optional HBM | 只在 final residual 读一次，优先级低于 block workspace |
-| `Embed` | `[1536]` | BF16/F32 | <0.01 MiB | `Vector` | DDR or HBM scratch | step/hour/doy sum |
+| `Embed` | `[1536]` | BF16/F32 | <0.01 MiB | `Vector` | DDR default | step/hour/doy sum |
 | `Output85` | `[85,1801,3600]` | BF16/F32 | 1051.2 MiB bf16 / 2102.3 MiB f32 | `OutputNCHW` | DDR | deconv 输出，后续 unnormalize |
 | `Output70` | `[70,1801,3600]` | F32 | 1731.3 MiB | `OutputNCHW` | DDR | 最终外部输出 |
 
@@ -150,7 +164,7 @@ ExternalInput70F32 [70,1801,3600] DDR
   -> normalize/log1p
   -> CubeEmbed Conv2d(85 -> 1536, k=9, s=9)
   -> LayerNorm
-  -> HiddenPing [128,625,1536] BF16 HBM
+  -> HiddenPing [128,625,1536] BF16 DDR default, HBM ablation optional
 ```
 
 建议：
@@ -179,8 +193,8 @@ HiddenWindowMajor:
 每个 block 的输入输出：
 
 ```text
-X_in  = HiddenPing/Pong [128,625,1536] BF16 HBM
-X_out = HiddenPong/Ping [128,625,1536] BF16 HBM
+X_in  = HiddenPing/Pong [128,625,1536] BF16 DDR default, HBM ablation optional
+X_out = HiddenPong/Ping [128,625,1536] BF16 DDR default, HBM ablation optional
 ```
 
 Block 内不需要保留 PyTorch 的 module 边界。推荐物理数据流：
@@ -192,10 +206,10 @@ X_in HiddenWindowMajor
   -> QKV projection
   -> v0 explicit pack or v1 direct packed writer
   -> Q/K/V packed attention layouts
-  -> online attention core, no full S/P materialization
+  -> v0 materialized S/P attention core or later online attention core
   -> WO, directly fused with gate1 residual into X_mid
   -> RMSNorm + scale2, preferably fused with FFN A packing
-  -> W1/W3 GEMM into HBM intermediates
+  -> W1/W3 GEMM into DDR intermediates by default, HBM ablation optional
   -> fast SiLU + multiply
   -> W2, directly fused with gate2 residual into X_out
 ```
@@ -204,7 +218,7 @@ X_in HiddenWindowMajor
 
 | Tensor | Shape | DType | Size | Layout | Tier | 说明 |
 |---|---:|---|---:|---|---|---|
-| `AdaLN4` | `[4,1536]` | BF16/F32 | <0.02 MiB | `Vector` | HBM scratch or registers | 每个 block 由 embed 生成 |
+| `AdaLN4` | `[4,1536]` | BF16/F32 | <0.02 MiB | `Vector` | DDR/register | 每个 block 由 embed 生成 |
 | `XNorm1` | `[128,625,1536]` | BF16 | 234.4 MiB | virtual | 不物化 | 应与 QKV A packing 融合 |
 | `XNorm2` | `[128,625,1536]` | BF16 | 234.4 MiB | virtual | 不物化 | 应与 FFN A packing 融合 |
 
@@ -214,11 +228,11 @@ X_in HiddenWindowMajor
 
 | Tensor | Shape | DType | Size | Layout | Tier | 说明 |
 |---|---:|---|---:|---|---|---|
-| `Q_simple/K_simple/V_simple` | `3 * [128,625,24,64]` | BF16 | 703.1 MiB | simple window-head layout | HBM or scratch | v0 可物化，便于对拍 |
-| `Q` | `[128,24,625,64]` | BF16 | 234.4 MiB | `QPackedAttention` | HBM | v0 由 pack 得到，v1 写出时完成 RoPE |
-| `K` | `[128,24,625,64]` | BF16 | 234.4 MiB | `KPackedAttention` | HBM | v0 由 pack 得到，v1 写出时完成 RoPE |
-| `V` | `[128,24,625,64]` | BF16 | 234.4 MiB | `VPackedAttention` | HBM | v0 由 pack 得到，不需要 RoPE |
-| `QKV packed total` | `3 * [128,24,625,64]` | BF16 | 703.1 MiB | packed | HBM | attention consumer 输入 |
+| `Q_simple/K_simple/V_simple` | `3 * [128,625,24,64]` | BF16 | 703.1 MiB | simple window-head layout | DDR default, scratch | v0 可物化，便于对拍 |
+| `Q` | `[128,24,640,64]` | BF16 | 240.0 MiB | `QPackedAttention` | DDR default, HBM ablation | v0 由 pack 得到，v1 写出时完成 RoPE；valid=625 |
+| `K` | `[128,24,640,64]` | BF16 | 240.0 MiB | `KPackedAttention` | DDR default, HBM ablation | v0 由 pack 得到，v1 写出时完成 RoPE；valid=625 |
+| `V` | `[128,24,640,64]` | BF16 | 240.0 MiB | `VPackedAttention` | DDR default, HBM ablation | v0 由 pack 得到，不需要 RoPE；valid=625 |
+| `QKV packed total` | `3 * [128,24,640,64]` | BF16 | 720.0 MiB | packed | DDR default, HBM ablation | attention consumer 输入 |
 
 v0 正确性路径：
 
@@ -228,7 +242,7 @@ HiddenWindowMajor
   -> Q_simple/K_simple/V_simple
   -> apply RoPE to Q_simple/K_simple
   -> explicit pack_qkv_attention
-  -> QPackedAttention / KPackedAttention / VPackedAttention
+  -> QPackedAttention / KPackedAttention / VPackedAttention [128,24,640,64]
 ```
 
 v1 优化路径：
@@ -237,7 +251,7 @@ v1 优化路径：
 HiddenWindowMajor
   -> fused QKV GEMM
   -> apply RoPE while Q/K are hot
-  -> QPackedAttention / KPackedAttention / VPackedAttention
+  -> QPackedAttention / KPackedAttention / VPackedAttention [128,24,640,64]
 ```
 
 不建议作为最终优化路径：
@@ -251,7 +265,7 @@ V row-major [128,625,1536]
   -> pack
 ```
 
-这个不建议路径会把 Q/K/V 各写读至少一次，规模约 `3 * 234.4 MiB`。
+这个不建议路径会把 Q/K/V 各写读至少一次，compact 规模约 `3 * 234.4 MiB`，最终还需要写入 padded packed layout 约 `3 * 240.0 MiB`。
 
 现阶段不要求第一版就实现 v1 direct packed writer。更稳妥的路线是先实现 v0，把 `QKV GEMM`、`RoPE`、`pack_qkv_attention` 分段计时；当正确性稳定后，再把 QKV producer 改成直接写 `QPackedAttention/KPackedAttention/VPackedAttention`。
 
@@ -283,7 +297,7 @@ for window in 128:
 |---|---:|---|---:|---|---|---|
 | `ScoreTile` | tile-local | F32 | L2 级别 | scratch | L2/register | 不写 HBM |
 | `P` | tile-local | F32 | L2 级别 | scratch | L2/register | 不写 HBM |
-| `O_packed` | `[128,24,625,64]` | BF16 | 234.4 MiB | `OPackedAttention` | HBM | 可选物化 |
+| `O_packed` | `[128,24,640,64]` | BF16 | 240.0 MiB | `OPackedAttention` | DDR default, HBM ablation | 可选物化；valid=625 |
 
 更激进的方向是让 attention core 输出直接成为 WO 的输入 tile，避免完整 `O_packed` 物化。但 v0 可以先保留 `O_packed`，因为它比 full S/P 小得多，且便于对拍。
 
@@ -301,14 +315,14 @@ O_packed or O_tile
 
 | Tensor | Shape | DType | Size | Layout | Tier | 说明 |
 |---|---:|---|---:|---|---|---|
-| `AttnOut` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | virtual or HBM | 最好不完整物化 |
-| `X_mid` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | HBM | 可写入另一侧 ping/pong |
+| `AttnOut` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | virtual or DDR | 最好不完整物化 |
+| `X_mid` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR default, HBM ablation | 可写入另一侧 ping/pong |
 
 如果 WO kernel 能直接在输出 tile 上做 `X_in + gate1 * WO(O)`，就可以避免 `AttnOut` 完整写入。
 
 ### 7.5 FFN
 
-v0 采用已经验证有效的 HBM intermediate 策略：
+v0 默认采用 DDR intermediate；HBM intermediate 作为 ablation 开关：
 
 ```text
 X_mid
@@ -323,10 +337,10 @@ X_mid
 
 | Tensor | Shape | DType | Size | Layout | Tier | 说明 |
 |---|---:|---|---:|---|---|---|
-| `FfnW1` | `[128,625,4096]` | BF16 | 625.0 MiB | `FfnIntermediate` | HBM | 可被 SiLU gate 结果覆盖 |
-| `FfnW3` | `[128,625,4096]` | BF16 | 625.0 MiB | `FfnIntermediate` | HBM | SiLU multiply 输入 |
+| `FfnW1` | `[128,625,4096]` | BF16 | 625.0 MiB | `FfnIntermediate` | DDR default, HBM ablation | 可被 SiLU gate 结果覆盖 |
+| `FfnW3` | `[128,625,4096]` | BF16 | 625.0 MiB | `FfnIntermediate` | DDR default, HBM ablation | SiLU multiply 输入 |
 | `FfnGated` | `[128,625,4096]` | BF16 | 625.0 MiB | `FfnIntermediate` | alias `FfnW1` | 不新增 buffer |
-| `FfnOut` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | virtual or HBM | 最好由 W2 直接写入 X_out |
+| `FfnOut` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | virtual or DDR | 最好由 W2 直接写入 X_out |
 
 未来 streaming FFN 目标：
 
@@ -384,7 +398,7 @@ shifted mask 也应该以 block/window/head 可复用的小型 mask 或规则表
 目标图：
 
 ```text
-Hidden after block29 [128,625,1536] HBM
+Hidden after block29 [128,625,1536] DDR default, HBM ablation optional
   -> final RMSNorm + scale/shift
   -> add H0Skip
   -> DeconvHead
@@ -395,7 +409,7 @@ Hidden after block29 [128,625,1536] HBM
 
 | Tensor | Shape | DType | Size | Layout | Tier | 说明 |
 |---|---:|---|---:|---|---|---|
-| `FinalHidden` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | HBM | block29 输出 |
+| `FinalHidden` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR default, HBM ablation | block29 输出 |
 | `H0Skip` | `[128,625,1536]` | BF16 | 234.4 MiB | `HiddenWindowMajor` | DDR, optional HBM | final residual |
 | `Output85` | `[85,1801,3600]` | BF16/F32 | 1051.2 MiB bf16 / 2102.3 MiB f32 | `OutputNCHW` | DDR | model output |
 | `Output70` | `[70,1801,3600]` | F32 | 1731.3 MiB | `OutputNCHW` | DDR | exported result |
@@ -411,16 +425,20 @@ Deconv 有两个可选方向：
 
 ## 十、HBM workspace 复用建议
 
-单 NUMA HBM 只有 4GB，因此不能把所有可能中间结果都常驻 HBM。建议采用静态 slot + lifetime alias。
+单 NUMA HBM 只有 4GB，因此不能把所有可能中间结果都常驻 HBM。FuxiNova 第一版默认不启用 HBM，采用 DDR-first 路径。HBM 作为后续 ablation 开关：只有当基础 Nova 正确性和分段计时稳定后，才打开 HBM placement 比较收益。
+
+这个决策尤其重要，因为如果不做 FlashAttention，完整物化 `S/P [640,640]` 的基础 attention core 会产生很大的 workspace 压力。默认路径不应该假设这些 workspace 可以进入 HBM。
+
+HBM ablation 版本可以采用静态 slot + lifetime alias。
 
 | HBM slot | Size | 生命周期 | 可复用对象 |
 |---|---:|---|---|
 | `HiddenPing` | 234.4 MiB | 全部 block | block input/output |
 | `HiddenPong` | 234.4 MiB | 全部 block | block input/output |
-| `AttentionQ` | 234.4 MiB | attention 阶段 | 可与部分 FFN scratch alias |
-| `AttentionK` | 234.4 MiB | attention 阶段 | 可与部分 FFN scratch alias |
-| `AttentionV` | 234.4 MiB | attention 阶段 | 可与部分 FFN scratch alias |
-| `AttentionO` | 234.4 MiB | attention 到 WO | 可选；若 WO tile-consume 可省 |
+| `AttentionQ` | 240.0 MiB | attention 阶段 | padded 640，可与部分 FFN scratch alias |
+| `AttentionK` | 240.0 MiB | attention 阶段 | padded 640，可与部分 FFN scratch alias |
+| `AttentionV` | 240.0 MiB | attention 阶段 | padded 640，可与部分 FFN scratch alias |
+| `AttentionO` | 240.0 MiB | attention 到 WO | padded 640，可选；若 WO tile-consume 可省 |
 | `FfnW1` | 625.0 MiB | FFN 阶段 | 可 alias attention workspace |
 | `FfnW3` | 625.0 MiB | FFN 阶段 | 可 alias attention workspace |
 | `SmallScratch` | <64 MiB | 全流程 | norm、mask、tile scratch |
@@ -429,12 +447,12 @@ Deconv 有两个可选方向：
 
 ```text
 HiddenPing + HiddenPong: 468.8 MiB
-Q/K/V/O worst-case:      937.5 MiB
+Q/K/V/O worst-case:      960.0 MiB
 FFN W1/W3:              1250.0 MiB
 H0Skip optional:          234.4 MiB
 ```
 
-Attention workspace 和 FFN workspace 生命周期不重叠，应该通过 memory plan alias 复用。这样静态 HBM plan 可以保持在 4GB 内，并保留足够 scratch 余量。
+Attention workspace 和 FFN workspace 生命周期不重叠，HBM ablation 版本应该通过 memory plan alias 复用。这样静态 HBM plan 才可能保持在 4GB 内，并保留足够 scratch 余量。
 
 ## 十一、权重和 init 设计
 
@@ -484,9 +502,9 @@ load runtime config paths
 3. QKV flow benchmark，输入使用真实 hidden dump。
 4. QKV v0：先实现 `QKV GEMM -> RoPE -> explicit pack_qkv_attention`，建立正确性和分段计时。
 5. QKV v1：将 producer 升级为 direct packed writer，直接写 `QPackedAttention/KPackedAttention/VPackedAttention`。
-6. Attention core 使用 online softmax，不物化 full S/P。
+6. Attention core v0 可先使用 materialized S/P 基础路径；Flash/online attention 作为后续优化和 ablation。
 7. WO + gate/residual 直接写回 `HiddenWindowMajor`。
-8. FFN v0 使用 HBM W1/W3 intermediates。
+8. FFN v0 默认使用 DDR W1/W3 intermediates；HBM W1/W3 作为 ablation 开关。
 9. Final deconv 先允许一次边界 conversion，再决定是否 custom deconv。
 
 这条路径优先解决 30 个 block 中重复出现的数据移动问题，而不是先优化只发生一次的输入输出边界。

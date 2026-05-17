@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,-search_paths_first -Wl,-headerpad_max_install_names CMakeFiles/memory_bandwidth_bench.dir/bench/memory_bandwidth_bench.cpp.o -o memory_bandwidth_bench  libfuxi_nova_core.a

@@ -12,6 +12,90 @@
 
 ## 2026-05-18
 
+### 实现 Stage 10-C：移除 Fuxi85 输入/输出大张量的 DIDA-direct full flow
+
+新增 Stage 10-C，用于把 Stage10-A decoder core 与 Stage10-B outer wrapper 合并成单步端到端路径，同时去掉显式 `DIDA70 -> Fuxi85 -> DIDA70` 的两次全量通道转换。
+
+Stage 10-C 数据流：
+
+```text
+raw DIDA70 [1,70,1801,3600] + forcing [2,1801,3600]
+  -> direct normalized/reset patch im2col
+  -> patch/const embed
+  -> dynamic timestep embed + 30 block AdaLN modulation
+  -> 30 Swin blocks
+  -> final AdaLN + h0
+  -> selected deconv channels
+  -> direct DIDA70 unnormalize/q-scale output
+```
+
+关键决策：
+
+- 输入侧不再物化 `[85,1801,3600]` Fuxi input buffer。Stage10-C 在 patch im2col 时按 Fuxi channel index 即时生成值，保留原始语义：DIDA 通道重排、q `*1e3`、forcing `sst/tcw`、`ws10m` 派生、`tp log1p/clamp`、normalize、channel mask、zeroid reset。
+- 输出侧不再物化完整 `[85,1801,3600]` `pred_output`。upper deconv 只生成 Fuxi channel `0..64`，lower deconv 只生成 local channel `{0,1,2,6,7}`，直接 scatter/unnormalize 到 DIDA70。
+- 去掉 `output[68]=sst` 写回。当前单步最终输出是 DIDA70，不包含 `sst`；进入模型的 `sst` 仍来自 forcing。未来若单次调用内做多步 rollout，需要单独设计下一步 `sst` 来源。
+- 当前没有做离线权重重排，仍使用原始 Fuxi85 顺序的 patch/deconv 权重。这样 Stage10-C 首先验证“消除大张量 glue”本身的语义；权重重排可以作为 production 清理项。
+- Stage10-C 增加 DIDA channel coverage 运行时检查，确保 selected upper/lower deconv 通道恰好覆盖 70 个 DIDA 输出通道且无重复。
+
+通道差异记录：
+
+```text
+DIDA70:
+  0-4     u10m,v10m,t2m,msl,d2m
+  5-17    z50,z100,z150,z200,z250,z300,z400,z500,z600,z700,z850,z925,z1000
+  18-30   q50,q100,q150,q200,q250,q300,q400,q500,q600,q700,q850,q925,q1000
+  31-43   u50,u100,u150,u200,u250,u300,u400,u500,u600,u700,u850,u925,u1000
+  44-56   v50,v100,v150,v200,v250,v300,v400,v500,v600,v700,v850,v925,v1000
+  57-69   t50,t100,t150,t200,t250,t300,t400,t500,t600,t700,t850,t925,t1000
+
+Fuxi85:
+  0-12    z50,z100,z150,z200,z250,z300,z400,z500,z600,z700,z850,z925,z1000
+  13-25   t50,t100,t150,t200,t250,t300,t400,t500,t600,t700,t850,t925,t1000
+  26-38   u50,u100,u150,u200,u250,u300,u400,u500,u600,u700,u850,u925,u1000
+  39-51   v50,v100,v150,v200,v250,v300,v400,v500,v600,v700,v850,v925,v1000
+  52-64   q50,q100,q150,q200,q250,q300,q400,q500,q600,q700,q850,q925,q1000
+  65-84   msl,t2m,d2m,sst,ws10m,ws100m,u10m,v10m,u100m,v100m,lcc,mcc,hcc,tcc,ssr,ssrd,fdir,ttr,tcw,tp
+```
+
+Fuxi85 额外 15 个通道来源：
+
+```text
+sst     forcing_data[0]
+ws10m   sqrt(u10m^2 + v10m^2)
+ws100m  zeroid -> 0
+u100m   zeroid -> 0
+v100m   zeroid -> 0
+lcc     zeroid -> 0
+mcc     zeroid -> 0
+hcc     zeroid -> 0
+tcc     zeroid -> 0
+ssr     zeroid -> 0
+ssrd    zeroid -> 0
+fdir    zeroid -> 0
+ttr     zeroid -> 0
+tcw     forcing_data[1]
+tp      zeroid -> 0，保留 log/exp 规则作为原始语义兼容
+```
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `stage10c` / `stage10-c` / `dida_direct_full` mode。
+  - 新增 DIDA-direct patch im2col、deconv subset packing、selected deconv scatter/unnormalize 到 DIDA70 的实现。
+  - 新增 `stage10c_*` timing 和 `stage10c_dynamic_embed/h0/h_start/final_h/dida_output_vs_py` 正确性检查。
+- `scripts/run_stage10c.sh`：
+  - 新增目标机 Stage10-C 运行入口。
+- `tools/upload_stage10_c_assets.sh`：
+  - 新增 Stage10-C 资产检查/上传入口。默认只打印所需远端路径，避免重复上传大文件；设置 `FUXI_NOVA_UPLOAD_REUSED_ASSETS=1` 时复用 Stage10-B/Stage10-A 上传逻辑。
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage10-C 的数据流、通道映射、运行方式和判读规则。
+
+验证：
+
+- 本地 `SME=OFF` 构建通过：`cmake --build build-stage10-local --target decoder_full_flow_bench -j 8`。
+- 本地强制 `FUXI_NOVA_ENABLE_SME=1` 语法编译通过，用于覆盖本机无法真正运行的 SME 分支。
+- 本地 `SME=OFF` smoke 通过：`./build-stage10-local/decoder_full_flow_bench stage10c` 能进入 Stage10-C mode 并在 SME disabled 边界正常退出。
+
 ### 调整 Stage 10-A：timestep embed 进入工程路径
 
 根据新的工程边界要求，Stage 10-A 不再把 `embed [1,1536]` 视为只能从 PyTorch dump 读取的固定输入。默认路径改为在 Nova C++ 中动态生成：

@@ -1,6 +1,35 @@
 {
   "blocks": [
-    0
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29
   ],
   "checkpoint": "/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_py/model/fuxi.pt",
   "dtype": "both",
@@ -127,92 +156,235 @@
     },
     {
       "dtype": "bf16",
-      "name": "decoder.pred_layer.upper_head.deconv.weight",
-      "raw_bytes": 28753920,
-      "raw_file": "weights/decoder_pred_layer_upper_head_deconv_weight.bin",
+      "name": "decoder.step_embed.mlp.0.weight",
+      "raw_bytes": 98304,
+      "raw_file": "weights/decoder_step_embed_mlp_0_weight.bin",
       "shape": [
         1536,
-        65,
-        12,
-        12
+        32
       ]
     },
     {
       "dtype": "f32",
-      "name": "decoder.pred_layer.upper_head.deconv.weight",
-      "raw_bytes": 57507840,
-      "raw_file": "weights_f32/decoder_pred_layer_upper_head_deconv_weight.bin",
+      "name": "decoder.step_embed.mlp.0.weight",
+      "raw_bytes": 196608,
+      "raw_file": "weights_f32/decoder_step_embed_mlp_0_weight.bin",
       "shape": [
         1536,
-        65,
-        12,
-        12
+        32
       ]
     },
     {
       "dtype": "bf16",
-      "name": "decoder.pred_layer.upper_head.deconv.bias",
-      "raw_bytes": 130,
-      "raw_file": "weights/decoder_pred_layer_upper_head_deconv_bias.bin",
+      "name": "decoder.step_embed.mlp.0.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_step_embed_mlp_0_bias.bin",
       "shape": [
-        65
+        1536
       ]
     },
     {
       "dtype": "f32",
-      "name": "decoder.pred_layer.upper_head.deconv.bias",
-      "raw_bytes": 260,
-      "raw_file": "weights_f32/decoder_pred_layer_upper_head_deconv_bias.bin",
+      "name": "decoder.step_embed.mlp.0.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_step_embed_mlp_0_bias.bin",
       "shape": [
-        65
+        1536
       ]
     },
     {
       "dtype": "bf16",
-      "name": "decoder.pred_layer.lower_head.deconv.weight",
-      "raw_bytes": 8847360,
-      "raw_file": "weights/decoder_pred_layer_lower_head_deconv_weight.bin",
+      "name": "decoder.step_embed.mlp.2.weight",
+      "raw_bytes": 4718592,
+      "raw_file": "weights/decoder_step_embed_mlp_2_weight.bin",
       "shape": [
         1536,
-        20,
-        12,
-        12
+        1536
       ]
     },
     {
       "dtype": "f32",
-      "name": "decoder.pred_layer.lower_head.deconv.weight",
-      "raw_bytes": 17694720,
-      "raw_file": "weights_f32/decoder_pred_layer_lower_head_deconv_weight.bin",
+      "name": "decoder.step_embed.mlp.2.weight",
+      "raw_bytes": 9437184,
+      "raw_file": "weights_f32/decoder_step_embed_mlp_2_weight.bin",
       "shape": [
         1536,
-        20,
-        12,
-        12
+        1536
       ]
     },
     {
       "dtype": "bf16",
-      "name": "decoder.pred_layer.lower_head.deconv.bias",
-      "raw_bytes": 40,
-      "raw_file": "weights/decoder_pred_layer_lower_head_deconv_bias.bin",
+      "name": "decoder.step_embed.mlp.2.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_step_embed_mlp_2_bias.bin",
       "shape": [
-        20
+        1536
       ]
     },
     {
       "dtype": "f32",
-      "name": "decoder.pred_layer.lower_head.deconv.bias",
-      "raw_bytes": 80,
-      "raw_file": "weights_f32/decoder_pred_layer_lower_head_deconv_bias.bin",
+      "name": "decoder.step_embed.mlp.2.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_step_embed_mlp_2_bias.bin",
       "shape": [
-        20
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.hour_embed.mlp.0.weight",
+      "raw_bytes": 98304,
+      "raw_file": "weights/decoder_hour_embed_mlp_0_weight.bin",
+      "shape": [
+        1536,
+        32
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.hour_embed.mlp.0.weight",
+      "raw_bytes": 196608,
+      "raw_file": "weights_f32/decoder_hour_embed_mlp_0_weight.bin",
+      "shape": [
+        1536,
+        32
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.hour_embed.mlp.0.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_hour_embed_mlp_0_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.hour_embed.mlp.0.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_hour_embed_mlp_0_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.hour_embed.mlp.2.weight",
+      "raw_bytes": 4718592,
+      "raw_file": "weights/decoder_hour_embed_mlp_2_weight.bin",
+      "shape": [
+        1536,
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.hour_embed.mlp.2.weight",
+      "raw_bytes": 9437184,
+      "raw_file": "weights_f32/decoder_hour_embed_mlp_2_weight.bin",
+      "shape": [
+        1536,
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.hour_embed.mlp.2.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_hour_embed_mlp_2_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.hour_embed.mlp.2.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_hour_embed_mlp_2_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.doy_embed.mlp.0.weight",
+      "raw_bytes": 98304,
+      "raw_file": "weights/decoder_doy_embed_mlp_0_weight.bin",
+      "shape": [
+        1536,
+        32
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.doy_embed.mlp.0.weight",
+      "raw_bytes": 196608,
+      "raw_file": "weights_f32/decoder_doy_embed_mlp_0_weight.bin",
+      "shape": [
+        1536,
+        32
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.doy_embed.mlp.0.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_doy_embed_mlp_0_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.doy_embed.mlp.0.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_doy_embed_mlp_0_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.doy_embed.mlp.2.weight",
+      "raw_bytes": 4718592,
+      "raw_file": "weights/decoder_doy_embed_mlp_2_weight.bin",
+      "shape": [
+        1536,
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.doy_embed.mlp.2.weight",
+      "raw_bytes": 9437184,
+      "raw_file": "weights_f32/decoder_doy_embed_mlp_2_weight.bin",
+      "shape": [
+        1536,
+        1536
+      ]
+    },
+    {
+      "dtype": "bf16",
+      "name": "decoder.doy_embed.mlp.2.bias",
+      "raw_bytes": 3072,
+      "raw_file": "weights/decoder_doy_embed_mlp_2_bias.bin",
+      "shape": [
+        1536
+      ]
+    },
+    {
+      "dtype": "f32",
+      "name": "decoder.doy_embed.mlp.2.bias",
+      "raw_bytes": 6144,
+      "raw_file": "weights_f32/decoder_doy_embed_mlp_2_bias.bin",
+      "shape": [
+        1536
       ]
     }
   ],
   "include": [
-    "embed",
-    "deconv"
+    "embed"
   ],
   "out_root": "/Users/sygl/research/2026/fuxi_bishe_workspace/fuxi_nova",
   "schema": "fuxi_nova_block_weight_export_v2"

@@ -2613,3 +2613,140 @@ stage10b_dida_output_vs_py
 - `dida_output_vs_py` 对齐，说明 `sst fix + unnormalize + degenerate_output` 语义正确。
 - 如果输入 wrapper 正确但最终 DIDA 错，优先检查 `sst` 修正 index、`q` 通道 `/1e3` 和 Stage9-B/Stage10-B dump 是否来自同一次 PyTorch 运行。
 - 当前单步 DIDA70 输出不包含 `sst`，因此 `FUXI_NOVA_SST_MODE=skip` 理论上应与 `fix` 得到相同 DIDA 输出。这个模式只适用于当前单步包装验证；如果未来单次调用内做多步 rollout，需要重新定义下一步输入的 `sst` 来源。
+
+`stage10b_pred_output_boundary_copy` 是 Stage 10-B bench 的边界计时项：它把 Stage9-B 的 `pred_output` reference 拷贝到可修改 workspace，再执行 `sst fix -> unnormalize -> degenerate_output`。它不是最终 Stage10-A/C 生产路径中的真实算子，而是为了让 Stage10-B 的 wrapper wall time 能和各子项对齐，避免隐藏一次大张量拷贝。
+
+#### 16.5 Stage 10-C DIDA-direct full flow
+
+Stage 10-C 把 Stage10-A decoder core 和 Stage10-B 外层输入/输出语义合成一条单步端到端路径，同时移除显式 Fuxi85 输入/输出大张量：
+
+```text
+raw DIDA70 [1,70,1801,3600] + forcing [2,1801,3600]
+  -> direct normalized/reset patch im2col
+     按 Fuxi85 逻辑通道即时读取 DIDA/forcing/ws10m/zeroid/mask
+     但不物化 [85,1801,3600] input buffer
+  -> patch_embed + const_embed
+  -> dynamic timestep embed + 30 block AdaLN modulation
+  -> TokenMajor -> WindowMajor
+  -> 30 Swin blocks
+  -> WindowMajor -> TokenMajor
+  -> final AdaLN + h0 residual
+  -> selected upper/lower deconv channels
+  -> direct DIDA70 unnormalize/q-scale output
+```
+
+关键语义：
+
+- 输入侧仍使用原始 Fuxi85 channel 顺序的 patch weights，但不再先做 `DIDA70 -> Fuxi85` 全量拷贝。每个 patch im2col 元素按 Fuxi channel index 即时生成：DIDA 通道读取、q `*1e3`、forcing 写入 `sst/tcw`、`ws10m=sqrt(u10m^2+v10m^2)`、`tp log1p/clamp`、normalize、channel mask、zeroid reset。
+- 输出侧不再生成完整 Fuxi85 `pred_output`。upper deconv 只生成 Fuxi channel `0..64`，lower deconv 只生成 local channel `{0,1,2,6,7}`，分别覆盖 DIDA70 的全部通道。
+- 输出侧不做 `output[68]=sst`。当前单步最终输出是 DIDA70，没有 `sst` channel；`sst` 只需要在进入模型时来自 forcing。若未来单次调用内做多步 rollout，需要重新定义下一步输入的 `sst` 来源。
+- Stage10-C 仍保留原始 conv/deconv weights，不做离线权重重排。这是为了先验证消除大张量 layout glue 的语义；后续 production 可以把权重重排静态化。
+
+通道覆盖：
+
+```text
+DIDA70:
+  0-4     u10m,v10m,t2m,msl,d2m
+  5-17    z50,z100,z150,z200,z250,z300,z400,z500,z600,z700,z850,z925,z1000
+  18-30   q50,q100,q150,q200,q250,q300,q400,q500,q600,q700,q850,q925,q1000
+  31-43   u50,u100,u150,u200,u250,u300,u400,u500,u600,u700,u850,u925,u1000
+  44-56   v50,v100,v150,v200,v250,v300,v400,v500,v600,v700,v850,v925,v1000
+  57-69   t50,t100,t150,t200,t250,t300,t400,t500,t600,t700,t850,t925,t1000
+
+Fuxi85:
+  0-12    z50,z100,z150,z200,z250,z300,z400,z500,z600,z700,z850,z925,z1000
+  13-25   t50,t100,t150,t200,t250,t300,t400,t500,t600,t700,t850,t925,t1000
+  26-38   u50,u100,u150,u200,u250,u300,u400,u500,u600,u700,u850,u925,u1000
+  39-51   v50,v100,v150,v200,v250,v300,v400,v500,v600,v700,v850,v925,v1000
+  52-64   q50,q100,q150,q200,q250,q300,q400,q500,q600,q700,q850,q925,q1000
+  65-84   msl,t2m,d2m,sst,ws10m,ws100m,u10m,v10m,u100m,v100m,lcc,mcc,hcc,tcc,ssr,ssrd,fdir,ttr,tcw,tp
+```
+
+Fuxi85 比 DIDA70 多出的 15 个逻辑通道：
+
+```text
+sst     forcing_data[0]
+ws10m   sqrt(u10m^2 + v10m^2)
+ws100m  reset_input zeroid -> 0
+u100m   reset_input zeroid -> 0
+v100m   reset_input zeroid -> 0
+lcc     reset_input zeroid -> 0
+mcc     reset_input zeroid -> 0
+hcc     reset_input zeroid -> 0
+tcc     reset_input zeroid -> 0
+ssr     reset_input zeroid -> 0
+ssrd    reset_input zeroid -> 0
+fdir    reset_input zeroid -> 0
+ttr     reset_input zeroid -> 0
+tcw     forcing_data[1]
+tp      reset_input zeroid -> 0，仍保留 log/exp 规则用于原始语义兼容
+```
+
+运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage10c.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage10-decoder/decoder_full_flow_bench \
+  stage10c \
+  data/fp32_input.bin \
+  data/fp32_forcing.bin \
+  model_buffers \
+  dump/stage9_a/py_ref/latest \
+  dump/stage9_b/py_ref/latest \
+  dump/stage10_b/py_ref/latest \
+  dump/stage8_d/py_ref/latest \
+  . 1 0 36 64 scalar check \
+  0.0 0.7013698630136986 0.0
+```
+
+资产入口：
+
+```bash
+tools/upload_stage10_c_assets.sh
+```
+
+该脚本默认只打印 Stage10-C 所需远端资产，避免重复上传大文件。若目标机缺少复用资产：
+
+```bash
+FUXI_NOVA_UPLOAD_REUSED_ASSETS=1 tools/upload_stage10_c_assets.sh
+```
+
+主要输出：
+
+```text
+stage10c_patch_direct_embed_total
+stage10c_const_embed_total
+stage10c_timestep_embed_total
+stage10c_block_adaln_modulation_total
+stage10c_30block_chain_wall
+stage10c_final_adaln_residual_total
+stage10c_deconv_upper_dida_total
+stage10c_deconv_lower_dida_total
+stage10c_deconv_dida_total
+stage10c_dida_direct_full_wall
+```
+
+正确性：
+
+```text
+stage10c_dynamic_embed_vs_py
+stage10c_h0_vs_py
+stage10c_h_start_vs_py
+stage10c_final_h_vs_py
+stage10c_dida_output_vs_py
+```
+
+判读：
+
+- `h0/h_start` 对齐说明 DIDA-direct 输入侧 patch im2col 与原始 `generate_input + normalize + reset_input + patch_embed` 语义一致。
+- `final_h` 对齐说明 30 block backbone 和 final AdaLN 没被输入侧改动破坏。
+- `dida_output` 对齐说明 selected deconv + direct unnormalize + q `/1e3` 能替代原始 `pred_output[85] -> sst fix -> unnormalize -> degenerate_output`。
+- 如果 `h0` 错，优先检查 DIDA/Fuxi channel 映射、q `*1e3`、forcing 顺序、`ws10m` 派生、mask 和 zeroid。
+- 如果 `final_h` 正确但 `dida_output` 错，优先检查 lower selected channel `{0,1,2,6,7}` 到 DIDA `{3,2,4,0,1}` 的映射，以及 q 通道 `/1e3`。

@@ -3319,6 +3319,298 @@ double stage10b_degenerate_output_85_to_70(
     return elapsed_ms(begin, Clock::now());
 }
 
+float stage10c_normalized_reset_input_value(
+    int fuxi_channel,
+    std::size_t pixel,
+    const std::vector<float>& dida_input,
+    const std::vector<float>& forcing,
+    const std::vector<float>& mean,
+    const std::vector<float>& stddev,
+    const std::vector<std::uint8_t>& channel_mask) {
+    if (stage10b_is_zero_channel(fuxi_channel)) {
+        return 0.0f;
+    }
+
+    const std::size_t plane = static_cast<std::size_t>(kImageH) * kImageW;
+    float value = 0.0f;
+    const int dida_channel = kStage10BFuxiToDida[static_cast<std::size_t>(fuxi_channel)];
+    if (dida_channel >= 0) {
+        value = dida_input[static_cast<std::size_t>(dida_channel) * plane + pixel];
+        if (stage10b_is_q_fuxi_channel(fuxi_channel)) {
+            value *= 1000.0f;
+        }
+    } else if (fuxi_channel == kStage10BSstChannel) {
+        value = forcing[pixel];
+    } else if (fuxi_channel == 83) {
+        value = forcing[plane + pixel];
+    } else if (fuxi_channel == kStage10BWs10mChannel) {
+        const float u10m = dida_input[pixel];
+        const float v10m = dida_input[plane + pixel];
+        value = std::sqrt(u10m * u10m + v10m * v10m);
+    }
+
+    if (fuxi_channel == kStage10BLogTpChannel) {
+        value = std::max(value, 0.0f);
+        value = std::log1p(value);
+        value = std::max(0.0f, std::min(7.0f, value));
+    }
+    value = (value - mean[static_cast<std::size_t>(fuxi_channel)]) /
+            stddev[static_cast<std::size_t>(fuxi_channel)];
+    const std::uint8_t mask = channel_mask[static_cast<std::size_t>(fuxi_channel) * plane + pixel];
+    return mask == 0 ? 0.0f : value;
+}
+
+double build_patch_im2col_from_dida_direct_bf16(
+    const std::vector<float>& dida_input,
+    const std::vector<float>& forcing,
+    const std::vector<float>& mean,
+    const std::vector<float>& stddev,
+    const std::vector<std::uint8_t>& channel_mask,
+    int k_padded,
+    std::vector<std::uint16_t>& im2col,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    const int k_raw = kInputChannels * kPatch * kPatch;
+    team.run(kTokens, [&](int token_begin, int token_end) {
+        for (int token = token_begin; token < token_end; ++token) {
+            const int oh = token / kGridW;
+            const int ow = token % kGridW;
+            std::uint16_t* row = im2col.data() + static_cast<std::size_t>(token) * k_padded;
+            for (int fc = 0; fc < kInputChannels; ++fc) {
+                for (int kh = 0; kh < kPatch; ++kh) {
+                    const int ih = oh * kPatch + kh;
+                    for (int kw = 0; kw < kPatch; ++kw) {
+                        const int iw = ow * kPatch + kw;
+                        const int k = (fc * kPatch + kh) * kPatch + kw;
+                        const std::size_t pixel = static_cast<std::size_t>(ih) * kImageW + iw;
+                        row[k] = f32_to_bf16(stage10c_normalized_reset_input_value(
+                            fc,
+                            pixel,
+                            dida_input,
+                            forcing,
+                            mean,
+                            stddev,
+                            channel_mask));
+                    }
+                }
+            }
+            for (int k = k_raw; k < k_padded; ++k) {
+                row[k] = f32_to_bf16(0.0f);
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+Stage10ConvTimings run_stage10c_direct_patch_embed(
+    const std::vector<float>& dida_input,
+    const std::vector<float>& forcing,
+    const std::vector<float>& mean,
+    const std::vector<float>& stddev,
+    const std::vector<std::uint8_t>& channel_mask,
+    int k_padded,
+    const std::vector<std::uint16_t>& weight_packed,
+    const std::vector<std::uint16_t>& bias,
+    const std::vector<float>& norm_weight,
+    std::vector<std::uint16_t>& im2col,
+    std::vector<std::uint16_t>& gemm,
+    std::vector<std::uint16_t>& middle,
+    std::vector<std::uint16_t>& out,
+    int m_block,
+    ThreadTeam& team,
+    ProjectionScratch& scratch) {
+    Stage10ConvTimings timings;
+    timings.im2col_ms = build_patch_im2col_from_dida_direct_bf16(
+        dida_input,
+        forcing,
+        mean,
+        stddev,
+        channel_mask,
+        k_padded,
+        im2col,
+        team);
+    const auto gemm_begin = Clock::now();
+    run_stage10_sme_gemm(kTokens, kHidden, k_padded, m_block, im2col.data(), k_padded, weight_packed.data(), gemm.data(), kHidden, team, scratch);
+    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
+    timings.bias_ms = add_bias_bf16(gemm, bias, middle, kTokens, kHidden, team);
+    timings.layernorm_ms = layernorm_bf16(middle, norm_weight, out, kTokens, kHidden, team);
+
+    std::cout << "  stage10c_patch_direct_im2col     " << std::fixed << std::setprecision(6) << timings.im2col_ms << " ms\n";
+    std::cout << "  stage10c_patch_direct_gemm       " << timings.gemm_ms << " ms\n";
+    std::cout << "  stage10c_patch_direct_bias_bf16  " << timings.bias_ms << " ms\n";
+    std::cout << "  stage10c_patch_direct_layernorm  " << timings.layernorm_ms << " ms\n";
+    std::cout << "  stage10c_patch_direct_total      " << timings.total_ms() << " ms\n";
+    return timings;
+}
+
+std::vector<std::uint16_t> pack_deconv_weight_subset_for_sme(
+    const std::vector<std::uint16_t>& weight,
+    int in_ch,
+    int out_ch,
+    int kh,
+    int kw,
+    const std::vector<int>& selected_out_channels) {
+    const int n = static_cast<int>(selected_out_channels.size()) * kh * kw;
+    std::vector<std::uint16_t> packed(static_cast<std::size_t>(in_ch) * n, f32_to_bf16(0.0f));
+    for (int kk = 0; kk < in_ch; kk += 2) {
+        for (int col = 0; col < n; ++col) {
+            const int selected_index = col / (kh * kw);
+            const int oc = selected_out_channels[static_cast<std::size_t>(selected_index)];
+            const int rem = col % (kh * kw);
+            const int r = rem / kw;
+            const int c = rem % kw;
+            for (int lane = 0; lane < 2; ++lane) {
+                const int ic = kk + lane;
+                const std::uint16_t value = weight[(((static_cast<std::size_t>(ic) * out_ch + oc) * kh + r) * kw + c)];
+                packed[static_cast<std::size_t>(kk) * n + 2 * col + lane] = value;
+            }
+        }
+    }
+    return packed;
+}
+
+std::vector<int> make_stage10c_upper_selected_channels() {
+    std::vector<int> out;
+    out.reserve(kUpperChannels);
+    for (int c = 0; c < kUpperChannels; ++c) {
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::vector<int> make_stage10c_upper_dida_channels() {
+    std::array<int, kInputChannels> fuxi_to_dida{};
+    fuxi_to_dida.fill(-1);
+    for (int dc = 0; dc < kDidaChannels; ++dc) {
+        fuxi_to_dida[static_cast<std::size_t>(kStage10BDidaToFuxi[static_cast<std::size_t>(dc)])] = dc;
+    }
+    std::vector<int> out;
+    out.reserve(kUpperChannels);
+    for (int fc = 0; fc < kUpperChannels; ++fc) {
+        out.push_back(fuxi_to_dida[static_cast<std::size_t>(fc)]);
+    }
+    return out;
+}
+
+void validate_stage10c_dida_channel_coverage(
+    const std::vector<int>& upper_dida,
+    const std::vector<int>& lower_dida) {
+    std::array<int, kDidaChannels> coverage{};
+    coverage.fill(0);
+    auto add_channels = [&](const std::vector<int>& channels, const char* label) {
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            const int channel = channels[i];
+            if (channel < 0 || channel >= kDidaChannels) {
+                throw std::runtime_error(
+                    std::string("Stage10-C invalid ") + label +
+                    " DIDA channel at selected index " + std::to_string(i) +
+                    ": " + std::to_string(channel));
+            }
+            ++coverage[static_cast<std::size_t>(channel)];
+        }
+    };
+
+    add_channels(upper_dida, "upper");
+    add_channels(lower_dida, "lower");
+    for (int channel = 0; channel < kDidaChannels; ++channel) {
+        if (coverage[static_cast<std::size_t>(channel)] != 1) {
+            throw std::runtime_error(
+                "Stage10-C DIDA channel coverage error at channel " +
+                std::to_string(channel) + ": count=" +
+                std::to_string(coverage[static_cast<std::size_t>(channel)]));
+        }
+    }
+}
+
+double scatter_deconv_subset_to_dida(
+    const std::vector<std::uint16_t>& gemm,
+    const std::vector<std::uint16_t>& bias,
+    const std::vector<int>& selected_local_channels,
+    const std::vector<int>& dida_channels,
+    int fuxi_channel_offset,
+    const std::vector<float>& mean,
+    const std::vector<float>& stddev,
+    std::vector<float>& dida_output,
+    ThreadTeam& team) {
+    const auto begin = Clock::now();
+    const int out_count = static_cast<int>(selected_local_channels.size());
+    const int cols = out_count * kDeconvKernel * kDeconvKernel;
+    team.run(out_count, [&](int selected_begin, int selected_end) {
+        for (int s = selected_begin; s < selected_end; ++s) {
+            const int local_channel = selected_local_channels[static_cast<std::size_t>(s)];
+            const int fuxi_channel = fuxi_channel_offset + local_channel;
+            const int dida_channel = dida_channels[static_cast<std::size_t>(s)];
+            float* plane = dida_output.data() + static_cast<std::size_t>(dida_channel) * kImageH * kImageW;
+            std::fill(plane, plane + static_cast<std::size_t>(kImageH) * kImageW, bf16_to_f32(bias[static_cast<std::size_t>(local_channel)]));
+            for (int ih = 0; ih < kGridH; ++ih) {
+                for (int iw = 0; iw < kGridW; ++iw) {
+                    const int token = ih * kGridW + iw;
+                    const std::uint16_t* row = gemm.data() + static_cast<std::size_t>(token) * cols;
+                    for (int kh = 0; kh < kDeconvKernel; ++kh) {
+                        const int oh = ih * kDeconvStride - kDeconvPad + kh;
+                        if (oh < 0 || oh >= kImageH) {
+                            continue;
+                        }
+                        for (int kw = 0; kw < kDeconvKernel; ++kw) {
+                            const int ow = iw * kDeconvStride - kDeconvPad + kw;
+                            if (ow < 0 || ow >= kImageW) {
+                                continue;
+                            }
+                            const int col = (s * kDeconvKernel + kh) * kDeconvKernel + kw;
+                            plane[static_cast<std::size_t>(oh) * kImageW + ow] += bf16_to_f32(row[col]);
+                        }
+                    }
+                }
+            }
+
+            const float m = mean[static_cast<std::size_t>(fuxi_channel)];
+            const float st = stddev[static_cast<std::size_t>(fuxi_channel)];
+            const float out_scale = stage10b_is_q_dida_channel(dida_channel) ? 0.001f : 1.0f;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(kImageH) * kImageW; ++i) {
+                plane[i] = (plane[i] * st + m) * out_scale;
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+
+Stage10DeconvTimings run_stage10c_deconv_subset_to_dida(
+    const char* label,
+    const std::vector<std::uint16_t>& hidden,
+    const std::vector<std::uint16_t>& weight_packed,
+    const std::vector<std::uint16_t>& bias,
+    const std::vector<int>& selected_local_channels,
+    const std::vector<int>& dida_channels,
+    int fuxi_channel_offset,
+    const std::vector<float>& mean,
+    const std::vector<float>& stddev,
+    std::vector<std::uint16_t>& gemm,
+    std::vector<float>& dida_output,
+    int m_block,
+    ThreadTeam& team,
+    ProjectionScratch& scratch) {
+    Stage10DeconvTimings timings;
+    const int cols = static_cast<int>(selected_local_channels.size()) * kDeconvKernel * kDeconvKernel;
+    const auto gemm_begin = Clock::now();
+    run_stage10_sme_gemm(kTokens, cols, kHidden, m_block, hidden.data(), kHidden, weight_packed.data(), gemm.data(), cols, team, scratch);
+    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
+    timings.scatter_ms = scatter_deconv_subset_to_dida(
+        gemm,
+        bias,
+        selected_local_channels,
+        dida_channels,
+        fuxi_channel_offset,
+        mean,
+        stddev,
+        dida_output,
+        team);
+
+    std::cout << "  " << label << "_gemm                " << std::fixed << std::setprecision(6) << timings.gemm_ms << " ms\n";
+    std::cout << "  " << label << "_scatter_unnorm_dida " << timings.scatter_ms << " ms\n";
+    std::cout << "  " << label << "_total               " << timings.total_ms() << " ms\n";
+    return timings;
+}
+
 void add_unique_index(std::vector<int>& indices, int value, int extent) {
     if (extent <= 0) {
         return;
@@ -5442,6 +5734,8 @@ int run_window_major_30block_chain_dump_mode(int argc, char** argv) {
         std::vector<std::uint16_t> w1_packed;
         std::vector<std::uint16_t> w3_packed;
         std::vector<std::uint16_t> w2_packed;
+        std::vector<std::uint16_t> adaln_weight;
+        std::vector<std::uint16_t> adaln_bias;
     };
 
     ThreadTeam team(threads);
@@ -6153,6 +6447,8 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
         std::vector<std::uint16_t> w1_packed;
         std::vector<std::uint16_t> w3_packed;
         std::vector<std::uint16_t> w2_packed;
+        std::vector<std::uint16_t> adaln_weight;
+        std::vector<std::uint16_t> adaln_bias;
     };
 
     ThreadTeam team(threads);
@@ -6866,9 +7162,685 @@ int run_stage10b_outer_wrapper_mode(int argc, char** argv) {
     return 0;
 }
 
+int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
+    std::cout << std::unitbuf;
+    std::filesystem::path dida_input_path = "data/fp32_input.bin";
+    if (argc > 2) {
+        dida_input_path = argv[2];
+    }
+    std::filesystem::path forcing_path = "data/fp32_forcing.bin";
+    if (argc > 3) {
+        forcing_path = argv[3];
+    }
+    std::filesystem::path buffer_root = "model_buffers";
+    if (argc > 4) {
+        buffer_root = argv[4];
+    }
+    std::filesystem::path stage9a_dump_root = "dump/stage9_a/py_ref/latest";
+    if (argc > 5) {
+        stage9a_dump_root = argv[5];
+    }
+    std::filesystem::path stage9b_dump_root = "dump/stage9_b/py_ref/latest";
+    if (argc > 6) {
+        stage9b_dump_root = argv[6];
+    }
+    std::filesystem::path stage10b_dump_root = "dump/stage10_b/py_ref/latest";
+    if (argc > 7) {
+        stage10b_dump_root = argv[7];
+    }
+    std::filesystem::path embed_dump_root = "dump/stage8_d/py_ref/latest";
+    if (argc > 8) {
+        embed_dump_root = argv[8];
+    }
+    std::filesystem::path weight_root = ".";
+    if (argc > 9) {
+        weight_root = argv[9];
+    }
+    int repeat = 1;
+    if (argc > 10) {
+        repeat = std::max(1, std::atoi(argv[10]));
+    }
+    int warmup = 0;
+    if (argc > 11) {
+        warmup = std::max(0, std::atoi(argv[11]));
+    }
+    int threads = 36;
+    if (argc > 12) {
+        threads = std::max(1, std::atoi(argv[12]));
+    }
+    int m_block = 64;
+    if (argc > 13) {
+        m_block = std::max(64, std::atoi(argv[13]));
+    }
+    PostprocessKernel post_kernel =
+#if FUXI_NOVA_ENABLE_SVE
+        PostprocessKernel::Sve;
+#else
+        PostprocessKernel::Scalar;
+#endif
+    if (argc > 14 && !parse_post_mode(argv[14], post_kernel)) {
+        std::cout << "Invalid post mode='" << argv[14] << "'. Expected scalar or sve.\n";
+        return 1;
+    }
+    if (post_kernel == PostprocessKernel::Sve && !FUXI_NOVA_ENABLE_SVE) {
+        std::cout << "Invalid post mode='sve': rebuild with -DFUXI_NOVA_ENABLE_SVE=ON.\n";
+        return 1;
+    }
+    bool run_correctness = true;
+    if (argc > 15) {
+        const std::string check_mode = argv[15];
+        if (check_mode == "check" || check_mode == "correctness") {
+            run_correctness = true;
+        } else if (check_mode == "perf" || check_mode == "perf_only" || check_mode == "nocheck") {
+            run_correctness = false;
+        } else {
+            std::cout << "Invalid Stage10-C correctness mode='" << check_mode
+                      << "'. Expected check/correctness or perf/perf_only/nocheck.\n";
+            return 1;
+        }
+    }
+    double timestep_hour = 0.0;
+    if (argc > 16) {
+        timestep_hour = std::atof(argv[16]);
+    }
+    double timestep_doy = 256.0 / 365.0;
+    if (argc > 17) {
+        timestep_doy = std::atof(argv[17]);
+    }
+    double timestep_step = 0.0;
+    if (argc > 18) {
+        timestep_step = std::atof(argv[18]);
+    }
+
+    const int patch_k_raw = kInputChannels * kPatch * kPatch;
+    const int patch_k = (patch_k_raw + 1) & ~1;
+    const int const_k = kConstChannels * kPatch * kPatch;
+    const int slices = kWindowsTotal * kHeads;
+    threads = std::min(threads, std::max(1, std::max(kTokens / m_block, slices)));
+
+    const std::size_t plane = static_cast<std::size_t>(kImageH) * kImageW;
+    const std::size_t dida_count = static_cast<std::size_t>(kDidaChannels) * plane;
+    const std::size_t fuxi_count = static_cast<std::size_t>(kInputChannels) * plane;
+    const std::size_t forcing_count = static_cast<std::size_t>(kStage10BForcingChannels) * plane;
+
+    std::cout << "FuxiNova Stage10-C DIDA-direct full-flow bench\n";
+    std::cout << "pipeline: raw DIDA70+forcing -> direct normalized/reset patch im2col -> patch/const embed -> dynamic timestep embed -> 30 SwinBlocks -> final AdaLN+h0 -> direct DIDA70 deconv+unnormalize\n";
+    std::cout << "scope: full single-step model core without materialized Fuxi85 input/output buffers; skips SST writeback because final DIDA70 has no SST channel\n";
+    std::cout << "dida_input_path=" << dida_input_path
+              << " forcing_path=" << forcing_path
+              << " buffer_root=" << buffer_root
+              << " stage9a_dump_root=" << stage9a_dump_root
+              << " stage9b_dump_root=" << stage9b_dump_root
+              << " stage10b_dump_root=" << stage10b_dump_root
+              << " embed_dump_root=" << embed_dump_root
+              << " weight_root=" << weight_root << "\n";
+    std::cout << "repeat=" << repeat
+              << " warmup=" << warmup
+              << " threads=" << threads
+              << " m_block=" << m_block
+              << " post=" << postprocess_kernel_name(post_kernel)
+              << " correctness=" << (run_correctness ? "check" : "perf_only")
+              << " hour=" << timestep_hour
+              << " doy=" << timestep_doy
+              << " step=" << timestep_step
+              << " silu_impl=" << fuxi_nova::silu_selected_name()
+              << "\n";
+    std::cout << "build: SVE=" << (FUXI_NOVA_ENABLE_SVE ? "ON" : "OFF")
+              << " SME=" << (FUXI_NOVA_ENABLE_SME ? "ON" : "OFF")
+              << " SME_OPENMP_WORKER=" << (FUXI_NOVA_USE_OPENMP ? "ON" : "OFF") << "\n";
+    print_size_summary(kWindowsTotal, threads, true);
+
+#if !FUXI_NOVA_ENABLE_SME
+    std::cout << "\nSME build=OFF. Reconfigure with -DFUXI_NOVA_ENABLE_SME=ON on the target machine.\n";
+    return 0;
+#else
+    const auto sme_info = fuxi_nova::kernels::sme::query_runtime();
+    std::cout << "\nSME runtime_available=" << (sme_info.available ? "yes" : "no")
+              << " svcntw=" << sme_info.svcntw
+              << " bf16_lanes=" << sme_info.bf16_lanes << "\n";
+    if (!sme_info.available) {
+        std::cout << "SME runtime unavailable; stop before allocating full buffers.\n";
+        return 0;
+    }
+
+    std::string shape_reason;
+    if (!check_sme_projection_shape(kTokens, m_block, kHidden, patch_k, sme_info.svcntw, shape_reason)) {
+        std::cout << "patch Conv2d SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_projection_shape(kTokens, m_block, kHidden, const_k, sme_info.svcntw, shape_reason)) {
+        std::cout << "const Conv2d SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_projection_shape(kTokens, m_block, kQkvDim, kHidden, sme_info.svcntw, shape_reason) ||
+        !check_sme_projection_shape(kTokens, m_block, kHidden, kHidden, sme_info.svcntw, shape_reason) ||
+        !check_sme_projection_shape(kTokens, m_block, kFfnHidden, kHidden, sme_info.svcntw, shape_reason) ||
+        !check_sme_projection_shape(kTokens, m_block, kHidden, kFfnHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "SwinBlock SME projection shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_shape(kPaddedTokens, kPaddedTokens, kHeadDim, sme_info.svcntw, shape_reason) ||
+        !check_sme_shape(kPaddedTokens, kHeadDim, kPaddedTokens, sme_info.svcntw, shape_reason)) {
+        std::cout << "attention SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    const int upper_selected_cols = kUpperChannels * kDeconvKernel * kDeconvKernel;
+    const int lower_selected_cols = 5 * kDeconvKernel * kDeconvKernel;
+    if (!check_sme_projection_shape(kTokens, m_block, upper_selected_cols, kHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "Stage10-C upper DIDA deconv SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+    if (!check_sme_projection_shape(kTokens, m_block, lower_selected_cols, kHidden, sme_info.svcntw, shape_reason)) {
+        std::cout << "Stage10-C lower DIDA deconv SME shape unsupported: " << shape_reason << "\n";
+        return 1;
+    }
+
+    struct PackedBlockAssets {
+        std::vector<float> modulation;
+        std::vector<std::uint16_t> norm1_weight;
+        std::vector<std::uint16_t> norm2_weight;
+        std::vector<std::uint16_t> qkv_weight_packed;
+        std::vector<std::uint16_t> wo_weight_packed;
+        std::vector<std::uint16_t> w1_packed;
+        std::vector<std::uint16_t> w3_packed;
+        std::vector<std::uint16_t> w2_packed;
+        std::vector<std::uint16_t> adaln_weight;
+        std::vector<std::uint16_t> adaln_bias;
+    };
+
+    ThreadTeam team(threads);
+    const std::filesystem::path stage9a_root = normalize_dump_root(stage9a_dump_root);
+    const std::filesystem::path stage9b_root = normalize_dump_root(stage9b_dump_root);
+    const std::filesystem::path stage10b_root = run_correctness ? normalize_dump_root(stage10b_dump_root) : stage10b_dump_root;
+    const std::filesystem::path embed_root = run_correctness ? normalize_dump_root(embed_dump_root) : embed_dump_root;
+    const std::size_t hidden_count = static_cast<std::size_t>(kTokens) * kHidden;
+    const std::size_t ffn_count = static_cast<std::size_t>(kTokens) * kFfnHidden;
+
+    std::cout << "\nLoading Stage10-C inputs and buffers...\n";
+    const auto input_load_begin = Clock::now();
+    std::vector<float> dida_input = read_binary_exact<float>(dida_input_path, dida_count);
+    std::vector<float> forcing = read_binary_exact<float>(forcing_path, forcing_count);
+    std::vector<float> const_input = read_binary_exact<float>(
+        stage10b_model_buffer_path(buffer_root, "const_f32_6x1801x3600.bin"),
+        static_cast<std::size_t>(kConstChannels) * plane);
+    std::vector<float> mean =
+        read_binary_exact<float>(stage10b_model_buffer_path(buffer_root, "mean_f32_85.bin"), kInputChannels);
+    std::vector<float> stddev =
+        read_binary_exact<float>(stage10b_model_buffer_path(buffer_root, "std_f32_85.bin"), kInputChannels);
+    std::vector<std::uint8_t> channel_mask =
+        read_binary_exact<std::uint8_t>(
+            stage10b_model_buffer_path(buffer_root, "channel_mask_u8_85x1801x3600.bin"),
+            fuxi_count);
+    std::vector<float> embed_ref;
+    if (run_correctness) {
+        embed_ref = read_binary_exact<float>(dump_embed_path(embed_root), kHidden);
+    }
+    std::cout << "  static_stage10c_load_inputs_buffers="
+              << std::fixed << std::setprecision(3)
+              << elapsed_ms(input_load_begin, Clock::now())
+              << " ms (offline/static; not counted in hot total)\n";
+
+    std::cout << "\nLoading and packing Stage10-C weights...\n";
+    const auto static_begin = Clock::now();
+    const auto patch_w = load_bf16_weight(weight_root, "decoder_patch_embed_input_proj_weight.bin", static_cast<std::size_t>(kHidden) * kInputChannels * kPatch * kPatch);
+    const auto patch_b = load_bf16_weight(weight_root, "decoder_patch_embed_input_proj_bias.bin", kHidden);
+    const auto patch_norm = load_f32_weight_required(weight_root, "decoder_patch_embed_norm_weight.bin", kHidden);
+    const auto const_w = load_bf16_weight(weight_root, "decoder_const_embed_proj_weight.bin", static_cast<std::size_t>(kHidden) * kConstChannels * kPatch * kPatch);
+    const auto const_b = load_bf16_weight(weight_root, "decoder_const_embed_proj_bias.bin", kHidden);
+    const auto const_norm = load_f32_weight_required(weight_root, "decoder_const_embed_norm_weight.bin", kHidden);
+    const auto patch_weight_packed = pack_conv_weight_for_sme(patch_w, kInputChannels, kHidden, kPatch, kPatch, patch_k);
+    const auto const_weight_packed = pack_conv_weight_for_sme(const_w, kConstChannels, kHidden, kPatch, kPatch, const_k);
+
+    const TimestepEmbedWeights step_embed_weights = load_timestep_embed_weights(weight_root, "step", false);
+    const TimestepEmbedWeights hour_embed_weights = load_timestep_embed_weights(weight_root, "hour", true);
+    const TimestepEmbedWeights doy_embed_weights = load_timestep_embed_weights(weight_root, "doy", true);
+
+    const auto upper_w = load_bf16_weight(weight_root, "decoder_pred_layer_upper_head_deconv_weight.bin", static_cast<std::size_t>(kHidden) * kUpperChannels * kDeconvKernel * kDeconvKernel);
+    const auto upper_b = load_bf16_weight(weight_root, "decoder_pred_layer_upper_head_deconv_bias.bin", kUpperChannels);
+    const auto lower_w = load_bf16_weight(weight_root, "decoder_pred_layer_lower_head_deconv_weight.bin", static_cast<std::size_t>(kHidden) * kLowerChannels * kDeconvKernel * kDeconvKernel);
+    const auto lower_b = load_bf16_weight(weight_root, "decoder_pred_layer_lower_head_deconv_bias.bin", kLowerChannels);
+    const std::vector<int> upper_selected = make_stage10c_upper_selected_channels();
+    const std::vector<int> upper_dida = make_stage10c_upper_dida_channels();
+    const std::vector<int> lower_selected{0, 1, 2, 6, 7};
+    const std::vector<int> lower_dida{3, 2, 4, 0, 1};
+    validate_stage10c_dida_channel_coverage(upper_dida, lower_dida);
+    const auto upper_weight_packed = pack_deconv_weight_subset_for_sme(upper_w, kHidden, kUpperChannels, kDeconvKernel, kDeconvKernel, upper_selected);
+    const auto lower_weight_packed = pack_deconv_weight_subset_for_sme(lower_w, kHidden, kLowerChannels, kDeconvKernel, kDeconvKernel, lower_selected);
+
+    auto load_block_assets = [&](int block) {
+        std::cout << "  stage10c_progress load_block_assets_begin block="
+                  << std::setw(2) << std::setfill('0') << block << std::setfill(' ') << "\n";
+        const auto block_load_begin = Clock::now();
+        PackedBlockAssets assets;
+        assets.norm1_weight = load_norm_weight(weight_root, block, "norm1");
+        assets.norm2_weight = load_norm_weight(weight_root, block, "norm2");
+        std::vector<std::uint16_t> qkv_weight = load_qkv_weight_transposed(weight_root, block);
+        std::vector<std::uint16_t> wo_weight = load_wo_weight_transposed(weight_root, block);
+        std::vector<std::uint16_t> w1 = load_ffn_weight_transposed(weight_root, block, "w1");
+        std::vector<std::uint16_t> w3 = load_ffn_weight_transposed(weight_root, block, "w3");
+        std::vector<std::uint16_t> w2 = load_ffn_weight_transposed(weight_root, block, "w2");
+        assets.adaln_weight = load_adaln_weight(weight_root, block);
+        assets.adaln_bias = load_adaln_bias(weight_root, block);
+        assets.qkv_weight_packed.resize(qkv_weight.size());
+        assets.wo_weight_packed.resize(wo_weight.size());
+        assets.w1_packed.resize(w1.size());
+        assets.w3_packed.resize(w3.size());
+        assets.w2_packed.resize(w2.size());
+        pack_b_2way(qkv_weight.data(), assets.qkv_weight_packed.data(), kHidden, kQkvDim);
+        pack_b_2way(wo_weight.data(), assets.wo_weight_packed.data(), kHidden, kHidden);
+        pack_b_2way(w1.data(), assets.w1_packed.data(), kHidden, kFfnHidden);
+        pack_b_2way(w3.data(), assets.w3_packed.data(), kHidden, kFfnHidden);
+        pack_b_2way(w2.data(), assets.w2_packed.data(), kFfnHidden, kHidden);
+        std::cout << "  stage10c_progress load_block_assets_done  block="
+                  << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                  << " elapsed_ms=" << std::fixed << std::setprecision(3)
+                  << elapsed_ms(block_load_begin, Clock::now()) << "\n";
+        return assets;
+    };
+
+    std::vector<PackedBlockAssets> assets;
+    assets.reserve(kSwinBlocks);
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        assets.push_back(load_block_assets(block));
+    }
+    const auto final_adaln_weight = load_bf16_weight(weight_root, final_adaln_weight_filename(), static_cast<std::size_t>(2) * kHidden * kHidden);
+    const auto final_adaln_bias = load_bf16_weight(weight_root, final_adaln_bias_filename(), static_cast<std::size_t>(2) * kHidden);
+    std::cout << "  static_stage10c_weight_pack="
+              << std::fixed << std::setprecision(3)
+              << elapsed_ms(static_begin, Clock::now())
+              << " ms (offline/static; not counted in hot total)\n";
+
+    auto generate_block_adaln_modulations = [&](const std::vector<float>& embed) {
+        const auto begin = Clock::now();
+        std::vector<float> silu_embed;
+        compute_silu_embed(embed, silu_embed, team);
+        for (int block = 0; block < kSwinBlocks; ++block) {
+            PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+            compute_adaln_modulation_bf16(
+                silu_embed,
+                block_assets.adaln_weight,
+                block_assets.adaln_bias,
+                block_assets.modulation,
+                team);
+        }
+        return elapsed_ms(begin, Clock::now());
+    };
+
+    std::vector<float> cos_values;
+    std::vector<float> sin_values;
+    build_freqs(kWindowsTotal, cos_values, sin_values);
+    std::vector<float> shifted_last_row_mask;
+    build_shifted_last_row_mask(shifted_last_row_mask);
+
+    std::vector<std::uint16_t> patch_im2col(static_cast<std::size_t>(kTokens) * patch_k);
+    std::vector<std::uint16_t> const_im2col(static_cast<std::size_t>(kTokens) * const_k);
+    std::vector<std::uint16_t> patch_gemm(hidden_count);
+    std::vector<std::uint16_t> const_gemm(hidden_count);
+    std::vector<std::uint16_t> patch_middle(hidden_count);
+    std::vector<std::uint16_t> const_middle(hidden_count);
+    std::vector<std::uint16_t> h0(hidden_count);
+    std::vector<std::uint16_t> const_embed(hidden_count);
+    std::vector<std::uint16_t> h_start(hidden_count);
+    std::vector<std::uint16_t> block0_input(hidden_count);
+    std::vector<std::uint16_t> norm1_out(hidden_count);
+    std::vector<std::uint16_t> shifted_attn_input(hidden_count);
+    std::vector<std::uint16_t> fused(hidden_count * 3);
+    PackedQkv packed = make_packed_qkv(kWindowsTotal);
+    std::vector<std::uint16_t> attn_packed_output(packed_elements(kWindowsTotal));
+    std::vector<std::uint16_t> wo_input(hidden_count);
+    std::vector<std::uint16_t> attn_windows_output(hidden_count);
+    std::vector<std::uint16_t> attn_canonical_output(hidden_count);
+    std::vector<std::uint16_t> after_attn(hidden_count);
+    std::vector<std::uint16_t> norm2_out(hidden_count);
+    std::vector<std::uint16_t> w1_gate(ffn_count);
+    std::vector<std::uint16_t> w3_out(ffn_count);
+    std::vector<std::uint16_t> ffn_output(hidden_count);
+    std::vector<std::uint16_t> ping(hidden_count);
+    std::vector<std::uint16_t> pong(hidden_count);
+    std::vector<std::uint16_t> final_block_token_major(hidden_count);
+    std::vector<std::uint16_t> final_h(hidden_count);
+    std::vector<float> final_modulation;
+    std::vector<std::uint16_t> upper_gemm(static_cast<std::size_t>(kTokens) * upper_selected.size() * kDeconvKernel * kDeconvKernel);
+    std::vector<std::uint16_t> lower_gemm(static_cast<std::size_t>(kTokens) * lower_selected.size() * kDeconvKernel * kDeconvKernel);
+    std::vector<float> dida_output(dida_count, 0.0f);
+    std::vector<float> embed(kHidden, 0.0f);
+    ProjectionScratch projection_scratch(threads, m_block, std::max(patch_k, kFfnHidden));
+    std::vector<PostprocessScratch> post_scratch(static_cast<std::size_t>(threads));
+    std::vector<AttentionScratch> attention_scratch(static_cast<std::size_t>(threads));
+
+    auto run_one_block = [&](int block,
+                             const std::vector<std::uint16_t>& input,
+                             std::vector<std::uint16_t>& output) {
+        const PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+        return run_sme_block_flow_window_major(
+            input,
+            block_assets.modulation.data(),
+            block_assets.modulation.data() + kHidden,
+            block_assets.modulation.data() + 2 * kHidden,
+            block_assets.modulation.data() + 3 * kHidden,
+            block_assets.norm1_weight,
+            block_assets.norm2_weight,
+            block_assets.qkv_weight_packed,
+            block_assets.wo_weight_packed,
+            block_assets.w1_packed,
+            block_assets.w3_packed,
+            block_assets.w2_packed,
+            cos_values,
+            sin_values,
+            shifted_last_row_mask,
+            (block % 2) == 1,
+            1,
+            m_block,
+            team,
+            projection_scratch,
+            post_scratch,
+            attention_scratch,
+            post_kernel,
+            norm1_out,
+            shifted_attn_input,
+            fused,
+            packed,
+            attn_packed_output,
+            wo_input,
+            attn_windows_output,
+            attn_canonical_output,
+            after_attn,
+            norm2_out,
+            w1_gate,
+            w3_out,
+            ffn_output,
+            output);
+    };
+
+    Stage10ConvTimings patch_total;
+    Stage10ConvTimings const_total;
+    FinalAdalnTimings final_total;
+    Stage10DeconvTimings upper_deconv_total;
+    Stage10DeconvTimings lower_deconv_total;
+    std::array<BlockTimings, kSwinBlocks> block_totals{};
+    double timestep_embed_total = 0.0;
+    double block_adaln_modulation_total = 0.0;
+    double h_add_total = 0.0;
+    double initial_token_to_window_total = 0.0;
+    double chain_wall_total = 0.0;
+    double final_window_to_token_total = 0.0;
+    double full_wall_total = 0.0;
+
+    std::cout << "\nRunning Stage10-C DIDA-direct full flow...\n";
+    for (int iter = 0; iter < warmup + repeat; ++iter) {
+        const bool measured = iter >= warmup;
+        std::cout << (measured ? "Measured" : "Warmup") << " iteration " << iter << "\n";
+        const auto iter_begin = Clock::now();
+        const double timestep_embed_ms = generate_timestep_embed(
+            timestep_hour,
+            timestep_doy,
+            timestep_step,
+            step_embed_weights,
+            hour_embed_weights,
+            doy_embed_weights,
+            embed,
+            team);
+        const double block_adaln_ms = generate_block_adaln_modulations(embed);
+        std::cout << "  stage10c_timestep_embed          " << timestep_embed_ms << " ms\n";
+        std::cout << "  stage10c_block_adaln_modulation  " << block_adaln_ms << " ms\n";
+        const Stage10ConvTimings patch_t = run_stage10c_direct_patch_embed(
+            dida_input,
+            forcing,
+            mean,
+            stddev,
+            channel_mask,
+            patch_k,
+            patch_weight_packed,
+            patch_b,
+            patch_norm,
+            patch_im2col,
+            patch_gemm,
+            patch_middle,
+            h0,
+            m_block,
+            team,
+            projection_scratch);
+        const Stage10ConvTimings const_t = run_stage10_conv_embed(
+            "stage10c_const",
+            const_input.data(),
+            kConstChannels,
+            const_k,
+            const_weight_packed,
+            const_b,
+            const_norm,
+            const_im2col,
+            const_gemm,
+            const_middle,
+            const_embed,
+            m_block,
+            team,
+            projection_scratch);
+        const double h_add_ms = add_bf16_vectors(h0, const_embed, h_start, team);
+        std::cout << "  stage10c_h0_plus_const          " << h_add_ms << " ms\n";
+
+        const double token_to_window_ms = run_token_major_to_window_major_adapter(h_start, block0_input, team);
+        std::cout << "  stage10c_initial_token_to_window " << token_to_window_ms << " ms\n";
+
+        const auto chain_begin = Clock::now();
+        const std::vector<std::uint16_t>* current_input = &block0_input;
+        std::array<BlockTimings, kSwinBlocks> iter_block_timings{};
+        for (int block = 0; block < kSwinBlocks; ++block) {
+            std::cout << "  stage10c_progress run_block_begin block="
+                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                      << " shifted=" << (((block % 2) == 1) ? "yes" : "no") << "\n";
+            std::vector<std::uint16_t>& output = (block % 2) == 0 ? ping : pong;
+            iter_block_timings[static_cast<std::size_t>(block)] =
+                run_one_block(block, *current_input, output);
+            std::cout << "  stage10c_progress run_block_done  block="
+                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                      << " wall_ms=" << std::fixed << std::setprecision(3)
+                      << iter_block_timings[static_cast<std::size_t>(block)].total_ms
+                      << " attn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].attention.total_ms
+                      << " ffn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].ffn.total_ms
+                      << "\n";
+            current_input = &output;
+        }
+        const double chain_ms = elapsed_ms(chain_begin, Clock::now());
+
+        const std::vector<std::uint16_t>& final_block_output =
+            (kSwinBlocks % 2) == 1 ? ping : pong;
+        const double window_to_token_ms =
+            run_window_major_to_token_major_adapter(final_block_output, final_block_token_major, team);
+        std::cout << "  stage10c_final_window_to_token   " << window_to_token_ms << " ms\n";
+
+        const FinalAdalnTimings final_t = run_final_adaln_residual_bf16(
+            embed,
+            final_block_token_major,
+            h0,
+            final_adaln_weight,
+            final_adaln_bias,
+            final_h,
+            final_modulation,
+            team);
+        print_timing_line("stage10c_final_silu_embed", final_t.silu_ms);
+        print_timing_line("stage10c_final_modulation", final_t.modulation_ms);
+        print_timing_line("stage10c_final_layernorm_affine_residual", final_t.layernorm_affine_residual_ms);
+        print_timing_line("stage10c_final_adaln_residual_total", final_t.total_ms);
+
+        const Stage10DeconvTimings upper_t = run_stage10c_deconv_subset_to_dida(
+            "stage10c_deconv_upper_dida",
+            final_h,
+            upper_weight_packed,
+            upper_b,
+            upper_selected,
+            upper_dida,
+            0,
+            mean,
+            stddev,
+            upper_gemm,
+            dida_output,
+            m_block,
+            team,
+            projection_scratch);
+        const Stage10DeconvTimings lower_t = run_stage10c_deconv_subset_to_dida(
+            "stage10c_deconv_lower_dida",
+            final_h,
+            lower_weight_packed,
+            lower_b,
+            lower_selected,
+            lower_dida,
+            kUpperChannels,
+            mean,
+            stddev,
+            lower_gemm,
+            dida_output,
+            m_block,
+            team,
+            projection_scratch);
+
+        const double iter_wall_ms = elapsed_ms(iter_begin, Clock::now());
+        std::cout << "  stage10c_iter_full_wall          " << iter_wall_ms << " ms\n";
+        if (measured) {
+            timestep_embed_total += timestep_embed_ms;
+            block_adaln_modulation_total += block_adaln_ms;
+            patch_total.im2col_ms += patch_t.im2col_ms;
+            patch_total.gemm_ms += patch_t.gemm_ms;
+            patch_total.bias_ms += patch_t.bias_ms;
+            patch_total.layernorm_ms += patch_t.layernorm_ms;
+            const_total.im2col_ms += const_t.im2col_ms;
+            const_total.gemm_ms += const_t.gemm_ms;
+            const_total.bias_ms += const_t.bias_ms;
+            const_total.layernorm_ms += const_t.layernorm_ms;
+            h_add_total += h_add_ms;
+            initial_token_to_window_total += token_to_window_ms;
+            chain_wall_total += chain_ms;
+            final_window_to_token_total += window_to_token_ms;
+            final_total.silu_ms += final_t.silu_ms;
+            final_total.modulation_ms += final_t.modulation_ms;
+            final_total.layernorm_affine_residual_ms += final_t.layernorm_affine_residual_ms;
+            final_total.total_ms += final_t.total_ms;
+            upper_deconv_total.gemm_ms += upper_t.gemm_ms;
+            upper_deconv_total.scatter_ms += upper_t.scatter_ms;
+            lower_deconv_total.gemm_ms += lower_t.gemm_ms;
+            lower_deconv_total.scatter_ms += lower_t.scatter_ms;
+            full_wall_total += iter_wall_ms;
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                accumulate_block_timing(block_totals[static_cast<std::size_t>(block)], iter_block_timings[static_cast<std::size_t>(block)]);
+            }
+        }
+    }
+
+    const double inv = 1.0 / static_cast<double>(repeat);
+    timestep_embed_total *= inv;
+    block_adaln_modulation_total *= inv;
+    patch_total.im2col_ms *= inv;
+    patch_total.gemm_ms *= inv;
+    patch_total.bias_ms *= inv;
+    patch_total.layernorm_ms *= inv;
+    const_total.im2col_ms *= inv;
+    const_total.gemm_ms *= inv;
+    const_total.bias_ms *= inv;
+    const_total.layernorm_ms *= inv;
+    h_add_total *= inv;
+    initial_token_to_window_total *= inv;
+    chain_wall_total *= inv;
+    final_window_to_token_total *= inv;
+    final_total.silu_ms *= inv;
+    final_total.modulation_ms *= inv;
+    final_total.layernorm_affine_residual_ms *= inv;
+    final_total.total_ms *= inv;
+    upper_deconv_total.gemm_ms *= inv;
+    upper_deconv_total.scatter_ms *= inv;
+    lower_deconv_total.gemm_ms *= inv;
+    lower_deconv_total.scatter_ms *= inv;
+    full_wall_total *= inv;
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        scale_block_timing(block_totals[static_cast<std::size_t>(block)], inv);
+    }
+
+    std::cout << "\nStage10-C aggregate:\n";
+    print_timing_line("stage10c_timestep_embed_total", timestep_embed_total);
+    print_timing_line("stage10c_block_adaln_modulation_total", block_adaln_modulation_total);
+    print_timing_line("stage10c_patch_direct_embed_total", patch_total.total_ms());
+    print_timing_line("stage10c_const_embed_total", const_total.total_ms());
+    print_timing_line("stage10c_h0_plus_const", h_add_total);
+    print_timing_line("stage10c_initial_token_to_window", initial_token_to_window_total);
+    print_timing_line("stage10c_30block_chain_wall", chain_wall_total);
+    print_timing_line("stage10c_final_window_to_token", final_window_to_token_total);
+    print_timing_line("stage10c_final_adaln_residual_total", final_total.total_ms);
+    print_timing_line("stage10c_deconv_upper_dida_total", upper_deconv_total.total_ms());
+    print_timing_line("stage10c_deconv_lower_dida_total", lower_deconv_total.total_ms());
+    print_timing_line("stage10c_deconv_dida_total", upper_deconv_total.total_ms() + lower_deconv_total.total_ms());
+    print_timing_line("stage10c_dida_direct_full_wall", full_wall_total);
+    std::cout << "  nonfinite_stage10c_h_start=" << count_nonfinite_bf16(h_start) << "\n";
+    std::cout << "  nonfinite_stage10c_final_h=" << count_nonfinite_bf16(final_h) << "\n";
+    std::cout << "  nonfinite_stage10c_dida_output=" << count_nonfinite_f32(dida_output) << "\n";
+    std::cout << "  checksum_stage10c_h_start=" << sparse_checksum_bf16(h_start.data(), h_start.size()) << "\n";
+    std::cout << "  checksum_stage10c_final_h=" << sparse_checksum_bf16(final_h.data(), final_h.size()) << "\n";
+    std::cout << "  checksum_stage10c_dida_output_f32=" << sparse_checksum_f32(dida_output.data(), dida_output.size()) << "\n";
+
+    std::cout << "\nStage10-C compact block aggregate:\n";
+    double even_wall = 0.0;
+    double odd_wall = 0.0;
+    double even_attn = 0.0;
+    double odd_attn = 0.0;
+    double even_ffn = 0.0;
+    double odd_ffn = 0.0;
+    int even_count = 0;
+    int odd_count = 0;
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        const BlockTimings& timing = block_totals[static_cast<std::size_t>(block)];
+        if ((block % 2) == 0) {
+            even_wall += timing.total_ms;
+            even_attn += timing.attention.total_ms;
+            even_ffn += timing.ffn.total_ms;
+            ++even_count;
+        } else {
+            odd_wall += timing.total_ms;
+            odd_attn += timing.attention.total_ms;
+            odd_ffn += timing.ffn.total_ms;
+            ++odd_count;
+        }
+    }
+    std::cout << "  stage10c_even_avg_wall          " << even_wall / static_cast<double>(even_count) << " ms\n";
+    std::cout << "  stage10c_odd_avg_wall           " << odd_wall / static_cast<double>(odd_count) << " ms\n";
+    std::cout << "  stage10c_even_avg_attn          " << even_attn / static_cast<double>(even_count) << " ms\n";
+    std::cout << "  stage10c_odd_avg_attn           " << odd_attn / static_cast<double>(odd_count) << " ms\n";
+    std::cout << "  stage10c_even_avg_ffn           " << even_ffn / static_cast<double>(even_count) << " ms\n";
+    std::cout << "  stage10c_odd_avg_ffn            " << odd_ffn / static_cast<double>(odd_count) << " ms\n";
+
+    if (run_correctness) {
+        std::cout << "\nStage10-C correctness:\n";
+        print_float_check_line("stage10c_dynamic_embed_vs_py", compare_f32_to_f32(embed.data(), embed_ref.data(), kHidden));
+        const std::vector<float> h0_ref = read_binary_exact<float>(dump_h0_path(stage9a_root), hidden_count);
+        print_float_check_line("stage10c_h0_vs_py", compare_bf16_to_f32(h0.data(), h0_ref.data(), hidden_count));
+        const std::vector<float> h_start_ref = read_binary_exact<float>(dump_stage9a_h_start_path(stage9a_root), hidden_count);
+        print_float_check_line("stage10c_h_start_vs_py", compare_bf16_to_f32(h_start.data(), h_start_ref.data(), hidden_count));
+        const std::vector<float> final_h_ref = read_binary_exact<float>(dump_final_h_path(stage9b_root), hidden_count);
+        print_float_check_line("stage10c_final_h_vs_py", compare_bf16_to_f32(final_h.data(), final_h_ref.data(), hidden_count));
+        const std::vector<float> dida_ref = read_binary_exact<float>(dump_stage10b_dida_output_path(stage10b_root), dida_count);
+        print_float_check_line("stage10c_dida_output_vs_py", compare_f32_to_f32(dida_output.data(), dida_ref.data(), dida_count));
+    } else {
+        std::cout << "\nStage10-C correctness skipped: perf_only mode\n";
+    }
+
+    g_benchmark_sink += sparse_checksum_bf16(h_start.data(), h_start.size());
+    g_benchmark_sink += sparse_checksum_bf16(final_h.data(), final_h.size());
+    g_benchmark_sink += sparse_checksum_f32(dida_output.data(), dida_output.size());
+    std::cout << "\ng_sink=" << std::fixed << std::setprecision(6) << g_benchmark_sink << "\n";
+    return 0;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && (std::string(argv[1]) == "stage10c" ||
+                     std::string(argv[1]) == "stage10-c" ||
+                     std::string(argv[1]) == "dida_direct_full")) {
+        try {
+            return run_stage10c_dida_direct_full_flow_mode(argc, argv);
+        } catch (const std::exception& ex) {
+            std::cerr << "Stage10-C DIDA-direct full-flow bench failed: " << ex.what() << "\n";
+            return 1;
+        }
+    }
+
     if (argc > 1 && (std::string(argv[1]) == "stage10b" ||
                      std::string(argv[1]) == "stage10-b" ||
                      std::string(argv[1]) == "outer_wrapper")) {

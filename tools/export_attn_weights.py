@@ -49,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--include",
         nargs="+",
-        choices=("attn", "ffn", "block", "all"),
+        choices=("attn", "ffn", "block", "final", "embed", "deconv", "all"),
         default=["attn"],
         help="Weight groups to export. Default keeps legacy behavior: attn.",
     )
@@ -97,6 +97,15 @@ def candidate_layer_keys(layer: int, suffix: str) -> List[str]:
     ]
 
 
+def candidate_global_keys(suffix: str) -> List[str]:
+    return [
+        f"decoder.{suffix}",
+        f"module.decoder.{suffix}",
+        suffix,
+        f"module.{suffix}",
+    ]
+
+
 def find_tensor(state: Dict[str, torch.Tensor], layer: int, module_name: str, weight_name: str) -> torch.Tensor:
     for key in candidate_keys(layer, module_name, weight_name):
         value = state.get(key)
@@ -127,6 +136,22 @@ def find_layer_tensor(state: Dict[str, torch.Tensor], layer: int, suffix: str) -
     available = ", ".join(key for key in state if key.endswith(suffix))
     raise KeyError(
         f"cannot find layer {layer} tensor suffix={suffix}; "
+        f"available keys include: {available[:1000]}"
+    )
+
+
+def find_global_tensor(state: Dict[str, torch.Tensor], suffix: str) -> torch.Tensor:
+    for key in candidate_global_keys(suffix):
+        value = state.get(key)
+        if value is not None:
+            return value
+
+    matches = [value for key, value in state.items() if key.endswith(suffix)]
+    if len(matches) == 1:
+        return matches[0]
+    available = ", ".join(key for key in state if key.endswith(suffix.split(".")[-1]))
+    raise KeyError(
+        f"cannot find global tensor suffix={suffix}; "
         f"available keys include: {available[:1000]}"
     )
 
@@ -239,6 +264,273 @@ def export_one_vector(
     return entries
 
 
+def export_one_adaln(
+    *,
+    out_root: Path,
+    dtype_arg: str,
+    layer: int,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> List[dict]:
+    weight_file = f"decoder_layers_{layer}_adaln_1_weight.bin"
+    bias_file = f"decoder_layers_{layer}_adaln_1_bias.bin"
+    weight_raw = weight.contiguous()
+    weight_transposed = weight.t().contiguous()
+    bias_raw = bias.contiguous().view(-1)
+    entries = []
+
+    for dtype, out_dir in output_dirs(out_root, dtype_arg):
+        weight_path = out_dir / weight_file
+        weight_transposed_path = out_dir / f"{weight_file}.transposed"
+        bias_path = out_dir / bias_file
+        weight_bytes = write_tensor(weight_path, weight_raw, dtype)
+        weight_transposed_bytes = write_tensor(weight_transposed_path, weight_transposed, dtype)
+        bias_bytes = write_tensor(bias_path, bias_raw, dtype)
+        entries.append(
+            {
+                "block": layer,
+                "name": f"decoder.layers.{layer}.adaln.1.weight",
+                "dtype": dtype,
+                "shape": list(weight_raw.shape),
+                "raw_file": str(weight_path.relative_to(out_root)),
+                "raw_bytes": weight_bytes,
+                "transposed_file": str(weight_transposed_path.relative_to(out_root)),
+                "transposed_shape": list(weight_transposed.shape),
+                "transposed_bytes": weight_transposed_bytes,
+            }
+        )
+        entries.append(
+            {
+                "block": layer,
+                "name": f"decoder.layers.{layer}.adaln.1.bias",
+                "dtype": dtype,
+                "shape": list(bias_raw.shape),
+                "raw_file": str(bias_path.relative_to(out_root)),
+                "raw_bytes": bias_bytes,
+            }
+        )
+        print(
+            f"exported block={layer} adaln.1 dtype={dtype} "
+            f"weight={weight_path} weight_t={weight_transposed_path} bias={bias_path}",
+            flush=True,
+        )
+
+    return entries
+
+
+def export_final_adaln(
+    *,
+    out_root: Path,
+    dtype_arg: str,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> List[dict]:
+    weight_file = "decoder_norm_layer_scale_shift_1_weight.bin"
+    bias_file = "decoder_norm_layer_scale_shift_1_bias.bin"
+    weight_raw = weight.contiguous()
+    weight_transposed = weight.t().contiguous()
+    bias_raw = bias.contiguous().view(-1)
+    entries = []
+
+    for dtype, out_dir in output_dirs(out_root, dtype_arg):
+        weight_path = out_dir / weight_file
+        weight_transposed_path = out_dir / f"{weight_file}.transposed"
+        bias_path = out_dir / bias_file
+        weight_bytes = write_tensor(weight_path, weight_raw, dtype)
+        weight_transposed_bytes = write_tensor(weight_transposed_path, weight_transposed, dtype)
+        bias_bytes = write_tensor(bias_path, bias_raw, dtype)
+        entries.append(
+            {
+                "name": "decoder.norm_layer.scale_shift.1.weight",
+                "dtype": dtype,
+                "shape": list(weight_raw.shape),
+                "raw_file": str(weight_path.relative_to(out_root)),
+                "raw_bytes": weight_bytes,
+                "transposed_file": str(weight_transposed_path.relative_to(out_root)),
+                "transposed_shape": list(weight_transposed.shape),
+                "transposed_bytes": weight_transposed_bytes,
+            }
+        )
+        entries.append(
+            {
+                "name": "decoder.norm_layer.scale_shift.1.bias",
+                "dtype": dtype,
+                "shape": list(bias_raw.shape),
+                "raw_file": str(bias_path.relative_to(out_root)),
+                "raw_bytes": bias_bytes,
+            }
+        )
+        print(
+            f"exported final norm_layer.scale_shift.1 dtype={dtype} "
+            f"weight={weight_path} weight_t={weight_transposed_path} bias={bias_path}",
+            flush=True,
+        )
+
+    return entries
+
+
+def export_global_tensor_raw(
+    *,
+    out_root: Path,
+    dtype_arg: str,
+    logical_name: str,
+    file_name: str,
+    tensor: torch.Tensor,
+) -> List[dict]:
+    raw = tensor.contiguous()
+    entries = []
+
+    for dtype, out_dir in output_dirs(out_root, dtype_arg):
+        raw_path = out_dir / file_name
+        raw_bytes = write_tensor(raw_path, raw, dtype)
+        entries.append(
+            {
+                "name": logical_name,
+                "dtype": dtype,
+                "shape": list(raw.shape),
+                "raw_file": str(raw_path.relative_to(out_root)),
+                "raw_bytes": raw_bytes,
+            }
+        )
+        print(
+            f"exported {logical_name} dtype={dtype} raw={raw_path}",
+            flush=True,
+        )
+
+    return entries
+
+
+def export_embed_weights(
+    *,
+    state: Dict[str, torch.Tensor],
+    out_root: Path,
+    dtype_arg: str,
+    hidden_size: int,
+) -> List[dict]:
+    specs = [
+        (
+            "patch_embed.input_proj.weight",
+            "decoder_patch_embed_input_proj_weight.bin",
+            (hidden_size, 85, 9, 9),
+        ),
+        (
+            "patch_embed.input_proj.bias",
+            "decoder_patch_embed_input_proj_bias.bin",
+            (hidden_size,),
+        ),
+        (
+            "patch_embed.norm.weight",
+            "decoder_patch_embed_norm_weight.bin",
+            (hidden_size,),
+        ),
+        (
+            "const_embed.proj.weight",
+            "decoder_const_embed_proj_weight.bin",
+            (hidden_size, 6, 9, 9),
+        ),
+        (
+            "const_embed.proj.bias",
+            "decoder_const_embed_proj_bias.bin",
+            (hidden_size,),
+        ),
+        (
+            "const_embed.norm.weight",
+            "decoder_const_embed_norm_weight.bin",
+            (hidden_size,),
+        ),
+    ]
+    for name in ("step", "hour", "doy"):
+        specs.extend(
+            [
+                (
+                    f"{name}_embed.mlp.0.weight",
+                    f"decoder_{name}_embed_mlp_0_weight.bin",
+                    (hidden_size, 32),
+                ),
+                (
+                    f"{name}_embed.mlp.0.bias",
+                    f"decoder_{name}_embed_mlp_0_bias.bin",
+                    (hidden_size,),
+                ),
+                (
+                    f"{name}_embed.mlp.2.weight",
+                    f"decoder_{name}_embed_mlp_2_weight.bin",
+                    (hidden_size, hidden_size),
+                ),
+                (
+                    f"{name}_embed.mlp.2.bias",
+                    f"decoder_{name}_embed_mlp_2_bias.bin",
+                    (hidden_size,),
+                ),
+            ]
+        )
+    entries = []
+    for suffix, file_name, expected_shape in specs:
+        tensor = find_global_tensor(state, suffix)
+        if tuple(tensor.shape) != expected_shape:
+            raise ValueError(
+                f"{suffix} shape={tuple(tensor.shape)}, expected={expected_shape}"
+            )
+        entries.extend(
+            export_global_tensor_raw(
+                out_root=out_root,
+                dtype_arg=dtype_arg,
+                logical_name=f"decoder.{suffix}",
+                file_name=file_name,
+                tensor=tensor,
+            )
+        )
+    return entries
+
+
+def export_deconv_weights(
+    *,
+    state: Dict[str, torch.Tensor],
+    out_root: Path,
+    dtype_arg: str,
+    hidden_size: int,
+) -> List[dict]:
+    specs = [
+        (
+            "pred_layer.upper_head.deconv.weight",
+            "decoder_pred_layer_upper_head_deconv_weight.bin",
+            (hidden_size, 65, 12, 12),
+        ),
+        (
+            "pred_layer.upper_head.deconv.bias",
+            "decoder_pred_layer_upper_head_deconv_bias.bin",
+            (65,),
+        ),
+        (
+            "pred_layer.lower_head.deconv.weight",
+            "decoder_pred_layer_lower_head_deconv_weight.bin",
+            (hidden_size, 20, 12, 12),
+        ),
+        (
+            "pred_layer.lower_head.deconv.bias",
+            "decoder_pred_layer_lower_head_deconv_bias.bin",
+            (20,),
+        ),
+    ]
+    entries = []
+    for suffix, file_name, expected_shape in specs:
+        tensor = find_global_tensor(state, suffix)
+        if tuple(tensor.shape) != expected_shape:
+            raise ValueError(
+                f"{suffix} shape={tuple(tensor.shape)}, expected={expected_shape}"
+            )
+        entries.extend(
+            export_global_tensor_raw(
+                out_root=out_root,
+                dtype_arg=dtype_arg,
+                logical_name=f"decoder.{suffix}",
+                file_name=file_name,
+                tensor=tensor,
+            )
+        )
+    return entries
+
+
 def export_weights(args: argparse.Namespace) -> List[dict]:
     state = load_state_dict(args.ckpt)
     out_root = args.out_root
@@ -307,6 +599,74 @@ def export_weights(args: argparse.Namespace) -> List[dict]:
                         tensor=tensor,
                     )
                 )
+
+            adaln_weight = find_layer_tensor(state, layer, "adaln.1.weight")
+            adaln_bias = find_layer_tensor(state, layer, "adaln.1.bias")
+            expected_weight_shape = (4 * args.hidden_size, args.hidden_size)
+            expected_bias_shape = (4 * args.hidden_size,)
+            if tuple(adaln_weight.shape) != expected_weight_shape:
+                raise ValueError(
+                    f"layer {layer} adaln.1.weight shape={tuple(adaln_weight.shape)}, "
+                    f"expected={expected_weight_shape}"
+                )
+            if tuple(adaln_bias.shape) != expected_bias_shape:
+                raise ValueError(
+                    f"layer {layer} adaln.1.bias shape={tuple(adaln_bias.shape)}, "
+                    f"expected={expected_bias_shape}"
+                )
+            entries.extend(
+                export_one_adaln(
+                    out_root=out_root,
+                    dtype_arg=args.dtype,
+                    layer=layer,
+                    weight=adaln_weight,
+                    bias=adaln_bias,
+                )
+            )
+
+    if wants_group(args, "final"):
+        final_weight = find_global_tensor(state, "norm_layer.scale_shift.1.weight")
+        final_bias = find_global_tensor(state, "norm_layer.scale_shift.1.bias")
+        expected_weight_shape = (2 * args.hidden_size, args.hidden_size)
+        expected_bias_shape = (2 * args.hidden_size,)
+        if tuple(final_weight.shape) != expected_weight_shape:
+            raise ValueError(
+                f"final norm_layer.scale_shift.1.weight shape={tuple(final_weight.shape)}, "
+                f"expected={expected_weight_shape}"
+            )
+        if tuple(final_bias.shape) != expected_bias_shape:
+            raise ValueError(
+                f"final norm_layer.scale_shift.1.bias shape={tuple(final_bias.shape)}, "
+                f"expected={expected_bias_shape}"
+            )
+        entries.extend(
+            export_final_adaln(
+                out_root=out_root,
+                dtype_arg=args.dtype,
+                weight=final_weight,
+                bias=final_bias,
+            )
+        )
+
+    if wants_group(args, "embed"):
+        entries.extend(
+            export_embed_weights(
+                state=state,
+                out_root=out_root,
+                dtype_arg=args.dtype,
+                hidden_size=args.hidden_size,
+            )
+        )
+
+    if wants_group(args, "deconv"):
+        entries.extend(
+            export_deconv_weights(
+                state=state,
+                out_root=out_root,
+                dtype_arg=args.dtype,
+                hidden_size=args.hidden_size,
+            )
+        )
 
     return entries
 

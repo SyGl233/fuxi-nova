@@ -10,7 +10,2067 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-18
+
+### 调整 Stage 10-A：timestep embed 进入工程路径
+
+根据新的工程边界要求，Stage 10-A 不再把 `embed [1,1536]` 视为只能从 PyTorch dump 读取的固定输入。默认路径改为在 Nova C++ 中动态生成：
+
+```text
+hour/doy/step scalar
+  -> sincos_embedding(frequency=32)
+  -> TimestepEmbed MLP: Linear(32,1536) + SiLU + Linear(1536,1536)
+  -> embed = step_embed + hour_embed + doy_embed
+  -> 生成 30 个 block AdaLN modulation
+```
+
+关键决策：
+
+- `embed_source=dynamic` 成为 Stage10-A 默认路径；`embed_source=dump` 仅作为旧 dump 对拍/诊断 fallback。
+- `hour/doy/step` 作为运行参数传入，默认对应当前测试输入时间 `2024-09-12 00:00`：`hour=0`、`doy=256/365`、`step=0`。
+- `TimestepEmbed` 使用 f32 权重和 reference SiLU，以对齐 PyTorch `model.float()` 路径。
+- 由于 `embed` 动态变化，30 个 block 的 AdaLN modulation 也必须算作每步推理的一部分。Stage10-A 现在把 `stage10a_timestep_embed_total` 和 `stage10a_block_adaln_modulation_total` 纳入 hot iteration wall，不再把 block modulation 当作完全静态预处理。
+
+代码变更：
+
+- `tools/export_attn_weights.py`：
+  - `--include embed` 现在同时导出 `step_embed/hour_embed/doy_embed` 的 `mlp.0/mlp.2` 权重和 bias。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 C++ 版 `sincos_embedding`、`TimestepEmbed` MLP 和 `embed` 求和逻辑。
+  - Stage10-A 新增参数：`embed_source hour doy step`。
+  - 正确性检查新增 `stage10a_dynamic_embed_vs_py`，用于对比 C++ 动态 embed 与 PyTorch dumped embed。
+  - block AdaLN modulation 改为每个 measured/warmup iteration 内生成，并计入 `stage10a_decoder_core_full_wall`。
+  - Stage10-B 新增 `sst_mode=fix|skip`，用于验证单步 DIDA70 输出不依赖 `sst` 写回。
+- `scripts/run_stage10a.sh`：
+  - 新增 `FUXI_NOVA_EMBED_SOURCE`、`FUXI_NOVA_HOUR`、`FUXI_NOVA_DOY`、`FUXI_NOVA_STEP`。
+- `tools/upload_stage10_a_assets.sh`：
+  - 补充动态 timestep 权重上传说明和上传逻辑。
+
+后续 Stage 10-C 语义说明：
+
+- 如果下一版把 Fuxi85 中间通道 layout 消掉，`sst` 输出写回可以去掉。当前 DIDA70 输出不包含 `sst`，且 `Forcing.rollout` 中 `sst` 不回写，所以单步推理的最终 DIDA 输出不依赖 `output[68]=sst`。
+- 需要保留的原则是：进入模型前的 `sst` 仍必须来自 forcing/static input，不能让模型预测值污染下一步输入。
+- 若未来实现单次调用内多步 rollout，则必须重新设计 `sst` 的跨步输入来源；不能简单删除所有语义上的 sst 保护。
+
+### 实现 Stage 10-B：原始 70/85 channel 外层包装 bench
+
+新增 Stage 10-B，用于验证 Python 原始外层包装语义：
+
+```text
+DIDA raw input [1,70,1801,3600] + forcing [2,1801,3600]
+  -> generate_input: DIDA70 -> Fuxi85, q*1e3, forcing(sst/tcw), ws10m=sqrt(u10m^2+v10m^2)
+  -> normalize: tp log1p/clamp, (x-mean)/std
+  -> reset_input: channel_mask 清零 + zeroid 清零
+  -> compare Stage9-A decoder_input_reset
+
+Stage9-B pred_output [1,85,1801,3600]
+  -> sst fix: output[68] = decoder_input_reset[68]
+  -> unnormalize: output*std+mean, tp expm1
+  -> degenerate_output: Fuxi85 -> DIDA70, q/1e3
+  -> compare Stage10-B PyTorch final DIDA output
+```
+
+边界说明：
+
+- Stage 10-B 是 outer-wrapper bench，不重复运行 42s 的 decoder core。
+- decoder core 的正确性和性能由 Stage 10-A 覆盖；Stage 10-B 通过 Stage9-A/Stage9-B 边界 dump 把外层输入/输出逻辑单独测清楚。
+- 这为后续 Stage 10-C 的“静态通道重排消除 70/85 全量拷贝”提供原始语义基准。
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `stage10b` / `stage10-b` / `outer_wrapper` mode。
+  - 内置 Fuxi 85 与 DIDA 70 的原始通道映射、q 通道缩放、forcing 写入、ws10m 派生、tp log/exp、zeroid reset 和 sst fix。
+  - 输出 `stage10b_generate_input_70_to_85`、`stage10b_normalize`、`stage10b_reset_input`、`stage10b_pred_output_boundary_copy`、`stage10b_sst_fix`、`stage10b_unnormalize`、`stage10b_degenerate_output_85_to_70` 等分段计时。
+- `fuxi_py/model.py` / `fuxi_py/main.py`：
+  - 新增 `FUXI_NOVA_DUMP=stage10b` selector。
+  - 只 dump 最终 `700_dida_output_f32_DidaNCHW_1x70x1801x3600.bin`，不 dump 每层中间结果。
+- `tools/export_model_buffers.py`：
+  - 将 `mean/std/const/channel_mask.nc` 导出为 Stage10-B C++ 可直接读取的二进制。
+  - `channel_mask` 使用 `uint8` 保存，避免 f32 化成约 2.2GB。
+- `scripts/generate_stage10b_py_dump.sh`：
+  - 本地生成 Stage10-B 最小 PyTorch reference dump。
+- `scripts/run_stage10b.sh`：
+  - 目标机运行 Stage10-B outer wrapper bench。
+- `tools/upload_stage10_b_assets.sh`：
+  - 上传 Stage10-B 最小资产。默认对大静态资产和 final dump 使用 `rsync --ignore-existing`，避免重复上传。
+
+### 分析 Stage 10-A v1：decoder core 端到端链路健康
+
+已读取 `logs_nova/stage10-a/v1.log`。关键结果：
+
+```text
+stage10a_patch_embed_total          1225.363 ms
+stage10a_const_embed_total            41.974 ms
+stage10a_h0_plus_const                 7.917 ms
+stage10a_initial_token_to_window       4.445 ms
+stage10a_30block_chain_wall        40327.536 ms
+stage10a_final_window_to_token         4.177 ms
+stage10a_final_adaln_residual_total   24.841 ms
+stage10a_deconv_total                478.206 ms
+stage10a_decoder_core_full_wall    42115.468 ms
+nonfinite h_start/final_h/pred_output = 0/0/0
+```
+
+正确性：
+
+```text
+stage10a_h0_vs_py                         rmse/ref_std = 0.323119%
+stage10a_h_start_vs_py                    rmse/ref_std = 0.350523%
+stage10a_final_h_vs_py                    rmse/ref_std = 2.101458%
+stage10a_pred_output_workspace_f32_vs_py  rmse/ref_std = 1.086520%
+stage10a_pred_output_bf16_vs_py           rmse/ref_std = 1.100002%
+```
+
+判断：
+
+- Stage 10-A 判定健康。没有 NaN/Inf，`pred_output_bf16` 对 PyTorch 的 `rmse/ref_std≈1.10%` 与此前 30-block 误差累计经验一致。
+- 主要耗时仍是 30-block backbone，约 `40.33s / 42.12s = 95.8%`。
+- patch embed 约 `1.23s`，deconv 约 `0.48s`，外层 wrapper 即使是全量拷贝，也预计不是当前 1p 主瓶颈。
+- Stage 10-B 的目标不是再次证明 decoder core，而是量化 70/85 channel glue、normalize/reset、sst fix、unnormalize、DIDA restore 的开销，并为后续静态重排版做 correctness baseline。
+
+### 实现 Stage 10-A：decoder core full-flow bench
+
+新增 Stage 10-A，用于把此前已经分别验证的 Stage 9-A、Stage 8-D、Stage 9-B 串成 decoder core 端到端链路。
+
+Stage 10-A 数据流：
+
+```text
+normalized/reset decoder input [1,1,85,1801,3600]
+const [1,6,1801,3600]
+  -> GEMM-based patch_embed + const_embed
+  -> h_start [80000,1536] TokenMajor
+  -> TokenMajor -> WindowMajor
+  -> 30-block Nova WindowMajor Swin backbone
+  -> WindowMajor -> TokenMajor
+  -> final AdaLN + h0 residual
+  -> split upper/lower GEMM-based SmoothDeconv
+  -> pred_output [1,85,1801,3600]
+```
+
+边界说明：
+
+- Stage 10-A 只覆盖 decoder core。
+- 不覆盖外层 70/85 channel glue、forcing 拼接、sst 修正、unnormalize、restore output 和文件格式转换。
+- 这些外层逐元素/拷贝逻辑留到 Stage 10-B。
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `stage10a` / `stage10-a` / `decoder_full` mode。
+  - 合入 Stage 9-A 的 GEMM-based patch/const embed helper。
+  - 合入 Stage 9-B 的 split upper/lower deconv helper。
+  - 复用 Stage 8-D 的 WindowMajor 30-block backbone、Nova AdaLN modulation 和 final AdaLN residual 逻辑。
+  - 输出端到端 timing、block0/block1/block29 profiling、h0/h_start/final_h/pred_output correctness。
+- `CMakeLists.txt`：
+  - 新增 `decoder_full_flow_bench` target，源码仍指向 `bench/sme_attention_full_flow_bench.cpp`。
+- `scripts/run_stage10a.sh`：
+  - 新增目标机一键编译运行脚本。
+- `tools/upload_stage10_a_assets.sh`：
+  - 新增 Stage 10-A 资产入口。默认不上传，只打印所需远端路径；设置 `FUXI_NOVA_UPLOAD_REUSED_ASSETS=1` 时调用 Stage9-A、Stage9-B、Stage8-D 上传脚本。
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage 10-A 的资产复用、运行方式、输出指标和判读规则。
+
+资产策略：
+
+- Stage 10-A 默认复用现有资产，不重新生成 `.bin`：
+  - `dump/stage9_a/py_ref/latest` 提供 input/const/h0/h_start。
+  - `dump/stage9_b/py_ref/latest` 提供 final_h/pred_output reference。
+  - `dump/stage8_d/py_ref/latest` 提供 `embed`，用于生成 block AdaLN 和 final AdaLN modulation。
+  - `weights/` 和 `weights_f32/` 提供已有权重。
+- 前提是这些 dump 来自同一 checkpoint、同一输入和同一时间条件。若后续出现 reference 不一致，再生成一体化 `stage10a` dump。
+
+本地验证：
+
+```text
+bash -n scripts/run_stage10a.sh tools/upload_stage10_a_assets.sh
+git diff --check -- bench/sme_attention_full_flow_bench.cpp CMakeLists.txt scripts/run_stage10a.sh tools/upload_stage10_a_assets.sh
+cmake -S fuxi_nova -B fuxi_nova/build-stage10-local -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_ENABLE_SME=OFF
+cmake --build fuxi_nova/build-stage10-local --target decoder_full_flow_bench
+./build-stage10-local/decoder_full_flow_bench stage10a dump/missing_a dump/missing_b dump/missing_e . 1 0 1 64 scalar check
+```
+
+本地 `SME=OFF` smoke 已验证 `stage10a` 会在加载大资产前退出；真实性能和正确性需要目标机 `FUXI_NOVA_ENABLE_SME=ON` 运行。
+
+### 分析 Stage 9-C v1：fused deconv 正确但性能退化，暂不采用
+
+已读取 `logs_nova/stage9-b/v1.log` 和 `logs_nova/stage9-c/v1.log`。
+
+关键结果：
+
+```text
+Stage 9-B split upper/lower:
+  upper_gemm      = 305.980 ms
+  lower_gemm      =  89.634 ms
+  gemm_total      = 395.614 ms
+  scatter_total   = 139.709 ms
+  total           = 535.323 ms
+  checksum        = 18685.971583
+  rmse/ref_std    = 0.190997% workspace f32, 0.255542% bf16 output
+
+Stage 9-C fused:
+  fused_gemm      = 495.215 ms
+  fused_scatter   = 144.539 ms
+  total           = 639.754 ms
+  checksum        = 18685.971583
+  rmse/ref_std    = 0.190997% workspace f32, 0.255542% bf16 output
+```
+
+判断：
+
+- Stage 9-C 与 Stage 9-B checksum 和误差完全一致，说明 upper/lower 权重按 output channel 拼接的语义正确。
+- Stage 9-C 比 Stage 9-B 慢约 `104.4ms`，主要来自 GEMM：`495.2ms` vs `395.6ms`。
+- scatter/col2im 基本持平：`144.5ms` vs `139.7ms`，不是主要退化来源。
+- 当前 SME GEMM kernel 的 B 访问模式是 `b_packed[kk * n + 2*j]`。当 `n` 从 `9360/2880` 合并成 `12240` 后，K 循环内访问 B 的 stride 变大，可能恶化 cache/TLB/prefetch 行为；这抵消了“少 pack 一次 A”的收益。
+
+结论：
+
+- 当前生产路径先保留 Stage 9-B upper/lower split。
+- 但 `65+20` 这个切分只是模型变量分组，不是合理的性能分块。后续如果优化 deconv GEMM，应做 N-block sweep，例如按 output channel 或 `out_channel*kernel_area` 切成更规则的块，寻找 B stride、A repack、调度开销之间的平衡。
+- 更长期的方向是改 SME GEMM 的 B packing/layout，让 kernel 以较小 `n_block` stride 访问 B，同时在一次 A pack 后处理多个 N-block；这比直接把 upper/lower 粗暴拼成一个大 N 更合理。
+
+### 实现 Stage 9-C：upper/lower SmoothDeconv fused GEMM
+
+新增 Stage 9-C，用于验证 pred deconv head 的 upper/lower 两个 SmoothDeconv 是否应该合并为一次 GEMM。
+
+设计：
+
+```text
+Stage 9-B:
+  final_h x W_upper -> [80000,65*12*12] -> scatter channels [0,65)
+  final_h x W_lower -> [80000,20*12*12] -> scatter channels [65,85)
+
+Stage 9-C:
+  W_fused = concat(W_upper,W_lower,out_channel)
+  b_fused = concat(b_upper,b_lower)
+  final_h x W_fused -> [80000,85*12*12] -> one scatter over channels [0,85)
+```
+
+代码变更：
+
+- `bench/conv_deconv_flow_bench.cpp`：
+  - 新增 `stage9c` / `stage9-c` / `deconv-fused` mode。
+  - 新增 `pack_fused_deconv_weight_for_sme()`，在 Nova 端动态把已有 upper/lower 权重按 output channel 拼成 fused packed-B。
+  - 新增 `fuse_deconv_bias()`，bias 按 `[upper, lower]` 拼接。
+  - Stage 9-C 默认复用 `dump/stage9_b/py_ref/latest`。
+- `scripts/run_stage9c.sh`：
+  - 新增 Stage 9-C 运行脚本，默认日志目录 `logs_nova/stage9-c`。
+- `tools/upload_stage9_c_assets.sh`：
+  - 新增显式上传入口，实际委托给 `upload_stage9_b_assets.sh`，因为 Stage 9-C 和 Stage 9-B 资产完全相同。
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage 9-C 的实现说明、预期收益和运行命令。
+
+关键判断：
+
+- Stage 9-C 不改变数学语义，因为 upper/lower channel 之间没有交叉累加。
+- 预期收益不是减少 FLOPs，而是减少一次 `final_h` A-side scratch packing、一次 GEMM 调度和一次同步。
+- 如果 deconv 总耗时主要由 scatter 和大 output DDR 写入决定，Stage 9-C 对总时间的收益会小于 GEMM 部分收益。
+- 当前先动态融合权重，不新增静态权重资产；如果目标机结果证明收益稳定，后续可导出 fused packed-B 权重，减少 init/static pack 时间。
+
+目标机推荐运行：
+
+```text
+tools/upload_stage9_c_assets.sh
+scripts/run_stage9c.sh
+```
+
+### 实现 Stage 9-A/9-B：GEMM-based conv/deconv bench
+
+新增 Stage 9 bench，用于把 Transformer 前后的 patch/const embed 和 pred deconv head 接入 Nova 的 SME GEMM 路径。
+
+代码变更：
+
+- `bench/conv_deconv_flow_bench.cpp`：
+  - 新增 `stage9a` 模式，读取 PyTorch dump 的 normalized/reset decoder input、const、h0、h_start，执行 GEMM-based patch embed 与 const embed。
+  - 新增 `stage9b` 模式，读取 final_h 和 pred output reference，执行 upper/lower SmoothDeconv GEMM + col2im scatter。
+  - 两个模式都复用 `fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range`，因此目标机需要 `FUXI_NOVA_ENABLE_SME=ON`。
+- `CMakeLists.txt`：
+  - 新增 `conv_deconv_flow_bench` target。
+- `fuxi_py/model.py`：
+  - `FUXI_NOVA_DUMP=stage9a` 导出 Stage 9-A 最小 dump。
+  - `FUXI_NOVA_DUMP=stage9b` 导出 Stage 9-B 最小 dump。
+- `tools/export_attn_weights.py`：
+  - 新增 `--include embed deconv`，用于导出 patch embed、const embed 和 pred deconv 权重。
+- `scripts/run_stage9a.sh` / `scripts/run_stage9b.sh`：
+  - 新增目标机一键编译运行脚本。
+- `tools/upload_stage9_a_assets.sh` / `tools/upload_stage9_b_assets.sh`：
+  - 新增最小资产上传脚本；dump 每次刷新，权重默认 `rsync --ignore-existing`。
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage 9-A/9-B 的 dump、权重导出、上传、运行方法和伪代码。
+
+Stage 9-A 实现口径：
+
+```text
+input_reset [1,1,85,1801,3600]
+  -> im2col [80000,6885], K pad to 6886
+  -> SME GEMM x patch_weight [6886,1536]
+  -> bias bf16
+  -> LayerNorm with unbiased variance
+  -> h0 [80000,1536]
+
+const [1,6,1801,3600]
+  -> im2col [80000,486]
+  -> SME GEMM x const_weight [486,1536]
+  -> bias bf16
+  -> LayerNorm with unbiased variance
+  -> const_embed [80000,1536]
+
+h_start = bf16(h0 + const_embed)
+```
+
+Stage 9-B 实现口径：
+
+```text
+final_h [80000,1536]
+  -> upper GEMM [80000,65*12*12]
+  -> lower GEMM [80000,20*12*12]
+  -> scatter:
+       oh = ih*9 - 1 + kh
+       ow = iw*9 - 1 + kw
+       keep only 0 <= oh < 1801 and 0 <= ow < 3600
+  -> pred_output [85,1801,3600]
+```
+
+关键边界决策：
+
+- Patch Conv2d 严格对齐 PyTorch/FuxiCpp 的 `kernel=9,stride=9,padding=0`。`H=1801` 时最后一行不参与 patch embed，这是原模型语义。
+- SmoothDeconv 严格对齐 PyTorch `ConvTranspose2d(kernel=12,stride=9,padding=1,output_padding=1)` 后再 crop 到 `1801x3600`。Nova scatter 直接写最终尺寸，避免物化 `1802x3602`。
+- LayerNorm 继续使用此前踩坑后确认的 unbiased variance，即除以 `hidden-1`，与 PyTorch `torch.var` 默认行为一致。
+
+本地验证：
+
+```text
+python3 -m py_compile fuxi_py/model.py fuxi_nova/tools/export_attn_weights.py
+bash -n scripts/run_stage9a.sh scripts/run_stage9b.sh tools/upload_stage9_a_assets.sh tools/upload_stage9_b_assets.sh
+cmake -S fuxi_nova -B fuxi_nova/build-stage9-local -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_ENABLE_SME=OFF
+cmake --build fuxi_nova/build-stage9-local --target conv_deconv_flow_bench
+```
+
+本地 `SME=OFF` smoke 已验证 `stage9a/stage9b` 会在加载大资产前退出；真实性能和正确性仍需要在目标机 `FUXI_NOVA_ENABLE_SME=ON` 下运行。
+
+目标机推荐运行：
+
+```text
+tools/upload_stage9_a_assets.sh
+scripts/run_stage9a.sh
+
+tools/upload_stage9_b_assets.sh
+scripts/run_stage9b.sh
+```
+
+### 分析 Stage 8-D v1：完整 Transformer hidden 闭环正确性通过，误差为正常链式累计
+
+已读取 `logs_nova/stage8-d/v1.log`。Stage 8-D 完成如下闭环：
+
+```text
+block0 TokenMajor dump
+  -> WindowMajor 30-block Nova backbone
+  -> WindowMajor-to-TokenMajor
+  -> final AdaLN + h0 residual
+  -> final_h vs PyTorch final_h
+```
+
+关键结果：
+
+```text
+stage7a_30block_chain_wall        = 40713.066 ms
+stage8d_window_to_token_final     =     4.236 ms
+stage8d_final_adaln_residual_total=    37.813 ms
+stage8d_backbone_plus_final_wall  = 40755.115 ms
+
+stage8d_final_h_vs_py:
+  rmse/ref_std = 1.559305%
+  mean_abs     = 0.006964
+  rmse         = 0.013114
+  p99_abs      = 0.048989
+  max_abs      = 2.206306
+  nonfinite    = 0
+```
+
+判断：
+
+- Stage 8-D 没有 NaN/Inf，完整 hidden 闭环数值稳定。
+- final_h 误差相比单 block / 两 block 明显放大，但符合 30 层 bf16/SME 链式累计预期。
+- Stage 8-C1 已验证“PyTorch block29 output + final AdaLN + h0”单独路径的 bf16 误差只有 `rmse/ref_std=0.065114%`，因此 Stage 8-D 的 `1.559305%` 主要来自 30-block backbone 的累计误差，而不是 final AdaLN 语义错误。
+- Stage 8-B/Stage 7 的 block29 输出误差约 `rmse/ref_std=0.941%`，经过 final LayerNorm/AdaLN 后变成 final_h 的 `1.559%`，属于可解释的误差传播。
+- `max_rel` 和大比例 `bad_rel` 不适合作为主判断依据，因为 final_h reference 中存在大量接近 0 的元素；应优先看 `rmse/ref_std`、`mean_abs`、`p99_abs` 和 `nonfinite`。
+
+性能结论：
+
+- 30-block backbone 是绝对主耗时，约 `40.7s`。
+- final layout adapter + final AdaLN 总计约 `42ms`，相对于 backbone 基本可以忽略。
+- Stage 8-D 说明当前 Nova Transformer hidden 主干已经可以作为后续接入卷积/反卷积的基础实现。
+
+### 优化 Stage 8-C1/8-D 资产上传脚本
+
+优化 `tools/upload_stage8_c1_assets.sh` 和 `tools/upload_stage8_d_assets.sh`，减少目标机 SSH 连接延迟对资产上传的影响。
+
+关键变化：
+
+- 不再对每个文件分别执行 `ssh mkdir` 和 `rsync`。
+- 每次上传只执行一次远端 `mkdir -p`。
+- dump 文件使用一次 `rsync --files-from` 批量上传，仍然每次刷新。
+- 权重文件使用一次 `rsync --files-from` 批量上传。
+- 权重默认加 `--ignore-existing`，远端已存在的权重不会重复上传。
+- 新增 `FUXI_NOVA_FORCE_WEIGHT_UPLOAD=1`，用于本地重新导出权重后强制刷新远端权重。
+
+设计意义：
+
+- 日常重新生成 Stage 8-C1/8-D dump 时，只需要上传变动的边界 dump，不会反复传输完整 block 权重。
+- 在目标机连接响应很慢时，脚本耗时主要由真实数据传输决定，而不是由大量短连接握手决定。
+
+### 实现 Stage 8-D：30-block WindowMajor backbone 接入 final AdaLN + h0 residual
+
+新增 Stage 8-D，用于把 Stage 8-B 的 30-block WindowMajor backbone 与 Stage 8-C1 的 final AdaLN residual 接成完整 Transformer hidden 闭环。
+
+Stage 8-D 数据流：
+
+```text
+PyTorch block0 input [80000,1536] TokenMajor
+  -> offline TokenMajor -> WindowMajor adapter
+Nova WindowMajor block0..block29 with Nova-generated block AdaLN
+  -> WindowMajor -> TokenMajor final boundary conversion
+  -> final AdaLN + h0 residual
+  -> final_h [80000,1536] TokenMajor
+  -> compare PyTorch final_h
+```
+
+关键决策：
+
+- Stage 8-D 使用最小 dump，不再读取 30 个 block 的逐层 output reference。
+- 正确性主指标变成 `stage8d_final_h_vs_py`。
+- `stage7a_block_summary` 在 Stage 8-D 中仍输出每块 wall/attention/ffn/softmax profiling，但误差字段为 `NA`。
+- Stage 8-D 强制 `modulation_source=nova_adaln`，因为最小 dump 不包含每层 PyTorch modulation reference。
+- final AdaLN 采用 FuxiCpp-like bf16 production 口径：
+  - LayerNorm mean/variance 使用 fp32/double 统计；
+  - norm 输出写回 bf16；
+  - final affine 写回 bf16；
+  - `+ h0` residual 继续写回 bf16。
+
+Python dump 变更：
+
+- `fuxi_py/model.py`：
+  - `NovaDumpManager.wants_final()` 支持 `stage8d` / `stage8-d`。
+  - 新增 `wants_stage8d()`。
+  - `FUXI_NOVA_DUMP=stage8d` 只额外导出 block0 input，不触发全量 block dump。
+
+Stage 8-D 最小 dump 集合：
+
+```text
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+200_block00_block_input_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+```
+
+Benchmark 变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `stage8d` / `stage8-d` mode。
+  - 新增 `WindowMajor -> TokenMajor` adapter。
+  - 新增 final AdaLN bf16 production 函数：
+
+```text
+compute_final_modulation_bf16()
+run_final_adaln_residual_bf16()
+```
+
+  - 输出新增：
+
+```text
+stage8d_window_to_token_final
+stage8d_final_silu_embed
+stage8d_final_modulation
+stage8d_final_layernorm_affine_residual
+stage8d_final_adaln_residual_total
+stage8d_backbone_plus_final_wall
+stage8d_final_h_vs_py
+```
+
+新增脚本：
+
+```text
+scripts/run_stage8d.sh
+tools/upload_stage8_d_assets.sh
+```
+
+`upload_stage8_d_assets.sh` 默认只上传 Stage 8-D 最小资产：
+
+- dump：block0 input、embed、h0、final_h、manifest 和对应 meta。
+- weights：30 个 block 的 attention/FFN/norm/AdaLN bf16 权重，以及 final AdaLN bf16 权重。
+- 不上传 per-block output reference。
+
+默认运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8d.sh
+```
+
+等价命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage8d dump/stage8_d/py_ref/latest . 1 0 36 64 scalar check nova
+```
+
+本地验证：
+
+```text
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_pycache python3 -m py_compile fuxi_py/model.py
+bash -n fuxi_nova/scripts/run_stage8d.sh fuxi_nova/tools/upload_stage8_d_assets.sh
+c++ -std=c++17 ... -fsyntax-only fuxi_nova/bench/sme_attention_full_flow_bench.cpp
+cmake -S fuxi_nova -B fuxi_nova/build-stage8d-local ...
+cmake --build fuxi_nova/build-stage8d-local --target block_dump_flow_bench -j 8
+git -C fuxi_nova diff --check
+```
+
+验证结果：
+
+- Python dump 语法检查通过。
+- shell 语法检查通过。
+- 本地非 SME C++ 语法检查通过。
+- 本地非 SME `block_dump_flow_bench` 构建通过。
+- `diff --check` 通过。
+
+### 规划 Stage 9：conv/deconv 第一版采用 GEMM-based 路径
+
+Stage 9 要把 Transformer 前后的 patch embed、const embed 和 final deconv 接入 Nova。
+
+建议第一版采用 GEMM-based conv/deconv，而不是 default/direct conv。
+
+原因：
+
+- FuxiCpp 当前 `Conv2d` 已经是 im2col + GEMM，`SmoothDeconv` 是 GEMM + col2im/scatter。Nova 先沿用这个语义路径，正确性风险最低。
+- GEMM-based 路径可以复用已有 SME GEMM、packing、bf16 权重导出和 profiling 体系。
+- patch/deconv 每次推理只发生一次，优先级低于 30 个 block 内反复执行的 attention/FFN。
+- direct/default conv 如果从头写，deconv 的 scatter/crop/overlap accumulate 边界更容易出错，而且短期论文价值不如完成全模型闭环。
+
+推荐拆分：
+
+- Stage 9-A：patch embed + const embed bench。
+
+```text
+input [1,85,1801,3600]
+  -> GEMM-based Conv2d kernel=9 stride=9
+  -> LayerNorm
+  -> h0 [80000,1536] TokenMajor
+
+const [1,6,1801,3600]
+  -> GEMM-based Conv2d kernel=9 stride=9
+  -> const_embed [80000,1536] TokenMajor
+  -> h_start = h0 + const_embed
+```
+
+- Stage 9-B：deconv head bench。
+
+```text
+final_h [80000,1536] TokenMajor
+  -> TokenMajor -> NCHW [1,1536,200,400]
+  -> upper/lower GEMM-based deconv
+  -> concat/crop [1,85,1801,3600]
+```
+
+长期优化：
+
+- patch embed 后续可以做 fused im2col/SME-A tile，避免完整物化 im2col。
+- deconv 后续可以让 kernel 直接消费 `HiddenWindowMajor`，减少最终 layout conversion。
+- 但第一版 full path 应允许一次 `WindowMajor -> TokenMajor/NCHW` 边界转换，因为它只发生一次。
+
+### 分析 Stage 8-C v1：final AdaLN 正确性健康，FuxiCpp 生产路径是混合精度而非纯 bf16
+
+已读取 `logs_nova/stage8-c/v1.log`。Stage 8-C1 验证通过。
+
+关键结果：
+
+```text
+stage8c1_final_adaln_residual_bf16 = 20.835217 ms
+stage8c1_final_adaln_residual_f32_once = 44.161664 ms
+
+stage8c1_final_h_bf16_vs_py:
+  rmse/ref_std = 0.065114%
+  max_abs      = 0.018024
+  mean_abs     = 0.000162
+  nonfinite    = 0
+
+stage8c1_final_h_f32_vs_py:
+  rmse/ref_std = 0.000126%
+  max_abs      = 0.000037
+  mean_abs     = 0.000000
+  nonfinite    = 0
+
+stage8c1_final_mod_bf16_vs_f32:
+  rmse/ref_std = 0.030128%
+```
+
+判定：
+
+- bf16 production-like 路径已经健康；`rmse/ref_std=0.065%` 小于前面 30-block 链式输出的累计误差量级，不是当前主要数值风险。
+- f32 路径几乎贴合 PyTorch，说明 final AdaLN 权重方向、LayerNorm `K-1` 方差、`h0` residual 语义都正确。
+- bf16 与 f32 的主要差异来自 final AdaLN modulation 和最终输出写回的 bf16 量化。
+
+FuxiCpp 对应实现结论：
+
+- FuxiCpp 常用 `precision=bf16` 时，`Transformer` 把 `dtype_` 传给 `norm_layer_ = new AdaLN(...)`，因此 final AdaLN 的外部 tensor 和 `scale/shift` buffer 都是 bf16。
+- 但 FuxiCpp 的 `LayerNorm` 在 bf16 模式下会先把输入 reorder 到 f32，在 f32 buffer 中计算 mean/variance/norm，再 reorder 回 bf16。
+- 随后的 AdaLN affine `out * (scale + 1) + shift` 和 `h += h0` 在 bf16 storage 上执行，内部读出为 float 计算，但每个元素写回 bf16。
+- 因此 FuxiCpp 是“fp32 LayerNorm 内核 + bf16 边界/affine/residual”，不是纯 bf16，也不是全程 f32。
+
+后续策略：
+
+- Nova full backbone 第一版建议保留当前 bf16 final AdaLN 路径，原因是它更接近 FuxiCpp 生产口径，且 Stage 8-C1 的数值误差已经很小。
+- 可以保留 f32 final AdaLN 作为 ablation/调试开关，但不建议把它作为默认生产路径，除非后续全模型最终输出误差显示 final AdaLN 是主要误差来源。
+- 如果使用 f32 final AdaLN，当前 Stage 8-C1 单次耗时约 `44.16ms`，比 bf16 多约 `23.33ms`。相对 30-block 当前约 `40s` 的 backbone wall time，这个成本很小；相对未来 1p 目标几十秒也仍可接受。
+
+### 新增 Stage 8-C1 最小资产上传脚本，避免重复上传全量 block dump
+
+新增：
+
+```text
+tools/upload_stage8_c1_assets.sh
+```
+
+目的：
+
+- Stage 8-C1 只验证 final AdaLN + h0 residual，不需要 30 个 block 的逐层输入/输出。
+- 之前 `upload_stage7_a_assets.sh` 和 `upload_stage8_a_assets.sh` 会同步整个 dump 目录和完整权重目录，适合 30-block chain 对拍，但对 C1 来说上传量过大。
+- 新脚本只上传 C1 必需文件，避免反复传输大体积 per-block dump。
+
+最小 dump 集合：
+
+```text
+dump/stage8_c/py_ref/latest[/rank000]/manifest.json
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+492_block29_block_output_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+对应 *.meta.json，如果存在
+```
+
+最小权重集合：
+
+```text
+weights/decoder_norm_layer_scale_shift_1_weight.bin
+weights/decoder_norm_layer_scale_shift_1_bias.bin
+weights_f32/decoder_norm_layer_scale_shift_1_weight.bin
+weights_f32/decoder_norm_layer_scale_shift_1_bias.bin
+```
+
+默认用法：
+
+```bash
+cd fuxi_nova
+tools/upload_stage8_c1_assets.sh
+```
+
+可选环境变量：
+
+- `FUXI_NOVA_DUMP_SRC`：覆盖本地 dump 源目录，默认 `dump/stage8_c/py_ref/latest`。
+- `FUXI_NOVA_UPLOAD_F32_WEIGHTS=0`：只上传 bf16 权重，不上传 f32 final AdaLN 权重。
+- `FUXI_NOVA_UPLOAD_WEIGHT_MANIFEST=0`：跳过 `weights_export_manifest.json`。
+
+### 实现 Stage 8-C1：final AdaLN + h0 residual 独立 TokenMajor bench
+
+根据当前 layout 边界决策，Stage 8-C1 不运行 30 个 Swin block，只验证 Transformer 末尾：
+
+```text
+block29_output [80000,1536] TokenMajor
+embed          [1,1536]
+h0             [80000,1536] TokenMajor
+  -> final AdaLN
+  -> + h0 residual
+  -> final_h [80000,1536] TokenMajor
+```
+
+关键设计决策：
+
+- Stage 8-C1 全程使用 TokenMajor。
+- WindowMajor 到 TokenMajor 的转换放在 0 block 前和 29 block 后，也就是 Stage 8-C2/full backbone 边界；C1 不把 layout 转换混入 final AdaLN 语义验证。
+- 这样做符合当前生产策略：卷积/反卷积天然更接近 TokenMajor，`h0` 和 `const_embed` 也保持 TokenMajor 更直接。
+- 后续可以研究卷积/反卷积权重重排，直接生产/消费 WindowMajor；但这属于后续 layout/fusion 优化，不阻塞当前正确性闭环。
+
+LayerNorm 语义：
+
+- 已参考 FuxiCpp 当前 `LayerNorm` 手写实现。
+- PyTorch `x.var(dim)` 在该模型中对应 unbiased/correction=1。
+- Nova Stage 8-C1 的 final LayerNorm 方差按 `sum((x-mean)^2) / (K-1)` 计算，即 `K=1536` 时除以 `1535`。
+- 这避免复现早期 FuxiCpp 使用 oneDNN layer normalization 原语时出现的 `sqrt(1536/1535)` 系统偏差。
+
+PyTorch dump 变更：
+
+- `fuxi_py/model.py`：
+  - 新增 `NovaDumpManager.wants_final()`。
+  - `FUXI_NOVA_DUMP=stage8c1` 会导出：
+
+```text
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+492_block29_block_output_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+```
+
+权重导出变更：
+
+- `tools/export_attn_weights.py`：
+  - `--include` 新增 `final`。
+  - 导出最终 `decoder.norm_layer.scale_shift.1.{weight,bias}`：
+
+```text
+weights/decoder_norm_layer_scale_shift_1_weight.bin
+weights/decoder_norm_layer_scale_shift_1_bias.bin
+weights_f32/decoder_norm_layer_scale_shift_1_weight.bin
+weights_f32/decoder_norm_layer_scale_shift_1_bias.bin
+```
+
+Benchmark 变更：
+
+- `bench/adaln_flow_bench.cpp`：
+  - 新增 `stage8c1` / `stage8-c1` mode。
+  - 读取 `embed`、`h0`、PyTorch `block29_output` 和 `final_h` reference。
+  - 同时计算：
+    - bf16 final AdaLN path：用于估计生产权重量化误差；
+    - f32 final AdaLN path：用于验证 LayerNorm、权重方向和 residual 语义。
+  - 输出：
+
+```text
+stage8c1_final_adaln_residual_bf16
+stage8c1_final_adaln_residual_f32_once
+stage8c1_final_h_bf16_vs_py
+stage8c1_final_h_f32_vs_py
+stage8c1_bf16_vs_f32
+stage8c1_final_mod_bf16_vs_f32
+```
+
+- 新增 `scripts/run_stage8c1.sh`：
+  - 默认 `build-stage8-adaln`。
+  - 默认关闭 SME/SVE/KBLAS，只构建 portable `adaln_flow_bench`。
+  - 默认运行：
+
+```bash
+./build-stage8-adaln/adaln_flow_bench \
+  stage8c1 dump/stage8_c/py_ref/latest . 10 2 36 check
+```
+
+文档：
+
+- `docs/08_benchmark_guide.md` 新增 Stage 8-C1 章节，记录 dump、权重导出、运行方式和判读标准。
+
+### 实现 Stage 8-B 复现实验脚本：固定同一构建内的 Nova/Py modulation A/B
+
+根据 Stage 8-B v2 的结论，后续性能比较不能再依赖跨阶段历史日志。新增：
+
+```text
+scripts/run_stage8b_repro.sh
+```
+
+脚本目的：
+
+- 在目标机同一次会话中先统一构建一次 `block_dump_flow_bench`。
+- 连续运行多轮 `stage8b modulation=nova` 与 `stage8b modulation=py`。
+- 自动记录 git 状态、构建参数、NUMA 绑定、系统信息、每轮日志和 summary。
+- 用于判断当前性能差异来自代码路径，还是来自旧构建/目标机运行状态。
+
+默认行为：
+
+```text
+build_dir = build-stage5-block
+dump_root = dump/stage7_a/py_ref/latest
+runs      = 3
+check     = perf
+order     = run1_nova, run1_py, run2_nova, run2_py, run3_nova, run3_py
+log_dir   = ../logs_nova/stage8-b/repro_<timestamp>
+```
+
+输出文件：
+
+```text
+summary.txt
+build.log
+run1_nova.log
+run1_py.log
+...
+```
+
+`summary.txt` 抽取字段：
+
+```text
+stage7a_30block_chain_wall
+stage7a_even/odd_avg_wall
+stage7a_even/odd_avg_softmax
+stage7a_slowest/fastest_block
+checksum_stage7a_block29_output
+```
+
+文档同步更新：
+
+- `docs/08_benchmark_guide.md` 的 Stage 8-B 章节新增复现实验脚本用法、默认参数和判读规则。
+
+设计意义：
+
+- 以后论文中的性能对比应优先来自该类“同一构建、同一脚本、连续 A/B、多轮统计”的结果。
+- 旧日志仍可用于阶段追踪，但不能单独作为严格优化收益证据。
+
+### 分析 Stage 8-B v2：同一当前构建下 Nova/Py modulation 都稳定约 40s，Stage 7-A2 的 58s 应视为异常慢状态或旧构建结果
+
+已读取 `logs_nova/stage8-b/v2.log`。该日志在同一次目标机会话中连续运行了两组 A/B：
+
+```bash
+FUXI_NOVA_MODE=stage8b FUXI_NOVA_MODULATION=nova FUXI_NOVA_CHECK=perf scripts/run_stage7a.sh
+FUXI_NOVA_MODE=stage8b FUXI_NOVA_MODULATION=py   FUXI_NOVA_CHECK=perf scripts/run_stage7a.sh
+```
+
+两组都使用：
+
+```text
+build_dir=build-stage5-block
+dump_root=dump/stage7_a/py_ref/latest
+threads=36
+m_block=64
+post=scalar
+build: SVE=OFF SME=ON SME_OPENMP_WORKER=OFF
+numactl --physcpubind=0-35 --localalloc
+```
+
+结果：
+
+```text
+Stage 8-B v2, modulation=nova:
+  stage7a_30block_chain_wall = 39929.885 ms
+  even_avg_wall              = 1350.466 ms
+  odd_avg_wall               = 1311.513 ms
+  even_avg_attn              =  714.463 ms
+  odd_avg_attn               =  687.197 ms
+  even_avg_ffn               =  597.844 ms
+  odd_avg_ffn                =  579.347 ms
+  even_avg_softmax           =  447.002 ms
+  odd_avg_softmax            =  424.042 ms
+  slowest_block              = block0, 1412.087 ms
+  checksum_block29           = 2041.803509
+
+Stage 8-B v2, modulation=py:
+  stage7a_30block_chain_wall = 40033.154 ms
+  even_avg_wall              = 1360.069 ms
+  odd_avg_wall               = 1308.792 ms
+  even_avg_attn              =  712.511 ms
+  odd_avg_attn               =  684.632 ms
+  even_avg_ffn               =  610.144 ms
+  odd_avg_ffn                =  578.734 ms
+  even_avg_softmax           =  447.515 ms
+  odd_avg_softmax            =  424.465 ms
+  slowest_block              = block12, 1394.614 ms
+  checksum_block29           = 2045.869812
+```
+
+判断：
+
+- `nova` 与 `py` 的 hot wall 只差约 `103ms / 40s = 0.26%`，可视为同一性能水平。
+- 两者的 softmax 时间几乎完全一致，均稳定在：
+  - even blocks: `~447ms/block`
+  - odd blocks: `~424ms/block`
+- `modulation=py` 的最终 checksum `2045.869812` 与 Stage 7-A2 历史日志一致，说明当前 A/B 的 PyTorch modulation 路径确实在复现 Stage 7-A2 的数值路径；但性能从历史 `58s` 变成当前 `40s`。
+- 因此，Stage 7-A2 v2 的 `58s` 不应继续作为当前 Nova block-chain 的稳定基线。它更可能是以下二者之一：
+  - 当时的旧构建/旧源码状态触发了 scalar softmax 慢路径；
+  - 当时目标机运行状态导致 `std::exp(double)`/scalar softmax 异常慢。
+
+对实验可复现性的影响：
+
+- 正确性结论不受影响；checksum 和误差统计仍然稳定。
+- 性能结论需要按“同一源码、同一构建、同一运行协议、同一目标机状态”重测，不能把跨阶段历史日志直接当作严格横向对比。
+- 后续论文或阶段总结应把 `40s` 作为当前 Stage 8-B/当前构建下的稳定 30-block hot wall；`58s` 只作为“历史异常慢 softmax 状态”或“旧构建阶段结果”记录，不应作为优化收益来源。
+
+建议的后续复现实验协议：
+
+```text
+1. 每个关键性能点至少 repeat=3 或连续跑 3 次，记录 min/median/max。
+2. 每次性能对比必须在同一次构建后连续运行 A/B，避免跨天、跨源码状态比较。
+3. 日志必须记录 git commit/diff 状态、CMake options、compiler path、numactl 绑定、线程数、CPU/NUMA 绑定。
+4. 对 softmax 相关实验，应同时记录 softmax_avg_ms、softmax_imbalance、softmax_arg_min/max/ltXX_pct。
+5. 如果再次出现 58s 类慢状态，优先复跑当前 stage8b py/nova A/B，判断是机器状态问题还是代码状态问题。
+```
+
+### 分析 Stage 8-B v1：Nova AdaLN 正确性通过，但 41s vs Stage 7-A2 58s 的性能提升主要来自 softmax 状态变化，不能直接归因于 AdaLN
+
+已读取 `logs_nova/stage8-b/v1.log`。运行命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  /root/shy/fuxi_nova/build-stage5-block/block_dump_flow_bench \
+  stage8b dump/stage8_a/py_ref/latest . 1 0 36 64 scalar check nova
+```
+
+正确性：
+
+- `stage8b_adaln_check` 与 Stage 8-A 一致：
+
+```text
+block00 rmse/ref_std = 0.042150%, nonfinite=0
+block01 rmse/ref_std = 0.011516%, nonfinite=0
+block29 rmse/ref_std = 0.025123%, nonfinite=0
+```
+
+- 30-block 输出正确性健康：
+
+```text
+stage7a_block00_vs_py rmse/ref_std = 0.292555%
+stage7a_block01_vs_py rmse/ref_std = 0.378648%
+stage7a_block29_vs_py rmse/ref_std = 0.941577%
+nonfinite_final_block_output = 0
+```
+
+性能结果：
+
+```text
+Stage 8-B:
+  stage7a_30block_chain_wall = 41016.475 ms
+  stage7a_sum_block_wall     = 41016.225 ms
+  even_avg_wall              = 1388.827 ms
+  odd_avg_wall               = 1345.588 ms
+  even_avg_attn              =  730.263 ms
+  odd_avg_attn               =  700.382 ms
+  even_avg_ffn               =  614.919 ms
+  odd_avg_ffn                =  594.806 ms
+  even_avg_softmax           =  447.089 ms
+  odd_avg_softmax            =  424.053 ms
+  slowest_block              = block14, 1449.418 ms
+```
+
+与 Stage 7-A2 v2 perf 段对比：
+
+```text
+Stage 7-A2 v2 perf:
+  chain wall       = 58358.561 ms
+  avg wall         = 1945.279 ms/block
+  avg attention    = 1281.977 ms/block
+  avg FFN          =  622.619 ms/block
+  avg softmax      =  995.052 ms/block
+
+Stage 8-B v1:
+  chain wall       = 41016.475 ms
+  avg wall         = 1367.207 ms/block
+  avg attention    =  715.322 ms/block
+  avg FFN          =  604.863 ms/block
+  avg softmax      =  435.571 ms/block
+```
+
+判断：
+
+- Stage 8-B 的提升几乎全部来自 attention softmax：
+  - `FFN` 基本不变，仍约 `0.60~0.62s/block`。
+  - QKV/Wo 等 SME GEMM 没有出现同等比例加速。
+  - `softmax_avg_ms` 从约 `995ms/block` 降到约 `436ms/block`。
+- Stage 7-A2 v2 中 `check` 段和 `perf` 段都存在慢块，说明慢块不是中间 correctness check 或保存中间输出直接造成的：
+
+```text
+Stage 7-A2 v2 check:
+  chain wall       = 58968.619 ms
+  avg softmax      =   993.794 ms/block
+  slowest block    = block17, 2826.765 ms
+
+Stage 7-A2 v2 perf:
+  chain wall       = 58358.561 ms
+  avg softmax      =   995.052 ms/block
+  slowest block    = block16, 2558.184 ms
+
+Stage 8-B v1 check:
+  chain wall       = 41016.475 ms
+  avg softmax      =   435.571 ms/block
+  slowest block    = block14, 1449.418 ms
+```
+
+- 按 per-block summary 统计，Stage 7-A2 v2 两段共 60 个 block 记录中有 `24/60` 个 `wall_ms > 2000ms`、`35/60` 个 `softmax_avg_ms > 900ms`；Stage 8-B v1 的 30 个 block 中两者都是 `0/30`。
+- 这不能用 AdaLN precompute 的 `10ms` 解释，也不能直接解释为“Nova AdaLN 让每层更快”。
+- softmax sampled argument 分布和 Stage 7-A2 基本一致。例如 Stage 7-A2 v2 到 Stage 8-B：
+
+```text
+block16:
+  softmax_arg_min: -376.750 -> -376.875
+  lt20_pct:         33.899% -> 33.901%
+  softmax_ms:     1596.855 -> 448.323
+
+block22:
+  softmax_arg_min:  -84.375 -> -85.625
+  lt20_pct:          2.061% -> 2.059%
+  softmax_ms:     1475.777 -> 448.809
+
+block28:
+  softmax_arg_min:  -50.500 -> -50.625
+  lt20_pct:          0.186% -> 0.186%
+  softmax_ms:     1453.174 -> 449.864
+```
+
+因此，当前更合理的解释是：
+
+1. Stage 8-B 运行时 scalar softmax/`std::exp(double)` 的执行状态发生了变化，导致 softmax 回到约 `420~450ms/block` 的稳定低耗时区间。
+2. 这种变化不像是由 AdaLN 数值分布直接导致，因为 softmax argument 采样统计几乎没变。
+3. 更可能的来源包括：
+   - 重新编译后代码布局/libm 调用路径/运行时状态变化；
+   - CPU/系统运行状态变化；
+   - FPCR/浮点异常/denormal 相关状态变化；
+   - Stage 7-A2 历史日志中 softmax scalar exp 处于异常慢状态。
+
+后续必须做的复验：
+
+```bash
+# 同一 build、同一 dump、同一机器状态下，先跑 Nova AdaLN
+FUXI_NOVA_MODE=stage8b \
+FUXI_NOVA_MODULATION=nova \
+FUXI_NOVA_CHECK=perf \
+FUXI_NOVA_LOG_DIR=../logs_nova/stage8-b \
+FUXI_NOVA_LOG_NAME=ab_nova_perf.log \
+scripts/run_stage7a.sh
+
+# 同一 build、同一 dump、同一机器状态下，回退 PyTorch modulation dump
+FUXI_NOVA_MODE=stage8b \
+FUXI_NOVA_MODULATION=py \
+FUXI_NOVA_CHECK=perf \
+FUXI_NOVA_LOG_DIR=../logs_nova/stage8-b \
+FUXI_NOVA_LOG_NAME=ab_py_perf.log \
+scripts/run_stage7a.sh
+```
+
+判定标准：
+
+- 如果 `nova` 和 `py` 都约 `41s`，说明 Stage 8-B 的性能变化不是 AdaLN 来源变化，而是当前构建/运行状态下 softmax 变快了。
+- 如果 `nova≈41s`、`py≈58s`，才说明 Nova bf16 AdaLN modulation 改变了后续数据分布并影响 softmax 性能；这种情况下需要补更完整的 softmax histogram，而不能只看当前 stride 采样。
+- 如果两者随机波动，则需要进一步记录 FPCR、CPU 频率和重复运行统计。
+
+### 实现 Stage 8-B：30-block chain 接入 Nova 端 AdaLN modulation
+
+Stage 8-A 结果已拉取并判定健康：
+
+```text
+stage8a_adaln_all_blocks      = 10.033298 ms
+stage8a_silu_embed_once       = 0.296235 ms
+stage8a_adaln_linear_30blocks = 9.737022 ms
+stage8a_adaln_GFLOP/s         = 56.435187
+
+worst bf16:
+  block0 rmse/ref_std = 0.042150%
+  max_abs             = 0.043678
+  p99_abs             = 0.007160
+  nonfinite           = 0
+
+worst f32:
+  block18 rmse/ref_std = 0.000065%
+  max_abs              = 0.000008
+  nonfinite            = 0
+```
+
+判断：
+
+- f32 权重路径几乎完全对齐 PyTorch，说明 checkpoint key、权重方向、bias、SiLU 语义和 `embed` dump 都正确。
+- bf16 路径误差很小，符合权重量化误差预期。
+- 30 层 AdaLN modulation 生成约 `10ms`，相比 Stage 7-A2 的 30-block 热路径约 `58s` 可以忽略；它应作为 offline/static 或轻量前置成本，而不是主优化对象。
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `stage8b` / `stage8-b` mode，复用 Stage 7-A2 的 30-block WindowMajor ping-pong hidden 链路。
+  - 新增 `ModulationSource`：
+    - `py_dump`：保持 Stage 7-A/7-A2 行为，从 `blockXX_block_modulation` dump 读取。
+    - `nova_adaln`：读取 `embed` 和每层 `adaln.1.weight/bias`，由 Nova 生成 `modulation[30][4][1536]`。
+  - `stage8b` 默认 `modulation_source=nova_adaln`。
+  - 新增 `compute_silu_embed()` 和 `compute_adaln_modulation_bf16()`，实现和 Stage 8-A 相同的 portable AdaLN GEMV 逻辑。
+  - AdaLN 生成发生在资产加载阶段，输出：
+
+```text
+stage8b_adaln_check block=00/01/29
+static_stage8b_generate_adaln_modulation
+stage8b_adaln_worst_vs_py
+```
+
+  - `static_stage8b_generate_adaln_modulation` 不计入 `stage7a_30block_chain_wall`。
+  - `stage8b` 仍输出原有 `stage7a_block_summary`、`stage7a_30block_chain_wall` 和 block0/1/29 详细 correctness，便于和 Stage 7-A2 横向比较。
+
+- `scripts/run_stage7a.sh`：
+  - 新增 `FUXI_NOVA_MODULATION`，可选 `py|dump|nova|adaln`。
+  - 如果未设置，则由 mode 决定：`stage7a2` 默认 PyTorch dump，`stage8b` 默认 Nova AdaLN。
+
+- 新增 `scripts/run_stage8b.sh`：
+  - 默认：
+
+```bash
+FUXI_NOVA_MODE=stage8b
+FUXI_NOVA_MODULATION=nova
+FUXI_NOVA_DUMP_ROOT=dump/stage8_a/py_ref/latest
+FUXI_NOVA_LOG_DIR=../logs_nova/stage8-b
+```
+
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage 8-B 章节，记录 dump 生成、权重导出、运行方式、参数和日志字段解释。
+
+推荐目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8b.sh
+```
+
+设计意义：
+
+- Stage 8-B 是从“block 主体依赖 PyTorch modulation dump”到“Nova 自主生成 block 控制参数”的生产化步骤。
+- 它保留 Stage 7-A2 的 30-block correctness/perf 口径，可以直接观察 AdaLN bf16 权重量化误差是否在 30 层中明显放大。
+- 如果 Stage 8-B 输出误差与 Stage 7-A2 接近，后续生产路径可以不再 dump/读取 per-block modulation。
+
+### 实现 Stage 8-A：Nova 端 AdaLN modulation 生成和对拍 bench
+
+Stage 7-A/7-A2 已经验证 30 个 Swin block 可以连续运行，但仍然从 PyTorch dump 读取每层 `scale1/gate1/scale2/gate2` modulation。Stage 8-A 开始移除这个生产依赖，新增独立 AdaLN bench：
+
+```text
+PyTorch dump embed [1,1536]
+  -> Nova SiLU(embed)
+  -> block0..block29:
+       adaln.1 Linear: 1536 -> 6144
+       rows = scale1/gate1/scale2/gate2
+  -> compare with PyTorch blockXX_block_modulation dump
+```
+
+代码变更：
+
+- `fuxi_py/model.py`：
+  - `NovaDumpManager` 新增 `wants_block_adaln()`。
+  - `FUXI_NOVA_DUMP=embed,adaln` 会导出：
+    - `020_embed_f32_Embed_1x1536.bin`
+    - `blockXX_block_modulation_f32_BlockModulation_4x1536.bin`
+  - 这样 Stage 8-A 不需要 dump 全量 block input/output。
+
+- `tools/export_attn_weights.py`：
+  - `--include block` 现在除了 `norm1/norm2`，还导出每层：
+    - `decoder_layers_X_adaln_1_weight.bin`
+    - `decoder_layers_X_adaln_1_weight.bin.transposed`
+    - `decoder_layers_X_adaln_1_bias.bin`
+  - 原始权重方向保持 PyTorch Linear 的 `[6144,1536]`，供 Stage 8-A portable bench 直接使用。
+  - transposed 版本预留给后续统一 GEMM/SME 路径。
+
+- 新增 `bench/adaln_flow_bench.cpp`：
+  - portable bench，不依赖 SME/SVE/KBLAS。
+  - 读取 `embed`、30 层 bf16 AdaLN 权重和可选 f32 权重。
+  - Nova 侧只计算一次 `SiLU(embed)`，再复用给 30 层 Linear。
+  - 输出：
+    - `stage8a_adaln_all_blocks`
+    - `stage8a_silu_embed_once`
+    - `stage8a_adaln_linear_30blocks`
+    - `stage8a_adaln_GFLOP/s`
+    - 每层 `stage8a_block_summary`
+    - `stage8a_worst_bf16_vs_py`
+    - 可选 `stage8a_worst_f32_vs_py`
+
+- `CMakeLists.txt`：
+  - 新增 `adaln_flow_bench` target。
+  - 使用 `configure_fuxi_nova_portable_bench()`，避免为 AdaLN bench 编译 SME。
+
+- 新增脚本：
+  - `scripts/run_stage8a.sh`
+    - 默认 `FUXI_NOVA_BUILD_DIR=build-stage8-adaln`
+    - 默认 `FUXI_NOVA_ENABLE_SME=OFF scripts/compile.sh adaln_flow_bench`
+    - 默认运行：
+
+```bash
+./build-stage8-adaln/adaln_flow_bench \
+  stage8a dump/stage8_a/py_ref/latest . 20 3 36 check
+```
+
+  - `tools/upload_stage8_a_assets.sh`
+    - 上传 `dump/stage8_a/py_ref/latest/`、`weights/`、`weights_f32/` 和 `weights_export_manifest.json`。
+
+- `docs/08_benchmark_guide.md`：
+  - 新增 Stage 8-A 章节，记录 dump 生成、权重导出、上传、目标机运行方式和日志字段解释。
+
+设计意义：
+
+- Stage 8-A 是从“依赖 PyTorch block modulation dump”走向“Nova 自主生成 block 参数”的第一步。
+- AdaLN 计算量很小，但它是每个 block 的控制参数来源；先把它单独验证，可以避免后续接入 patch/deconv/full backbone 时混入难定位的调制误差。
+- `SiLU(embed)` 被 30 个 block 共享，Nova 端只算一次是合法的语义优化：PyTorch 每个 block 内部重复执行 `SiLU(embed)`，但输入 `embed` 相同。
+
+### 实现 Stage 7-A2：production-style 30-block ping-pong hidden bench
+
+根据 Stage 7-A v1 的分析，新增 Stage 7-A2。它与 Stage 7-A 使用同一条 30-block WindowMajor Swin backbone 计算语义，但把内存口径改成更接近生产实现：
+
+```text
+Stage 7-A:
+  保存 30 份 block output
+  约 7031 MiB bf16 output history
+  适合一次性跑完后统一生成 correctness curve
+
+Stage 7-A2:
+  只保留两个 hidden ping-pong buffer
+  约 469 MiB bf16 hidden history
+  每个 block 跑完可立即对拍并释放 PyTorch reference
+  更接近最终 src/ 生产执行口径
+```
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - `main()` 新增 `stage7a2` / `stage7-a2` mode。
+  - `run_window_major_30block_chain_dump_mode()` 新增 `production_mode`。
+  - Stage 7-A2 热路径只使用 `ping/pong` 两个 hidden buffer，不再分配 `block_outputs[30]`。
+  - Stage 7-A2 支持 `check` 和 `perf`：
+    - `check`：每个 block 结束后立刻读取对应 PyTorch block output、转换到 WindowMajor、对拍、释放 reference。
+    - `perf` / `perf_only` / `nocheck`：完全跳过 reference I/O，只输出热路径性能。
+  - Stage 7-A2 的 `stage7a_30block_chain_wall` 只累计 30 个 block 的 hot compute wall，不包含 streaming correctness I/O。
+  - `stage7a_block_summary` 增加 compact softmax diagnostics：
+    - `softmax_imbalance`
+    - `softmax_arg_sampled`
+    - `softmax_arg_min/max`
+    - `softmax_lt20/40/80/100/700_pct`
+
+- `scripts/run_stage7a.sh`：
+  - 默认 `FUXI_NOVA_MODE=stage7a2`。
+  - 新增 `FUXI_NOVA_CHECK=check|perf`。
+  - 默认运行：
+
+```bash
+./build-stage5-block/block_dump_flow_bench \
+  stage7a2 dump/stage7_a/py_ref/latest . 1 0 36 64 scalar check
+```
+
+推荐目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage7a.sh
+```
+
+只测 hot path：
+
+```bash
+FUXI_NOVA_CHECK=perf FUXI_NOVA_LOG_NAME=perf.log scripts/run_stage7a.sh
+```
+
+设计意义：
+
+- Stage 7-A2 是当前最接近生产的 30-block Swin backbone baseline。
+- 它能排除 Stage 7-A 中 7GiB output history 对 NUMA/cache/TLB 的污染。
+- 它保留每层误差曲线能力，但 correctness I/O 不计入 hot wall。
+- 它仍然不引入 HBM，HBM 留到生产路径上线后作为独立 ablation。
+
+关于 bench 代码长度：
+
+- 当前 `bench/sme_attention_full_flow_bench.cpp` 很长，是因为它同时承担了阶段验证、dump 对拍、分段计时、softmax 诊断、correctness 统计和多种历史 mode 的职责。
+- 这是 bench 阶段有意接受的复杂度：便于快速迭代和保持单文件可编译、可上传、可复现实验。
+- 后续生产 `src/` 不应照搬这种结构。生产代码应拆成：
+  - `kernels/`：SME GEMM、attention QK/PV、SVE/softmax kernel。
+  - `ops/`：RMSNorm、RoPE、Attention、FFN、residual/gate。
+  - `pipeline/`：30-block Swin backbone 的固定 shape 数据流。
+  - `runtime/`：thread team、memory arena、DDR/HBM policy、weight registry。
+  - `validation/` 或 `bench/`：dump I/O、统计、日志、对拍。
+- 生产热路径函数应只接受已分配好的 tensor/view 和 packed weight，不做文件 I/O、不打印日志、不持有历史 experiment mode。
+
+### 分析 Stage 7-A v1：30-block 正确性通过，57.8s 热路径主要瓶颈在 attention softmax，不应优先寄希望于 HBM
+
+已读取 `logs_nova/stage7-a/v1.log`。运行命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  /root/shy/fuxi_nova/build-stage5-block/block_dump_flow_bench \
+  stage7a dump/stage7_a/py_ref/latest . 1 0 36 64 scalar
+```
+
+正确性结论：
+
+- 30 个 block 输出均 `nonfinite=0`。
+- 误差曲线整体健康，`rmse/ref_std` 从 block0 的 `0.291%` 增长到中后段约 `1%~1.7%`，最终 block29 为 `0.942%`。
+- 这符合此前 FuxiCpp 经验：多层 bf16/SME 串联后相对误差会上升，但没有 NaN，也没有明显发散。
+
+关键性能结果：
+
+```text
+stage7a_30block_chain_wall = 57842.361 ms
+stage7a_sum_block_wall     = 57837.725 ms
+
+30-block sum:
+  attention = 37846.684 ms, 65.4%
+  FFN       = 18774.567 ms, 32.5%
+  other     =  1216.474 ms,  2.1%
+  softmax   = 29275.072 ms, 50.6% of total wall
+
+even avg:
+  wall    = 1940.888 ms
+  attn    = 1267.237 ms
+  ffn     =  637.452 ms
+  softmax =  983.693 ms
+
+odd avg:
+  wall    = 1914.961 ms
+  attn    = 1255.875 ms
+  ffn     =  614.186 ms
+  softmax =  967.979 ms
+
+slowest:
+  block17 = 3028.462 ms
+  block28 = 2946.418 ms
+  block26 = 2453.711 ms
+  block12 = 2429.532 ms
+```
+
+与 Stage 6 对比：
+
+```text
+block0:
+  Stage6-B v4 block0 wall = 1361.496 ms
+  Stage6-C v1 block0 wall = 1376.914 ms
+  Stage7-A v1 block0 wall = 1417.491 ms
+```
+
+block0 基本对齐，说明 Stage 7-A 框架本身没有引入巨大的固定开销。
+
+```text
+block1:
+  Stage6-B v4 standalone block1 wall = 1512.021 ms
+  Stage6-C v1 chained block1 wall    = 1856.520 ms
+  Stage7-A v1 chained block1 wall    = 2146.627 ms
+```
+
+block1 在 chained 路径中明显更慢，主要来自 attention softmax：
+
+```text
+Stage6-C block1:
+  attn_softmax_thread_avg = 888.892 ms
+
+Stage7-A block1:
+  attn_softmax_thread_avg = 1076.673 ms
+```
+
+判断：
+
+1. “有些 block 比单独运行慢”是真实现象，但不能简单归因于串联框架或 HBM 缺失。
+2. block0 与 Stage 6 接近，说明基本 pipeline、WindowMajor layout、SME GEMM 和 FFN 没有整体退化。
+3. 后续 block 的 wall time 大幅波动主要跟 attention softmax 相关，而不是 FFN：
+   - FFN 多数稳定在 `~580~680ms`。
+   - slow blocks 的 `attn_ms/softmax_avg_ms` 明显放大。
+4. softmax 时间与 logits 分布强相关：
+   - block0 的 `softmax_exp_arg_diag` 中 `lt-700=98.996%`，大量 exp 下溢或极小，softmax 反而约 `416ms`。
+   - block29 的 `min=-38.125`、`lt-700=0%`，大量 exp 处在正常值区间，softmax 约 `1228ms`。
+   - block17/block28 没有完整 diag，但从 `softmax_avg_ms=2150/1989ms` 看，很可能也属于更昂贵的 exp 分布或系统抖动。
+
+关于 HBM：
+
+1. HBM 可能改善一部分 memory-bound workspace，但不是当前 `57.8s` 的第一解释。
+2. 当前最大瓶颈是 scalar `std::exp(double)` softmax，约占总 wall 的 `50.6%`。HBM 对标量 exp 本身不会有直接加速。
+3. Stage 4-B 的 Nova FFN HBM ablation 已显示，当前 SME FFN 并不是简单的 “W1/W3 intermediate 放 HBM 就明显更快”；最好的 `hbm_output` 也只是小幅改善。
+4. HBM 对 16p 仍然有价值，因为 DDR per die 会被 4 个 NUMA 共享，而 HBM 是每 NUMA 独享。但应作为受控 ablation，而不是直接打开默认路径。
+5. Stage 7-A 当前为了画 30 层误差曲线保存 30 份 block output，约 `7031MiB` bf16 history。这不是最终生产路径。生产路径应只保留上一层/下一层两个 hidden buffer ping-pong，并流式统计 correctness。
+
+下一步建议：
+
+1. 先做 Stage 7-A2 production-mode：
+   - 不保存 30 份 block output；
+   - hidden 只做 ping-pong；
+   - 每个 block 跑完立即读取对应 PyTorch reference、计算误差、释放 reference；
+   - 可选关闭 correctness，只输出热路径性能。
+   这样得到更接近真实生产的 1p baseline，并排除 7GiB output history 对 NUMA/缓存/TLB 的影响。
+2. 给 Stage 7-A2 增加所有 block 的 compact softmax diag：
+   - `softmax_thread_imbalance`
+   - sampled min/max
+   - `lt-20/lt-40/lt-80/lt-100/lt-700`
+   这样可以解释 block17/block28 为什么极慢。
+3. 再做 Stage 7-B HBM workspace ablation：
+   - 只把 active workspace 放入 HBM，不放 30-block output history；
+   - 候选包括 `w1_gate/w3_out`、attention scratch、QKV packed/fused workspace、block ping-pong hidden；
+   - 控制总 HBM 占用低于 4GB。
+4. 真正想接近或超过 FuxiCpp，主线仍应放在 softmax/attention：
+   - SVE/vectorized exp 或可控近似 exp；
+   - Flash/online attention，减少 `S/P` 物化和 `P` pack；
+   - 按 per-block logits 分布做 exp skip/clamp 策略评估。
+
+### 增强 Stage 7-A 运行可观测性，避免长时间无输出被误判为卡死
+
+用户在目标机手动运行：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  /root/shy/fuxi_nova/build-stage5-block/block_dump_flow_bench \
+  stage7a dump/stage7_a/py_ref/latest . 1 0 36 64 scalar
+```
+
+后观察到程序长时间没有新输出。代码检查后判断，Stage 7-A 原实现存在两个可观测性问题：
+
+1. 30 个 block 的权重读取和 `pack_b_2way` 是一次性串行完成，期间没有 per-block 进度打印。
+2. 30-block hot chain 是 `run_chain_once()` 内部循环，只有全部 30 个 block 跑完后才进入 correctness 和最终打印；如果每块约 `1.3~1.8s`，仅 hot chain 就可能 `40~60s` 没有中间输出。
+
+本轮只增强日志，不改变计算路径：
+
+- Stage 7-A 入口启用 `std::cout << std::unitbuf`，保证每次输出立即 flush。
+- 资产加载新增：
+  - `stage7a_progress load_assets_begin block=XX`
+  - `stage7a_progress load_assets_done block=XX elapsed_ms=...`
+- 30-block 执行新增：
+  - `stage7a_progress run_block_begin block=XX shifted=yes/no`
+  - `stage7a_progress run_block_done block=XX wall_ms=... attn_ms=... ffn_ms=...`
+- correctness 阶段新增：
+  - `stage7a_progress check_block_begin block=XX`
+  - `stage7a_progress check_block_done block=XX elapsed_ms=... rmse/ref_std=... nonfinite=...`
+- banner 新增 `stage7a_memory_note`，明确当前为了误差曲线保存 30 份 block output，约 `7031MiB` bf16 output history。
+
+解释：
+
+- 如果后续仍在某一行 `stage7a_progress load_assets_begin block=XX` 后卡住，优先查对应权重文件读取/文件系统/pack。
+- 如果卡在 `run_block_begin block=XX` 后，说明进入了该 block 的热路径，应继续根据该 block 是奇数还是偶数判断 attention softmax 或 FFN。
+- 如果卡在 correctness 阶段，优先查 PyTorch block output dump 文件是否完整，以及读取 30 份 f32 reference 是否造成内存压力。
+- 当前实现为方便画全层误差曲线，会同时保存 30 份 block output。若目标机单 NUMA DDR 压力过大，下一步应把 correctness 改为流式：每个 block 跑完立即读取对应 reference、计算误差并释放历史输出，只保留上一块 output。
+
+### 实现 Stage 7-A：30-block WindowMajor Swin backbone 链式 benchmark
+
+新增 Stage 7-A，用于把 Stage 6-C 的双块串联扩展到完整 30 个 Swin block：
+
+```text
+PyTorch block0 TokenMajor input dump
+  -> offline TokenMajor -> WindowMajor adapter
+Nova WindowMajor block0
+  -> Nova WindowMajor block1
+  -> ...
+  -> Nova WindowMajor block29
+  -> 每个 block output 与 PyTorch blockXX output 转 WindowMajor 后对拍
+```
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp` 新增 `stage7a` mode。
+- 新增 `kSwinBlocks=30` 常量。
+- 新增 `run_window_major_30block_chain_dump_mode()`：
+  - 一次性加载 30 个 block 的 modulation、norm、attention 和 FFN 权重；
+  - 对每个 block 静态执行 `pack_b_2way`；
+  - 热路径只在 WindowMajor canonical layout 中传递 hidden；
+  - block0 input 从 PyTorch TokenMajor dump 离线转换为 WindowMajor；
+  - block1..block29 的输入直接来自上一个 Nova block 的输出；
+  - block output reference 只用于每层结束后的 correctness 曲线统计。
+- 新增 `scripts/run_stage7a.sh`，默认运行：
+
+```bash
+./build-stage5-block/block_dump_flow_bench \
+  stage7a dump/stage7_a/py_ref/latest . 1 0 36 64 scalar
+```
+
+- 新增 `tools/upload_stage7_a_assets.sh`，上传：
+  - `dump/stage7_a/py_ref/latest/`
+  - `weights/`
+  - `weights_f32/`
+  - `weights_export_manifest.json`
+- `docs/08_benchmark_guide.md` 新增 Stage 7-A 的 dump 生成、权重导出、上传、运行和日志解释说明。
+
+日志输出策略：
+
+- 对 block0、block1、block29 打印完整 profiling。
+- 对 block0..block29 每层打印一行 `stage7a_block_summary`，包含：
+  - `wall_ms`
+  - `attn_ms`
+  - `ffn_ms`
+  - `softmax_avg_ms`
+  - `rmse/ref_std`
+  - `mean_abs`
+  - `rmse`
+  - `p99_abs`
+  - `max_abs`
+  - `nonfinite`
+- 打印 30-block 聚合统计：
+  - `stage7a_30block_chain_wall`
+  - `stage7a_sum_block_wall`
+  - even/odd block 平均 wall/attention/FFN/softmax
+  - slowest/fastest block
+  - final block nonfinite 和 checksum
+
+设计意义：
+
+- Stage 7-A 是第一个接近完整 Swin backbone 的 Nova 链式验证点。
+- 它可以直接生成论文需要的“层数增加导致误差增长”的曲线数据。
+- 它仍然把 AdaLN/modulation 作为 PyTorch dump 输入，避免在 30-block 链式正确性尚未确认前引入新的误差来源。
+- 它不启用 HBM，后续可以把 HBM 作为 full backbone ablation 追加。
+
+本地验证：
+
+- 已做非目标机层面的 `fsyntax-only` 检查。
+- 已用本地 non-SME 配置构建 `block_dump_flow_bench`。
+- 已验证 `scripts/run_stage7a.sh` 的 shell 语法和 missing-dump 失败路径。
+- 未在本地执行 SME/HBM 性能测试，目标机仍需运行 `scripts/run_stage7a.sh` 获取真实日志。
+
+### 分析 Stage 6-B v4：round-robin 后统计有效，奇数块仍有更高 softmax 不均衡但总体明显改善
+
+已读取 `logs_nova/stage6-b/v4.log`。本轮确认 Stage 6-B 诊断字段有效：
+
+```text
+block0:
+  attn_softmax_thread_avg        416.273 ms
+  attn_softmax_thread_min        406.686 ms
+  attn_softmax_thread_max        428.823 ms
+  attn_softmax_thread_imbalance  1.030148x
+  attn_masked_slices             0
+
+block1:
+  attn_softmax_thread_avg        529.286 ms
+  attn_softmax_thread_min        499.122 ms
+  attn_softmax_thread_max        593.306 ms
+  attn_softmax_thread_imbalance  1.120955x
+  attn_masked_slices             384
+```
+
+结论：
+
+1. 用户判断正确：奇数块确实比偶数块有更严重的 softmax 线程负载不均衡。round-robin 后 block0 约 `1.03x`，block1 仍约 `1.12x`。
+2. 但相比 Stage 6-B v2，round-robin + 诊断修复后的性能已经明显改善：
+
+```text
+block0:
+  v2 attn_softmax_thread_avg = 416.207 ms
+  v4 attn_softmax_thread_avg = 416.273 ms
+  v2 block_total_wall        = 1353.093 ms
+  v4 block_total_wall        = 1361.496 ms
+
+block1:
+  v2 attn_softmax_thread_avg = 816.350 ms
+  v4 attn_softmax_thread_avg = 529.286 ms
+  v2 block_total_wall        = 1868.600 ms
+  v4 block_total_wall        = 1512.021 ms
+```
+
+3. block1 的 `attn_masked_slices=384` 符合预期，即 `16` 个最后纬度行 windows 乘 `24` 个 heads。
+4. `softmax_exp_arg_diag` 显示 block0 与 block1 的 logits/softmax 分布差异很大：
+
+```text
+block0:
+  sampled = 14745600
+  min     = -18677760
+  lt-700  = 98.996%
+
+block1:
+  sampled = 13826304
+  min     = -5776
+  lt-700  = 11.057%
+  masked_skipped = 224640000
+```
+
+解释：
+
+- block0 的大量 `x-row_max` 极小，很多 exp 理论上会下溢到 0。block1 的分布反而没有这么极端，但其 masked softmax 有额外的结构化跳过和分区路径。
+- 因为当前 softmax 仍是标量 `std::exp(double)`，性能不只取决于 mask 数量，也取决于 exp argument 分布、编译器/libm 对不同范围的处理、以及线程间 slice 分布。
+- Stage 6-B v4 说明“线程负载不均衡”确实存在，但已经不是唯一瓶颈。block1 softmax 仍比 block0 慢约 `113ms`，其中一部分来自 `1.12x` 的 worker imbalance，另一部分来自 shifted/masked softmax 本身的不同执行路径和数值分布。
+
+后续建议：
+
+1. 不继续在当前阶段深挖 masked GEMM。Stage 6-B 已把 block1 从 v2 的 `1868.6ms` 拉到 `1512.0ms`，收益已经足够明确。
+2. 如果还要继续优化 attention softmax，优先级应是：
+   - 进一步减少 structural masked softmax 的分支/填零开销；
+   - 做 SVE/近似 exp softmax；
+   - 或在 Flash Attention 版本中从 tile 级跳过 masked 区域。
+3. 当前更适合转向多 block 串联与真实 AdaLN/modulation 生成，把 Stage 6-C 的两块串联扩展到更接近完整 Swin backbone 的路径。
+
+### 分析 Stage 6-B v2 / Stage 6-C v1：串联正确性健康，6-B 诊断聚合口径修复
+
+已读取：
+
+```text
+logs_nova/stage6-b/v2.log
+logs_nova/stage6-c/v1.log
+```
+
+Stage 6-B v2 结论：
+
+1. 正确性仍健康，block0 与 block1 的 `wm_block_output_vs_py` 没有 nonfinite。
+2. block1 仍比 block0 慢，主要仍在 attention softmax：
+
+```text
+block0:
+  attn_softmax_thread_avg = 416.207 ms
+  attn_core_wall          = 502.550 ms
+  block_total_wall        = 1353.093 ms
+
+block1:
+  attn_softmax_thread_avg = 816.350 ms
+  attn_core_wall          = 983.716 ms
+  block_total_wall        = 1868.600 ms
+```
+
+3. 本轮日志中的负载均衡/exp 分布诊断无效：
+
+```text
+attn_softmax_thread_min = 0
+attn_softmax_thread_max = 0
+attn_masked_slices      = 0
+softmax_exp_arg_diag    sampled=0
+```
+
+这与语义矛盾，因为奇数块理论上应有 `16 * 24 = 384` 个 masked window-head slices。原因是 `run_sme_block_flow_window_major()` 内部用 `accumulate_pipeline()` 聚合每轮 timing，而之前 `accumulate_pipeline()` 没有把 `softmax_thread_min/max`、`masked_slices` 和 `softmax_diag` 从 `PipelineTimings` 传到 `BlockTimings`，导致最终打印值全为默认值。
+
+已修复：
+
+- `run_sme_full_flow()` 现在会把 `run_attention_core_sme()` 返回的诊断字段写入 `PipelineTimings`：
+  - `softmax_thread_min_ms`
+  - `softmax_thread_max_ms`
+  - `masked_slices`
+  - `softmax_diag`
+- `accumulate_pipeline()` 现在会聚合：
+  - `softmax_thread_min_ms`
+  - `softmax_thread_max_ms`
+  - `masked_slices`
+  - `softmax_diag`
+- `scale_pipeline()` 现在会缩放：
+  - `softmax_thread_min_ms`
+  - `softmax_thread_max_ms`
+  - `masked_slices`
+- Stage 6-B banner 明确输出：
+
+```text
+softmax_impl=nomask_fast_path+shifted_last_row_skip_masked_cols; attention_schedule=round_robin
+```
+
+- softmax 诊断采样改成只在采样行进入诊断分支，普通行继续使用无诊断 tight loop。这样避免 v2 中“每个元素都做采样判断”的额外开销污染 softmax 性能。
+
+因此需要重跑 Stage 6-B，建议日志命名为：
+
+```bash
+FUXI_NOVA_LOG_NAME=v3.log scripts/run_stage6b.sh
+```
+
+Stage 6-C v1 结论：
+
+Stage 6-C 串联路径成功。它不读取 PyTorch block1 input，而是直接使用 Nova block0 输出作为 Nova block1 输入。
+
+正确性：
+
+```text
+chain_block0_vs_py:
+  rmse/ref_std = 0.291194%
+  mean_abs     = 0.001351
+  rmse         = 0.004067
+  p99_abs      = 0.017801
+  nonfinite    = 0
+
+chain_block1_vs_py:
+  rmse/ref_std = 0.378509%
+  mean_abs     = 0.002428
+  rmse         = 0.006547
+  p99_abs      = 0.027919
+  nonfinite    = 0
+```
+
+相对于单独 block1 的 `rmse/ref_std≈0.320475%`，串联 block1 上升到 `0.378509%`，有正常的误差累计，但没有明显失控。这与用户此前在 FuxiCpp 中观察到“30 个 Swin block 后相对误差上升 1 到 2 个数量级”的经验一致：两块串联只出现温和误差放大，可以接受。
+
+性能：
+
+```text
+stage6c_block0_nonshifted:
+  attn_total       = 699.449 ms
+  ffn_total        = 642.881 ms
+  block_total_wall = 1376.914 ms
+
+stage6c_block1_shifted_chained:
+  attn_total       = 1229.389 ms
+  ffn_total        = 583.199 ms
+  block_total_wall = 1856.520 ms
+
+stage6c_chain_total_wall = 3233.445 ms
+stage6c_sum_block_wall   = 3233.435 ms
+```
+
+判断：
+
+1. `stage6c_chain_total_wall` 与 `stage6c_sum_block_wall` 几乎完全一致，说明串联 wrapper 本身没有额外开销。
+2. Stage 6-C 可以作为后续 30-block Swin backbone 的直接雏形：数据已经能在 WindowMajor canonical layout 中跨 block 传递。
+3. 下一步如果继续推进生产路径，应优先把 block 串联从 2 blocks 扩展到更多 blocks，并逐步替换 PyTorch dump modulation/AdaLN 来源。
+
+### 实现 Stage 6-B 诊断增强与 Stage 6-C 双块串联 bench
+
+本轮在 Stage 6-B 基础上同步加入两类诊断和一个新的串联测试。
+
+Stage 6-B 调度与诊断增强：
+
+1. `run_attention_core_sme()` 的 task 分配从连续 range 改为 round-robin：
+
+```text
+old:
+  worker i handles contiguous task range
+  odd block last-row masked windows are concentrated in tail workers
+
+new:
+  worker i handles task i, i+threads, i+2*threads, ...
+  masked window-head slices are spread across workers
+```
+
+2. `AttentionTimings` 新增：
+
+```text
+softmax_thread_min_ms
+softmax_thread_max_ms
+masked_slices
+softmax_diag
+```
+
+3. 日志新增：
+
+```text
+attn_softmax_thread_min
+attn_softmax_thread_max
+attn_softmax_thread_imbalance
+attn_masked_slices
+softmax_exp_arg_diag sampled/min/max/lt-20/lt-40/lt-80/lt-100/lt-700/masked_skipped
+```
+
+4. `softmax_exp_arg_diag` 采用采样统计，默认每 16 行、每 16 列采一个点，避免把诊断本身变成新的主要开销。
+
+Stage 6-C 新增：
+
+```text
+PyTorch block0 input dump
+  -> offline TokenMajor -> WindowMajor adapter
+Nova WindowMajor block0
+  -> Nova WindowMajor block1
+  -> compare block0 output vs PyTorch block0 output
+  -> compare block1 output vs PyTorch block1 output
+```
+
+关键语义：
+
+- Stage 6-C 不读取 PyTorch block1 input 作为热路径输入。
+- block1 的输入直接来自 Nova block0 的 bf16 输出。
+- 这用于验证相邻 block 串联时，bf16/SME 数值误差是否会明显放大，并给 30-block backbone 的 production-like wall time 做更可靠估计。
+
+新增命令：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6b.sh
+scripts/run_stage6c.sh
+```
+
+Stage 6-C 等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6c dump/stage5_block/py_ref/latest . 3 1 36 64 scalar
+```
+
+预期读取方式：
+
+- Stage 6-B 重点看 block1 的 `attn_softmax_thread_avg` 是否下降，以及 `attn_softmax_thread_imbalance` 是否接近 1。
+- 如果 round-robin 后 block1 softmax 仍显著慢于 block0，说明主要原因不是 tail worker 不均衡，而更可能是 logits 分布或 scalar exp 路径。
+- Stage 6-C 重点看：
+  - `chain_block0_vs_py`
+  - `chain_block1_vs_py`
+  - `stage6c_chain_total_wall`
+  - block0/block1 各自 attention 与 FFN 分项。
+
+本地验证：
+
+```text
+c++ -std=c++17 ... -DFUXI_NOVA_ENABLE_SME=1 -fsyntax-only fuxi_nova/bench/sme_attention_full_flow_bench.cpp
+cmake --build fuxi_nova/build-stage5-local --target block_dump_flow_bench -j 8
+bash -n fuxi_nova/scripts/run_stage6a.sh fuxi_nova/scripts/run_stage6b.sh fuxi_nova/scripts/run_stage6c.sh
+FUXI_NOVA_SKIP_BUILD=1 FUXI_NOVA_BUILD_DIR=build-stage5-local FUXI_NOVA_BLOCKS=1 \
+  FUXI_NOVA_LOG_DIR=/private/tmp/fuxi_nova_stage6b_test \
+  FUXI_NOVA_LOG_NAME=smoke3.log \
+  fuxi_nova/scripts/run_stage6b.sh
+FUXI_NOVA_SKIP_BUILD=1 FUXI_NOVA_BUILD_DIR=build-stage5-local \
+  FUXI_NOVA_LOG_DIR=/private/tmp/fuxi_nova_stage6c_test \
+  FUXI_NOVA_LOG_NAME=smoke.log \
+  fuxi_nova/scripts/run_stage6c.sh
+git -C fuxi_nova diff --check
+```
+
+验证结果：
+
+- C++ 语法检查通过。
+- 本地非 SME `block_dump_flow_bench` 编译通过。
+- Stage 6-B 和 Stage 6-C smoke 都能正确打印新 banner，并在 `SME=OFF` 下加载大 dump 前提前退出。
+- shell 语法检查与 `diff --check` 通过。
+
+### 分析 Stage 6-B v1：跳过 masked softmax 有效但不是主瓶颈，QK/PV 中跳过 mask 的收益上限有限
+
+已读取 `logs_nova/stage6-b/v1.log`，并与 `logs_nova/stage6-a/v1.log` 对比。
+
+Stage 6-B 正确性仍健康：
+
+```text
+block0:
+  wm_block_output_vs_py rmse/ref_std = 0.291194%
+  nonfinite = 0
+
+block1:
+  wm_block_output_vs_py rmse/ref_std = 0.320475%
+  nonfinite = 0
+```
+
+Stage 6-B 相比 Stage 6-A：
+
+```text
+block0:
+  attn_softmax_thread_avg 420.254 -> 435.204 ms
+  attn_core_wall          514.264 -> 527.642 ms
+  block_total_wall       1387.840 -> 1385.533 ms
+
+block1:
+  attn_softmax_thread_avg 756.143 -> 682.188 ms
+  attn_core_wall          871.275 -> 813.758 ms
+  attn_total             1062.373 -> 1008.778 ms
+  block_total_wall       1793.480 -> 1692.479 ms
+```
+
+判断：
+
+1. Stage 6-B 的 structural mask softmax 有效果：block1 softmax 降低约 `74ms`，attention core 降低约 `58ms`，block 总时间降低约 `101ms`。
+2. 但提升没有把 block1 拉近 block0。Stage 6-B 中 block1 的 `attn_softmax_thread_avg=682ms`，仍比 block0 的 `435ms` 高约 `247ms`。
+3. 这说明 `exp(-100)` / dense mask 读写只是部分问题。剩余差异更可能来自：
+   - block1 经过前一块输出后 logits 分布更宽，softmax 内自然产生更多很小的 `exp(x-row_max)`，仍可能触发较慢的 exp/subnormal 路径；
+   - `run_attention_core_sme()` 按连续 task range 静态分配，最后一行 masked windows 位于最后 384 个 window-head task，可能集中到最后几个 worker；
+   - 当前 softmax 仍是 `std::exp(double)` + 标量 bf16 转换，整体本来就是 attention core 的主瓶颈。
+
+关于“能否在矩阵乘中不计算被 mask 掉的 S/P 值”：
+
+1. 如果只是在当前 dense SME GEMM micro-kernel 内对单个输出元素加 predicate，基本不值得。当前 `gemm_4za_packed(640,640,64)` 会按固定 tile 计算完整 dense S；对局部元素做谓词通常不能减少 `svmopa` 外积指令数量，只会增加边界判断、predicate 构造和 store 复杂度。
+2. 但从 mask 结构上看，被 mask 的元素不是随机稀疏，而是两个大矩形：
+
+```text
+upper rows 0..324  mask cols 325..624
+lower rows 325..624 mask cols 0..324
+```
+
+因此理论上存在 tile/block 级跳过的空间：把最后一行 masked windows 拆成两个独立 attention group，分别计算 `325x325` 与 `300x300` 的 QK/PV，跨组块直接为 0。
+3. 这个 block-sparse/分组 attention 的工程代价较高，因为 `325/300` 都不是当前 SME kernel 友好的对齐尺寸，需要额外 padding、tail 或专门 kernel；而且 masked windows 只占 `16/128 = 12.5%`。
+4. 即使最后一行 windows 内能完美跳过约一半 QK/PV，摊到整个 block 的 QK/PV 计算也只有约 `6.25%` 的理论节省。考虑 padding 和当前真正瓶颈在 scalar softmax，总体收益大概率有限。
+
+后续建议：
+
+1. 不建议立刻在 dense SME GEMM 内做元素级 predicate mask。它复杂度高，收益不稳，论文叙述也容易变成底层细节而非主线优化。
+2. 如果要研究“计算阶段跳过 mask”，更合理的实验是单独做一个 `masked_last_row_grouped_attention` microbench：只对最后一行 windows 使用两组 dense attention，对比当前 dense masked attention。它能回答 block-sparse 思路的收益上限，但不应阻塞全模型投产。
+3. 短期更值得做的是 softmax 诊断与调度诊断：
+   - 统计 block0/block1 的 exp argument 分布，例如 `< -80`、`< -100`、`< -700` 的比例。
+   - 打印 attention worker 的 per-thread softmax time，确认是否存在最后几个 worker 明显更慢。
+   - 若存在调度不均，改 `run_attention_core_sme()` 的 task 分配为 round-robin 或按 window/head 交错。
+
+### 实现 Stage 6-B：固定结构 masked softmax 跳过被 mask 元素
+
+根据 Stage 6-A v1 的分析，奇数块主要慢在 masked softmax。Stage 6-B 在不改变 dump、权重、WindowMajor block 数据流和 HBM/Fast-SiLU 设置的前提下，只替换 softmax mask 实现。
+
+原 Stage 6-A masked softmax：
+
+```text
+for every row, col:
+  value = exp(logit * scale + dense_mask[row,col] - row_max)
+```
+
+问题是被 mask 的元素加 `-100` 后仍会计算 `exp(-100)`、写 `float scratch`、参与后续读写和 bf16 转换，容易产生 FP32 subnormal 中间值。
+
+Stage 6-B 新实现：
+
+```text
+softmax_valid_bf16_nomask()
+  无 mask 路径，不读 mask，不保留 mask 分支。
+
+softmax_valid_bf16_shifted_last_row_mask()
+  利用 shifted odd block mask 的固定结构：
+    local row 0..12  只 attend local col row 0..12
+    local row 13..24 只 attend local col row 13..24
+  被 mask 的 columns 直接写 bf16 zero，不计算 exp(-100)。
+```
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `softmax_valid_bf16_nomask()`。
+  - 新增 `softmax_valid_bf16_shifted_last_row_mask()`。
+  - `softmax_valid_bf16()` 变成 dispatch：`mask == nullptr` 走无 mask 专用路径，否则走 shifted-last-row 专用路径。
+  - 新增 `stage6b` mode alias，banner 输出 `softmax_impl=nomask_fast_path+shifted_last_row_skip_masked_cols`。
+- `scripts/run_stage6a.sh`：
+  - 新增 `FUXI_NOVA_MODE` 和 `FUXI_NOVA_RUN_LABEL` 覆盖项。
+- `scripts/run_stage6b.sh`：
+  - 新增 Stage 6-B 默认运行脚本，默认使用 `stage6b` mode，日志写入 `../logs_nova/stage6-b/v1.log`。
+
+推荐目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6b.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6b dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6b dump/stage5_block/py_ref/latest . 1 3 1 36 64 scalar
+```
+
+预期观察：
+
+1. `wm_block_output_vs_py` 应与 Stage 6-A 基本一致，因为 `exp(-100)` 在 bf16 概率输出下等价于 0 或极小值。
+2. block1 的 `attn_softmax_thread_avg` 应明显下降。如果仍显著慢于 block0，下一步应检查 `run_attention_core_sme()` 的静态连续 task 分配，因为最后一行 masked windows 会集中在最后几个 worker 上。
+3. 该实现思路可迁移到后续 Flash Attention：不要物化 dense mask，也不要对 masked tile 做 exp，而是在 tile/column range 层面直接跳过。
+
+本地验证：
+
+```text
+c++ -std=c++17 ... -DFUXI_NOVA_ENABLE_SME=1 -fsyntax-only fuxi_nova/bench/sme_attention_full_flow_bench.cpp
+cmake --build fuxi_nova/build-stage5-local --target block_dump_flow_bench -j 8
+bash -n fuxi_nova/scripts/run_stage6a.sh fuxi_nova/scripts/run_stage6b.sh
+FUXI_NOVA_SKIP_BUILD=1 FUXI_NOVA_BUILD_DIR=build-stage5-local FUXI_NOVA_BLOCKS=1 \
+  FUXI_NOVA_LOG_DIR=/private/tmp/fuxi_nova_stage6b_test \
+  FUXI_NOVA_LOG_NAME=smoke.log \
+  fuxi_nova/scripts/run_stage6b.sh
+git -C fuxi_nova diff --check
+```
+
+验证结果：
+
+- C++ 语法检查通过。
+- 本地非 SME `block_dump_flow_bench` 编译通过。
+- Stage 6-B smoke 能正确打印 `Stage6-B` banner，并在 `SME=OFF` 下加载大 dump 前提前退出。
+- shell 语法检查与 `diff --check` 通过。
+
+### 分析 Stage 6-A v1：WindowMajor 正确性通过，奇数块瓶颈集中在 masked softmax
+
+已读取 `logs_nova/stage6-a/v1.log`。Stage 6-A 的正确性与 Stage 5-A 完全一致，说明 WindowMajor canonical block path 的语义成立：
+
+```text
+block0:
+  wm_block_output_vs_py rmse/ref_std = 0.291194%
+  nonfinite = 0
+
+block1:
+  wm_block_output_vs_py rmse/ref_std = 0.313574%
+  nonfinite = 0
+```
+
+性能与 Stage 5-A 基本同一量级，但 Stage 6-A 口径更接近生产路径：PyTorch dump 的 TokenMajor/WindowMajor 适配只离线打印，不计入 `block_total_wall`。
+
+Stage 6-A v1 关键分项：
+
+```text
+wm_block0_nonshifted:
+  attn_core_wall          514.264 ms
+  attn_softmax_thread_avg 420.254 ms
+  attn_total              697.430 ms
+  block_total_wall       1387.840 ms
+
+wm_block1_shifted:
+  wm_shift_permutation      4.719 ms
+  attn_core_wall          871.275 ms
+  attn_softmax_thread_avg 756.143 ms
+  attn_total             1062.373 ms
+  wm_unshift_permutation    4.336 ms
+  block_total_wall       1793.480 ms
+```
+
+判断：
+
+1. 奇数块比偶数块慢主要不是 WindowMajor shift/unshift。两次 permutation 合计约 `9.1ms`，不足以解释约 `405.6ms` 的 block 差异。
+2. 主要差异集中在 attention core，尤其是 `attn_softmax_thread_avg`：block1 比 block0 多约 `335.9ms`。
+3. 当前 mask 确实包含在 softmax 内。代码路径是 `softmax_valid_bf16(logits, mask, probs, scratch)`，对 masked window 逐元素执行：
+
+```text
+row_max = max(logit * scale + mask)
+value   = exp(logit * scale + mask - row_max)
+scratch[col] = float(value)
+dst[col] = bf16(scratch[col] / row_sum)
+```
+
+4. 当前实现没有跳过被 mask 的元素，而是给它们加 `-100.0f` 后照常计算 `exp()`、写 scratch、参与归一化循环和 bf16 转换。
+5. 奇数块只有最后一行 latitude windows 需要 mask：`16 / 128 = 12.5%` window，`384 / 3072 = 12.5%` window-head slices。每个 masked slice 的有效 mask 非零项为 `195000 / 390625 ≈ 49.9%`。理论上，如果 mask 只是一次额外加法和读 mask，不应让全 block softmax 从 `420ms` 增长到 `756ms`。
+6. 更可能的放大因素是 `-100` mask 产生大量极小概率：`exp(-100) ≈ 3.7e-44`，写入 `float scratch` 后属于 FP32 subnormal 范围。masked slice 中约一半元素会走这种路径，随后还会被读出、转 double、归一化、再转 bf16。目标机如果没有对 FP32 subnormal 做高效 flush-to-zero，这部分开销会非常大。
+
+后续优化方向：
+
+1. 把 softmax 拆成 `nomask` 和 `shifted_last_row_mask` 两个专门实现，避免在无 mask 路径内保留 mask 分支。
+2. 对 `shifted_last_row_mask` 不再使用通用 mask 矩阵，而是利用已知结构：local latitude token 按 `0..324` 和 `325..624` 分成两组，row 只对同组 col 做 max/sum/exp，跨组 col 直接写 `0`。
+3. 这等价于把 mask 当成 `-inf`。在当前 bf16 输出下，与 `-100` 的差异应为 0 或极小，因为 `exp(-100)` 低于 bf16 可表达范围，最终概率会被舍入为 0。
+4. 下一步建议先做 Stage 6-B：specialized masked softmax。目标是让 block1 的 `attn_softmax_thread_avg` 接近 block0，至少消除大部分 `+335ms` 差异。
+
 ## 2026-05-17
+
+### 实现 Stage 6-A：WindowMajor canonical SwinBlock bench
+
+在 Stage 5-A 完整 `SwinBlock.forward` 对拍通过后，新增 Stage 6-A，用于把 block 热路径从 PyTorch 对拍边界的 TokenMajor 调整为 Nova 生产路径更合理的 WindowMajor canonical layout。
+
+Stage 6-A 数据流：
+
+```text
+PyTorch TokenMajor block_input dump
+  -> offline TokenMajor -> WindowMajor adapter, not counted
+WindowMajor block_input [128,625,1536]
+  -> RMSNorm/scale1
+  -> optional WindowMajor shift, odd blocks only
+  -> SME Attention + Wo
+  -> optional WindowMajor unshift, odd blocks only
+  -> gate1 residual
+  -> RMSNorm/scale2
+  -> SME FFN
+  -> gate2 residual
+  -> WindowMajor block_output
+  -> compare PyTorch block_output converted to WindowMajor
+```
+
+关键决策：
+
+1. 继续复用 Stage 5-A 的 PyTorch dump 和权重，不重新定义 dump 资产。
+2. `TokenMajor -> WindowMajor` 只在加载 dump 后离线执行，日志输出 `offline_token_to_window_input_bf16/input_f32/ref_f32`，不计入 `block_total_wall`。
+3. 偶数块热路径不再包含 TokenMajor/WindowMajor 往返。
+4. 奇数块 shift 不经过 TokenMajor，而是直接在 WindowMajor 内做 permutation：
+   - pre-attention gather 等价于 PyTorch `torch.roll(x, shifts=(-12,-12))` 后 window partition。
+   - post-attention scatter 等价于 PyTorch reverse roll `torch.roll(..., shifts=(12,12))`。
+5. HBM 和 Fast-SiLU 继续关闭。Stage 6-A 先回答 canonical layout 对 block 热路径口径的影响，不把 memory-tier policy 和 elementwise 近似混进同一个实验。
+
+代码变更：
+
+- `bench/sme_attention_full_flow_bench.cpp` 新增 `window_block` / `wm_block` / `stage6a` mode。
+- 新增 `run_token_major_to_window_major_adapter<T>()`，用于 dump 输入和 reference 输出的离线 layout 适配。
+- 新增 `run_window_major_to_shifted_window_major()` 和 `run_shifted_window_major_to_window_major()`，用于奇数块的 WindowMajor shift/unshift。
+- 新增 `run_sme_block_flow_window_major()`，复用已有 SME Attention+Wo 与 SME FFN 路径，但 block 内保持 WindowMajor。
+- 新增 `print_window_major_block_variant()`，单独打印 `wm_shift_permutation`、`wm_unshift_permutation`、Attention、FFN 和 residual 分项。
+- 新增 `scripts/run_stage6a.sh`，默认编译 `block_dump_flow_bench`，依次运行 block0/block1，并将日志写到 `../logs_nova/stage6-a/v1.log`。
+
+推荐目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6a.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  window_block dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  window_block dump/stage5_block/py_ref/latest . 1 3 1 36 64 scalar
+```
+
+本地验证：
+
+```text
+c++ -std=c++17 ... -fsyntax-only fuxi_nova/bench/sme_attention_full_flow_bench.cpp
+cmake --build fuxi_nova/build-stage5-local --target block_dump_flow_bench -j 8
+./fuxi_nova/build-stage5-local/block_dump_flow_bench window_block dump/missing . 0 1 0 1 64 scalar
+./fuxi_nova/build-stage5-local/block_dump_flow_bench window_block dump/missing . 1 1 0 1 64 scalar
+bash -n fuxi_nova/scripts/run_stage6a.sh
+git -C fuxi_nova diff --check
+```
+
+验证结果：
+
+- C++ 语法检查通过。
+- 本地非 SME `block_dump_flow_bench` 编译通过。
+- block0/block1 的 Stage 6-A mode 在 `SME=OFF` 本地构建下能正确打印 banner，并在加载大 dump 前提前退出。
+- 新增运行脚本 shell 语法检查通过。
 
 ### 新增 Nova 目标机编译脚本
 

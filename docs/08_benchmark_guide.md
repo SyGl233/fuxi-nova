@@ -58,7 +58,7 @@ FUXI_NOVA_USE_MPI_CXX=1 scripts/compile.sh
 
 ## 总览
 
-当前 `bench/` 下有 10 个可执行 benchmark：
+当前 `bench/` 下有 11 个可执行 benchmark：
 
 ```text
 memory_bandwidth_bench          # 纯内存/NUMA/HBM 诊断
@@ -69,7 +69,8 @@ qkv_projection_flow_bench       # Stage 3.4-B: Hidden -> fused QKV -> attention-
 sme_attention_full_flow_bench   # Stage 3.5-A: SME QKV -> RoPE/pack -> QK/softmax/PV attention core
 attention_dump_flow_bench       # Stage 3.6-A: production dump Attention+Wo 对拍
 ffn_dump_flow_bench             # Stage 4-A: production dump SwiGLU FFN 对拍
-block_dump_flow_bench           # Stage 5-A: production dump SwinBlock 对拍
+block_dump_flow_bench           # Stage 5-A/6-A/7-A: production dump SwinBlock/30-block chain 对拍
+adaln_flow_bench                # Stage 8-A/8-C1: AdaLN modulation 与 final AdaLN residual
 qkv_projection_layout_isolation_bench # Stage 3.4-B 诊断：同源码但隔离 KBLAS/SME/OpenMP 链接
 ```
 
@@ -1287,7 +1288,622 @@ post = scalar|sve
 - C++ bench 不从 PyTorch dump 读取 `freqs_cos/freqs_sin`，而是按 Nova 常量生成；之前 Stage 3.6 已验证 C++ 频率和 PyTorch dump 对齐。
 - modulation 的 `scale1/gate1/scale2/gate2` 直接从 PyTorch dump 读取，当前先避免把 AdaLN 也纳入误差来源。后续 full block 稳定后，再把 AdaLN 权重和 embed 接进 C++。
 
+### 7. Stage 6-A WindowMajor canonical SwinBlock bench
+
+Stage 6-A 继续使用 Stage 5-A 的 PyTorch block dump 和真实权重，但把 bench 边界改成更接近 Nova 生产路径的 WindowMajor canonical layout：
+
+```text
+PyTorch TokenMajor dump
+  -> offline adapter, not counted
+WindowMajor block_input [128,625,1536]
+  -> RMSNorm(norm1) * (1 + scale1)
+  -> optional WindowMajor cyclic shift, odd blocks only
+  -> SME QKV/RoPE/Attention/Wo
+  -> optional WindowMajor unshift, odd blocks only
+  -> x + gate1 * attention
+  -> RMSNorm(norm2) * (1 + scale2)
+  -> SME SwiGLU_FFN
+  -> x + gate2 * ffn
+  -> WindowMajor block_output
+  -> compare PyTorch block_output converted to WindowMajor
+```
+
+设计目的：
+
+- Stage 5-A 是 correctness bench，输入/输出边界对齐 PyTorch 的 TokenMajor `[80000,1536]`。
+- Stage 6-A 是 production-layout bench，热路径不再包含偶数块的 TokenMajor/WindowMajor 往返。
+- 奇数块仍需 shift 语义，但实现为 WindowMajor 内部的 `wm_shift_permutation` 和 `wm_unshift_permutation`，不经过 TokenMajor 中间态。
+- PyTorch dump 输入和参考输出的 `TokenMajor -> WindowMajor` 转换只在加载后离线执行，日志中以 `offline_token_to_window_*` 打印，不计入 `block_total_wall`。
+
+目标机推荐运行脚本：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6a.sh
+```
+
+脚本默认行为：
+
+```text
+build dir = build-stage5-block
+target    = block_dump_flow_bench
+mode      = window_block
+dump root = dump/stage5_block/py_ref/latest
+blocks    = 0 1
+repeat    = 3
+warmup    = 1
+threads   = 36
+m_block   = 64
+post      = scalar
+binding   = numactl --physcpubind=0-35 --localalloc
+log       = ../logs_nova/stage6-a/v1.log
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  window_block dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  window_block dump/stage5_block/py_ref/latest . 1 3 1 36 64 scalar
+```
+
+参数：
+
+```text
+block_dump_flow_bench window_block \
+  [dump_root] [weight_root] [block] [repeat] [warmup] [threads] [m_block] [post]
+
+alias: wm_block, stage6a
+post = scalar|sve
+```
+
+运行脚本可用环境变量覆盖：
+
+```bash
+FUXI_NOVA_REPEAT=5 \
+FUXI_NOVA_BLOCKS="0" \
+FUXI_NOVA_LOG_NAME=block0.log \
+scripts/run_stage6a.sh
+```
+
+解释：
+
+- `wm_shift_permutation` 对齐 PyTorch 奇数块的 `torch.roll(x, shifts=(-12,-12))` 后再 window partition 的结果。
+- `wm_unshift_permutation` 对齐 attention 后的 reverse roll，即 `torch.roll(..., shifts=(12,12))`。
+- 奇数块 attention mask 仍只作用于最后一行 latitude windows；longitude 方向自然回绕。
+- Stage 6-A 仍不启用 HBM 和 Fast-SiLU，避免把 canonical layout 判断与 memory-tier/elementwise ablation 混在一起。
+
+### 8. Stage 6-B specialized masked softmax bench
+
+Stage 6-B 使用与 Stage 6-A 相同的 WindowMajor block 路径、dump、权重和参数，只替换 shifted odd block 的 masked softmax 实现。
+
+Stage 6-A 的 masked softmax 是通用 additive mask：
+
+```text
+softmax(logit * scale + dense_mask)
+```
+
+其中被 mask 的位置加 `-100` 后仍然会执行 `exp()`。Stage 6-B 改成固定结构 mask：
+
+```text
+odd block last latitude window row:
+  local row 0..12  只 attend local col row 0..12
+  local row 13..24 只 attend local col row 13..24
+  masked columns 直接写 0，不计算 exp(-100)
+```
+
+目标：
+
+- 避免 `exp(-100)` 产生大量 FP32 subnormal 中间值。
+- 避免 dense mask 读和 per-element mask branch。
+- 把 attention core task 从连续 range 改为 round-robin 分配，避免最后一行 masked windows 集中到尾部 worker。
+- 为后续 Flash Attention 的“直接跳过 masked column/block”路径做前置验证。
+
+目标机推荐运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6b.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6b dump/stage5_block/py_ref/latest . 0 3 1 36 64 scalar
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6b dump/stage5_block/py_ref/latest . 1 3 1 36 64 scalar
+```
+
+默认日志：
+
+```text
+../logs_nova/stage6-b/v1.log
+```
+
+解释：
+
+- 正确性仍看 `wm_block_output_vs_py`，预期与 Stage 6-A 基本一致。
+- 性能重点比较 block1 的 `attn_softmax_thread_avg`、`attn_core_wall` 和 `block_total_wall`。
+- 新增诊断字段：
+  - `attn_softmax_thread_min/max/imbalance`：用于判断 worker softmax 是否尾部不均衡。
+  - `attn_masked_slices`：当前 block 中实际走 masked softmax 的 window-head slice 数。
+  - `softmax_exp_arg_diag`：采样统计 `exp(x-row_max)` 的 argument 分布，包括 `<-20/<-40/<-80/<-100/<-700` 的比例。
+- 如果 block1 的 softmax 仍明显慢于 block0，且 worker imbalance 不高，说明问题更可能来自 logits 分布或 scalar exp 本身，而不是简单调度不均。
+
+### 9. Stage 6-C two-block chained WindowMajor bench
+
+Stage 6-C 把 block0 和 block1 串起来运行：
+
+```text
+PyTorch block0 input dump
+  -> offline TokenMajor -> WindowMajor adapter, not counted
+Nova WindowMajor block0
+  -> Nova WindowMajor block1
+  -> compare block0 output vs PyTorch block0 output converted to WindowMajor
+  -> compare block1 output vs PyTorch block1 output converted to WindowMajor
+```
+
+设计目的：
+
+- 验证 Nova block0 的输出能直接作为 Nova block1 的输入，不再依赖 PyTorch block1 input dump。
+- 观察单块 bf16/SME 数值误差在相邻 block 间是否明显放大。
+- 统计两个 block 串联后的 production-like wall time，作为后续 30-block backbone 的估算基础。
+
+目标机推荐运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage6c.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage6c dump/stage5_block/py_ref/latest . 3 1 36 64 scalar
+```
+
+参数：
+
+```text
+block_dump_flow_bench stage6c \
+  [dump_root] [weight_root] [repeat] [warmup] [threads] [m_block] [post]
+
+post = scalar|sve
+```
+
+默认日志：
+
+```text
+../logs_nova/stage6-c/v1.log
+```
+
+解释：
+
+- Stage 6-C 只从 PyTorch 读取 block0 input、block0 output reference、block1 output reference 和两个 block 的 modulation。
+- block1 的 hot input 是 Nova block0 output，不是 PyTorch block1 input dump。
+- 输出中 `stage6c_chain_total_wall` 是 block0+block1 串联的平均 wall time；`stage6c_sum_block_wall` 是两个单 block timing 的加和，二者差值反映串联 wrapper 的额外开销。
+- 正确性重点看 `chain_block0_vs_py` 和 `chain_block1_vs_py`。如果 `chain_block1_vs_py` 明显劣化，说明误差跨 block 放大，需要补中间诊断。
+
+### 10. Stage 7-A 30-block WindowMajor chain bench
+
+Stage 7-A 把 Stage 6-C 的两块串联扩展成完整 30 个 Swin block 的 WindowMajor 链式执行。Stage 7-A2 是同语义的 production-style 口径：hidden 只保留两个 ping-pong buffer，不保存 30 份 block output history。
+
+```text
+PyTorch block0 input dump
+  -> offline TokenMajor -> WindowMajor adapter, not counted
+Nova WindowMajor block0
+  -> Nova WindowMajor block1
+  -> ...
+  -> Nova WindowMajor block29
+  -> compare every Nova block output with PyTorch blockXX output converted to WindowMajor
+```
+
+设计目的：
+
+- 验证 Nova bf16/SME block 输出能连续传递 30 层，不依赖 PyTorch 中间 block input。
+- 输出每一层的误差统计，用于画 `block index -> rmse/ref_std` 或 `p99_abs` 的误差增长曲线。
+- 只对 block0、block1、block29 输出完整 profiling；中间 block 只输出 compact wall time 和误差，避免日志过长。
+- 继续使用 PyTorch dump 的 modulation，暂不把 AdaLN/embed 纳入误差来源。
+- 不启用 HBM；HBM 后续作为 full backbone ablation 开关接入。
+- Stage 7-A2 支持 `check` 和 `perf`。`check` 会每个 block 跑完立即读取对应 PyTorch reference、对拍并释放 reference；`perf` 完全跳过 reference I/O，只输出热路径性能。
+
+本地生成 PyTorch dump：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage7_a/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage7_a/py_ref/latest \
+FUXI_NOVA_DUMP=block \
+python3 main.py
+```
+
+`FUXI_NOVA_DUMP=block` 会导出 30 个 block 的边界 dump。bench 需要至少包含：
+
+```text
+rank000/*_block00_block_input_f32_BlockTokenMajor_80000x1536.bin
+rank000/*_blockXX_block_modulation_f32_BlockModulation_4x1536.bin
+rank000/*_blockXX_block_output_f32_BlockTokenMajor_80000x1536.bin
+```
+
+导出 30 层 attention、FFN 和 norm 权重：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 \
+  --include attn ffn block \
+  --dtype both
+```
+
+上传到目标机：
+
+```bash
+cd ../fuxi_nova
+tools/upload_stage7_a_assets.sh
+```
+
+目标机推荐运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage7a.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage7a2 dump/stage7_a/py_ref/latest . 1 0 36 64 scalar check
+```
+
+参数：
+
+```text
+block_dump_flow_bench stage7a|stage7a2 \
+  [dump_root] [weight_root] [repeat] [warmup] [threads] [m_block] [post] [check]
+
+post = scalar|sve
+check = check|perf
+```
+
+运行脚本默认行为：
+
+```text
+build dir = build-stage5-block
+target    = block_dump_flow_bench
+mode      = stage7a2
+dump root = dump/stage7_a/py_ref/latest
+repeat    = 1
+warmup    = 0
+threads   = 36
+m_block   = 64
+post      = scalar
+check     = check
+binding   = numactl --physcpubind=0-35 --localalloc
+log       = ../logs_nova/stage7-a/v1.log
+```
+
+如果只测 production hot path，不做 reference I/O：
+
+```bash
+FUXI_NOVA_CHECK=perf FUXI_NOVA_LOG_NAME=perf.log scripts/run_stage7a.sh
+```
+
+输出重点：
+
+```text
+stage7a_block00_nonshifted      block0 完整 profiling
+stage7a_block01_shifted         block1 完整 profiling
+stage7a_block29_shifted         block29 完整 profiling
+stage7a_block_summary block=XX  每个 block 的 compact wall/attn/ffn/softmax/error
+stage7a_30block_chain_wall      30-block 链式平均 wall time
+stage7a_sum_block_wall          30 个 block wall time 加和
+stage7a_even/odd_avg_*          偶数/奇数 block 平均性能
+stage7a_slowest/fastest_block   最慢/最快 block
+stage7a_block00/01/29_vs_py     关键 block 详细正确性
+```
+
+解释：
+
+- `stage7a_block_summary` 是画误差增长曲线的主数据源。建议优先看 `rmse/ref_std`、`mean_abs`、`p99_abs`、`nonfinite`，不要只看近零 reference 会放大的 `max_rel`。
+- 奇数 block 会执行 WindowMajor shift/unshift 和 shifted-last-row mask；偶数 block 不 shift、不加 mask。
+- `stage7a_30block_chain_wall` 是外层链式执行 wall time；`stage7a_sum_block_wall` 是内部每个 block timing 加和，二者差值反映 wrapper 开销和计时粒度误差。
+- Stage 7-A 会加载并 pack 30 个 block 的权重。`static_30block_weight_pack_b_2way` 是离线/static 成本，不计入 hot path。
+- 当前实现为方便 per-block correctness，会保存 30 个 block 输出。单个 `[80000,1536] bf16` hidden 约 `234MiB`，30 个输出约 `7GiB`；目标机 1p DDR 应可容纳，但如果后续加 HBM 或更多中间缓存，需要改成流式比较。
+- Stage 7-A2 不保存 30 份输出，热路径只保留两个 `[80000,1536] bf16` hidden ping-pong buffer，约 `469MiB`。这是后续生产 `src/` 实现应采用的口径。
+- `stage7a_block_summary` 还会输出 compact softmax diagnostics，例如 `softmax_imbalance`、`softmax_arg_min/max`、`softmax_lt20/40/80/100/700_pct`，用于解释不同 block 的 softmax 时间波动。
+
 ## 当前带宽结论对后续优化的影响
+
+### 11. Stage 8-A AdaLN modulation generation bench
+
+Stage 8-A 把此前由 PyTorch dump 直接提供的 block modulation，替换成 Nova 自己从 `embed` 和每层 `adaln.1` 权重生成：
+
+```text
+PyTorch forward_input dump embed [1,1536]
+  -> Nova SiLU(embed)
+  -> for block0..block29:
+       Linear(1536 -> 6144)
+       output rows = scale1, gate1, scale2, gate2
+  -> compare each block modulation against PyTorch dump
+```
+
+设计目的：
+
+- 移除 Stage 7-A/7-A2 对 PyTorch per-block modulation dump 的生产依赖。
+- 验证 `decoder.layers.X.adaln.1.weight/bias` 的导出格式、权重方向和 SiLU 语义。
+- 先不引入 SME。AdaLN 只有每层一次 `[1,1536] x [1536,6144]`，总计算量远小于 30-block attention/FFN 主体；本阶段重点是正确性和数据流闭环。
+- Nova 会把 `SiLU(embed)` 计算一次并复用给 30 个 block。PyTorch 每个 block 的 `nn.Sequential(SiLU, Linear)` 语义等价，因为所有 block 共享同一个 `embed` 输入，但不共享 Linear 权重。
+
+本地生成 PyTorch dump：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage8_a/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage8_a/py_ref/latest \
+FUXI_NOVA_DUMP=embed,adaln \
+python3 main.py
+```
+
+bench 需要至少包含：
+
+```text
+rank000/020_embed_f32_Embed_1x1536.bin
+rank000/*_blockXX_block_modulation_f32_BlockModulation_4x1536.bin
+```
+
+导出 30 层 AdaLN 权重：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 \
+  --include block \
+  --dtype both
+```
+
+说明：
+
+- `--include block` 现在导出 `norm1/norm2`，也导出每层 `adaln.1.weight`、`adaln.1.weight.transposed` 和 `adaln.1.bias`。
+- Stage 8-A 使用原始方向 `adaln_1_weight.bin`，即 PyTorch Linear 权重 `[6144,1536]`。
+- `.transposed` 预留给后续 SME/统一 GEMM 路径，不是当前 portable bench 的热路径输入。
+
+上传到目标机：
+
+```bash
+cd ../fuxi_nova
+tools/upload_stage8_a_assets.sh
+```
+
+目标机推荐运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8a.sh
+```
+
+等价手动命令：
+
+```bash
+FUXI_NOVA_ENABLE_SME=OFF scripts/compile.sh adaln_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage8-adaln/adaln_flow_bench \
+  stage8a dump/stage8_a/py_ref/latest . 20 3 36 check
+```
+
+参数：
+
+```text
+adaln_flow_bench stage8a \
+  [dump_root] [weight_root] [repeat] [warmup] [threads] [check]
+
+check = check|perf
+```
+
+输出重点：
+
+```text
+stage8a_adaln_all_blocks       30 层 AdaLN modulation 平均 wall time
+stage8a_silu_embed_once        单次 SiLU(embed) 时间
+stage8a_adaln_linear_30blocks  30 个 Linear 的时间
+stage8a_adaln_GFLOP/s          只按 Linear 计算的吞吐
+stage8a_block_summary          每层 modulation vs PyTorch 的 compact correctness
+stage8a_worst_bf16_vs_py       bf16 权重路径最差层详细误差
+stage8a_worst_f32_vs_py        如果 weights_f32 存在，f32 权重路径最差层详细误差
+```
+
+解释：
+
+- 如果 `f32_rmse/ref_std` 接近 0，而 `bf16_rmse/ref_std` 有小幅误差，说明权重方向和 SiLU 语义正确，差异主要来自 bf16 权重量化。
+- 如果 f32 路径也明显错误，优先检查 checkpoint key、权重方向、bias 是否导出，以及 dump 的 `embed` 是否来自同一次 Python forward。
+- Stage 8-A 成功后，Stage 7-A2 可以改为运行前加载 AdaLN 权重并在 C++ 内生成 `modulation[30]`，从而不再读取 `blockXX_block_modulation` dump。
+
+### 12. Stage 8-B 30-block chain with Nova AdaLN modulation
+
+Stage 8-B 复用 Stage 7-A2 的 30-block WindowMajor ping-pong hidden 链路，但把每层 modulation 的来源从 PyTorch dump 改为 Nova 端生成：
+
+```text
+PyTorch dump:
+  block0 input
+  blockXX output reference
+  embed
+  blockXX modulation reference only for diagnostics
+
+Nova:
+  read embed
+  read decoder.layers.X.adaln.1.weight/bias
+  compute modulation[30][4][1536]
+  run 30 Swin blocks with generated modulation
+```
+
+设计目的：
+
+- 验证 Stage 8-A 的 AdaLN 生成能安全接入完整 30-block 链式执行。
+- 移除 block hot path 对 `blockXX_block_modulation` dump 的依赖；modulation reference 只用于 `stage8b_adaln_check` 诊断。
+- 保持 Stage 7-A2 的 correctness/perf 口径不变，方便比较“PyTorch modulation dump”和“Nova AdaLN modulation”对 30-block 输出误差的影响。
+- AdaLN 生成计入 `static_stage8b_generate_adaln_modulation`，属于 offline/static 成本，不计入 `stage7a_30block_chain_wall`。
+
+PyTorch dump 推荐一次性生成：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage8_a/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage8_a/py_ref/latest \
+FUXI_NOVA_DUMP=embed,block \
+python3 main.py
+```
+
+如果已经有 Stage 7-A 的 block dump 和 Stage 8-A 的 embed/adaln dump，二者来自同一次 Python forward 时也可以复用；否则建议重新用 `embed,block` 一次性生成，避免 reference 不一致。
+
+权重导出：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 \
+  --include attn ffn block \
+  --dtype both
+```
+
+目标机推荐运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8b.sh
+```
+
+等价手动命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage8b dump/stage8_a/py_ref/latest . 1 0 36 64 scalar check nova
+```
+
+也可以通过 Stage 7-A 脚本直接切换：
+
+```bash
+FUXI_NOVA_MODE=stage8b \
+FUXI_NOVA_DUMP_ROOT=dump/stage8_a/py_ref/latest \
+FUXI_NOVA_MODULATION=nova \
+FUXI_NOVA_LOG_DIR=../logs_nova/stage8-b \
+scripts/run_stage7a.sh
+```
+
+性能复现实验推荐使用 A/B 脚本，而不是跨 stage 日志直接比较：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8b_repro.sh
+```
+
+默认行为：
+
+```text
+build once: scripts/compile.sh block_dump_flow_bench
+runs:       3
+order:      run1 nova -> run1 py -> run2 nova -> run2 py -> run3 nova -> run3 py
+check:      perf
+dump_root:  dump/stage7_a/py_ref/latest
+log_dir:    ../logs_nova/stage8-b/repro_<timestamp>
+```
+
+可选参数：
+
+```bash
+FUXI_NOVA_REPRO_RUNS=5 \
+FUXI_NOVA_DUMP_ROOT=dump/stage8_a/py_ref/latest \
+scripts/run_stage8b_repro.sh
+```
+
+该脚本会生成：
+
+```text
+summary.txt
+build.log
+run1_nova.log
+run1_py.log
+...
+```
+
+`summary.txt` 会记录 git 状态、CMake/运行参数、NUMA 绑定、系统信息，并抽取每次运行的：
+
+```text
+stage7a_30block_chain_wall
+stage7a_even/odd_avg_wall
+stage7a_even/odd_avg_softmax
+stage7a_slowest/fastest_block
+checksum_stage7a_block29_output
+```
+
+判读规则：
+
+- 若 `nova` 和 `py` 在同一脚本内都稳定约 `40s`，说明当前构建下 Stage 8-B 性能稳定，不能把旧 `58s` 当作 AdaLN 带来的优化空间。
+- 若 `nova` 与 `py` 显著分离，才说明 modulation 来源影响了 30-block 性能或数值路径，需要进一步查 `softmax_arg_*` 分布。
+- 若同一 modulation 多轮之间波动很大，优先怀疑目标机运行状态、CPU 频率、后台负载或 scalar `std::exp(double)` 状态，而不是代码优化本身。
+
+参数：
+
+```text
+block_dump_flow_bench stage8b \
+  [dump_root] [weight_root] [repeat] [warmup] [threads] [m_block] [post] [check] [modulation]
+
+modulation = nova|adaln|py|dump
+```
+
+输出重点：
+
+```text
+modulation_source=nova_adaln
+stage8b_adaln_check block=00/01/29
+static_stage8b_generate_adaln_modulation
+stage8b_adaln_worst_vs_py
+stage7a_block_summary block=XX
+stage7a_30block_chain_wall
+stage7a_block29_vs_py
+```
+
+解释：
+
+- `stage8b_adaln_check` 只检查生成出来的 modulation，不代表完整 block 输出。
+- 完整输出正确性仍看 `stage7a_block_summary` 和 `stage7a_block29_vs_py`。
+- 如果 Stage 8-B 相比 Stage 7-A2 误差几乎不变，说明 AdaLN bf16 权重量化误差不会显著放大到 30-block 输出。
+- 如果误差明显上升，先用 `FUXI_NOVA_MODULATION=py` 在同一个 dump/weight 目录下跑一次，隔离是 AdaLN 生成误差还是其他输入/权重差异。
 
 `memory_bench.log` 说明 1p 下 DDR/HBM 带宽都是正常的，因此当前 Stage 3.4 的主线判断应更新：
 
@@ -1301,3 +1917,699 @@ post = scalar|sve
 - DDR per die 约 `180GB/s`，每个 die 有 4 个 NUMA。16p 时每个 die 上 4 个进程会共享 DDR 带宽，DDR memory-bound 段的 per-process 有效带宽可能从 1p 的 `120GB/s` 级别下降到几十 GB/s。
 - HBM 是每 NUMA 独享约 `283GB/s`，在 16p 下更有价值，尤其适合放 activation/workspace 的高频读写段。
 - 但每 NUMA HBM 只有 `4GB`，不适合把所有完整 `S/P [640,640]`、QKV 中间态和长期权重都粗暴放进去。第一版应继续把 HBM 作为 ablation 和 hot workspace 策略，而不是默认全局内存层。
+
+### 13. Stage 8-C1 final AdaLN + h0 residual
+
+Stage 8-C1 是 Stage 8-B 后的轻量独立验证，不运行 30 个 Swin block，只验证 Transformer 末尾：
+
+```text
+block29_output [80000,1536] TokenMajor
+embed          [1,1536]
+h0             [80000,1536] TokenMajor
+  -> final AdaLN:
+       SiLU(embed)
+       Linear 1536 -> 3072
+       split scale/shift
+       LayerNorm(block29_output) with PyTorch unbiased variance, divide by 1535
+       normalized * (1 + scale) + shift
+  -> add h0
+  -> final_h [80000,1536] TokenMajor
+```
+
+layout 边界：
+
+- Stage 8-C1 全程使用 TokenMajor。这和 PyTorch `Transformer.forward` 末尾一致，也符合当前策略：卷积/反卷积天然输出/输入 TokenMajor，`h0` 和 `const_embed` 也先保留 TokenMajor。
+- WindowMajor 到 TokenMajor 的转换放在 Stage 8-C2 或 full backbone 边界处理，不放入 C1。
+- 后续可以研究通过卷积/反卷积权重重排直接生产/消费 WindowMajor，但这不是当前阶段目标。
+
+PyTorch dump：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage8_c/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage8_c/py_ref/latest \
+FUXI_NOVA_DUMP=stage8c1 \
+python3 main.py
+```
+
+该 selector 会输出：
+
+```text
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+492_block29_block_output_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+```
+
+权重导出需要包含 `final`：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 \
+  --include attn ffn block final \
+  --dtype both
+```
+
+新增 final AdaLN 权重文件：
+
+```text
+weights/decoder_norm_layer_scale_shift_1_weight.bin
+weights/decoder_norm_layer_scale_shift_1_bias.bin
+weights_f32/decoder_norm_layer_scale_shift_1_weight.bin
+weights_f32/decoder_norm_layer_scale_shift_1_bias.bin
+```
+
+最小上传：
+
+```bash
+cd ../fuxi_nova
+tools/upload_stage8_c1_assets.sh
+```
+
+重复运行该脚本时，dump 文件会刷新上传；权重文件默认使用 `rsync --ignore-existing`，远端已存在的权重不会重新上传。如果本地重新导出了权重，需要强制覆盖远端权重：
+
+```bash
+FUXI_NOVA_FORCE_WEIGHT_UPLOAD=1 tools/upload_stage8_c1_assets.sh
+```
+
+该脚本只上传 Stage 8-C1 需要的最小资产：
+
+```text
+dump/stage8_c/py_ref/latest[/rank000]/manifest.json
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+492_block29_block_output_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+对应 *.meta.json，如果存在
+weights/decoder_norm_layer_scale_shift_1_{weight,bias}.bin
+weights_f32/decoder_norm_layer_scale_shift_1_{weight,bias}.bin
+```
+
+不要用 `tools/upload_stage7_a_assets.sh` 或 `tools/upload_stage8_a_assets.sh` 上传 C1 数据；那两个脚本是全量同步，会反复上传每个 block 的输入/输出。只有需要 30-block chain 逐层对拍时才应该使用全量脚本。
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8c1.sh
+```
+
+等价命令：
+
+```bash
+FUXI_NOVA_ENABLE_SME=OFF scripts/compile.sh adaln_flow_bench
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage8-adaln/adaln_flow_bench \
+  stage8c1 dump/stage8_c/py_ref/latest . 10 2 36 check
+```
+
+输出重点：
+
+```text
+stage8c1_final_adaln_residual_bf16
+stage8c1_final_h_bf16_vs_py
+stage8c1_final_h_f32_vs_py
+stage8c1_bf16_vs_f32
+stage8c1_final_mod_bf16_vs_f32
+```
+
+判读：
+
+- `stage8c1_final_h_f32_vs_py` 应接近 0；若不接近，优先查 LayerNorm 方差除数、final AdaLN 权重方向、h0 dump 是否正确。
+- `stage8c1_final_h_bf16_vs_py` 反映生产 bf16 权重量化误差。
+- C1 通过后，Stage 8-C2 应把 Stage 8-B 的 WindowMajor block29 output 转回 TokenMajor，再接同一 final AdaLN residual。
+
+### 14. Stage 8-D 30-block chain + final AdaLN + h0 residual
+
+Stage 8-D 把 Stage 8-B 的 30-block WindowMajor backbone 和 Stage 8-C1 的 final AdaLN residual 接成一个完整 Transformer hidden 闭环：
+
+```text
+PyTorch block0 input [80000,1536] TokenMajor
+  -> offline TokenMajor -> WindowMajor adapter, not counted
+Nova WindowMajor block0..block29 with Nova-generated block AdaLN
+  -> WindowMajor -> TokenMajor final boundary conversion
+  -> final AdaLN:
+       SiLU(embed)
+       Linear 1536 -> 3072
+       LayerNorm(block29_output) with K-1 variance
+       affine
+  -> + h0 residual
+  -> final_h [80000,1536] TokenMajor
+  -> compare PyTorch final_h
+```
+
+精度口径：
+
+- Stage 8-D 默认使用 FuxiCpp-like bf16 production 口径。
+- final LayerNorm 使用 fp32/double 统计 mean/variance，但 norm 输出写回 bf16。
+- final AdaLN affine 和 `+ h0` residual 都按 bf16 storage 写回，贴近 FuxiCpp `precision=bf16` 行为。
+- Stage 8-C1 中的 f32 final AdaLN 仍作为调试/ablation 参考，不是 Stage 8-D 默认路径。
+
+PyTorch 最小 dump：
+
+```bash
+cd ../fuxi_py
+mkdir -p ../fuxi_nova/dump/stage8_d/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage8_d/py_ref/latest \
+FUXI_NOVA_DUMP=stage8d \
+python3 main.py
+```
+
+该 selector 只输出 Stage 8-D 必要边界，不导出 30 个 block 的逐层输出：
+
+```text
+020_embed_f32_Embed_1x1536.bin
+030_h0_f32_HiddenTokenMajor_80000x1536.bin
+200_block00_block_input_f32_BlockTokenMajor_80000x1536.bin
+500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+```
+
+权重导出：
+
+```bash
+cd ../fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 \
+  --include attn ffn block final \
+  --dtype both
+```
+
+最小上传：
+
+```bash
+cd ../fuxi_nova
+tools/upload_stage8_d_assets.sh
+```
+
+重复运行该脚本时，dump 文件会刷新上传；权重文件默认使用 `rsync --ignore-existing`，远端已存在的权重不会重新上传。因此日常更新 dump 时不会反复传 30 个 block 的全部权重。
+
+默认只上传 bf16 热路径权重。如果需要同步 f32 权重用于后续诊断：
+
+```bash
+FUXI_NOVA_UPLOAD_F32_WEIGHTS=1 tools/upload_stage8_d_assets.sh
+```
+
+如果本地重新导出了权重，需要强制覆盖远端权重：
+
+```bash
+FUXI_NOVA_FORCE_WEIGHT_UPLOAD=1 tools/upload_stage8_d_assets.sh
+```
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+source kp.sourceme
+scripts/run_stage8d.sh
+```
+
+等价命令：
+
+```bash
+scripts/compile.sh block_dump_flow_bench
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage5-block/block_dump_flow_bench \
+  stage8d dump/stage8_d/py_ref/latest . 1 0 36 64 scalar check nova
+```
+
+输出重点：
+
+```text
+stage7a_30block_chain_wall
+stage8d_window_to_token_final
+stage8d_final_silu_embed
+stage8d_final_modulation
+stage8d_final_layernorm_affine_residual
+stage8d_final_adaln_residual_total
+stage8d_backbone_plus_final_wall
+stage8d_final_h_vs_py
+```
+
+判读：
+
+- `stage8d_final_h_vs_py` 是 Stage 8-D 的主正确性指标。
+- Stage 8-D 不读取 per-block reference，因此 `stage7a_block_summary` 中的误差字段在该模式下为 `NA`。
+- 如果 final_h 误差相对 Stage 8-B block29 输出明显增大，优先区分两个来源：`WindowMajor -> TokenMajor` 边界转换是否正确，final AdaLN strict-bf16 口径是否过于接近 FuxiCpp 而偏离 PyTorch。
+
+### 15. Stage 9 conv/deconv GEMM-based bench
+
+Stage 9 目标是把 Transformer 前后的 patch embed、const embed、final deconv 接入 Nova。第一版使用与 FuxiCpp 一致的 GEMM-based conv/deconv，而不是先做 default/direct conv。
+
+#### 15.1 Python dump 与权重导出
+
+Stage 9-A dump 只需要 patch/const embed 的输入和 reference 输出：
+
+```bash
+cd fuxi_py
+mkdir -p ../fuxi_nova/dump/stage9_a/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage9_a/py_ref/latest \
+FUXI_NOVA_DUMP=stage9a \
+python3 main.py
+```
+
+Stage 9-B dump 只需要 final hidden 和 pred layer 输出 reference：
+
+```bash
+cd fuxi_py
+mkdir -p ../fuxi_nova/dump/stage9_b/py_ref/latest
+FUXI_NOVA_DUMP_ROOT=../fuxi_nova/dump/stage9_b/py_ref/latest \
+FUXI_NOVA_DUMP=stage9b \
+python3 main.py
+```
+
+当前 Python dump selector 只控制写出的文件，不会提前终止模型 forward；因此 Stage 9-A/9-B 都会跑完整 PyTorch 流程。默认输入路径仍由 `fuxi_py/main.py` 控制：
+
+```text
+fuxi_py/model/fuxi.pt
+fuxi_py/model/{mean,std,const,channel_mask}.nc
+fuxi_py/data/fp32_input.bin
+fuxi_py/data/fp32_forcing.bin
+```
+
+对应权重导出：
+
+```bash
+cd fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks 0 \
+  --include embed deconv \
+  --dtype both
+```
+
+其中 Stage 9-A 使用 bf16 Conv2d 权重/偏置和 f32 LayerNorm weight；Stage 9-B 使用 bf16 SmoothDeconv 权重/偏置。
+
+#### 15.2 Stage 9-A patch/const embed
+
+```text
+input_reset [1,1,85,1801,3600]
+const       [1,6,1801,3600]
+
+patch_im2col[token, ic, kh, kw] = input_reset[ic, token_h*9+kh, token_w*9+kw]
+patch_im2col shape = [80000, 85*9*9] = [80000,6885]
+patch_im2col K pad to 6886 for SME bf16 2-way accumulation
+
+h0_gemm = patch_im2col[80000,6886] x W_patch_packed[6886,1536]
+h0_mid  = bf16(h0_gemm + bias_patch)
+h0      = LayerNorm_unbiased_var(h0_mid, norm_weight_patch)
+
+const_im2col shape = [80000, 6*9*9] = [80000,486]
+const_embed  = LayerNorm_unbiased_var(SME_GEMM(const_im2col, W_const) + bias_const)
+h_start      = bf16(h0 + const_embed)
+```
+
+边界语义：
+
+- Patch Conv2d 是 PyTorch/FuxiCpp 的 `kernel=9,stride=9,padding=0`。
+- `H=1801` 时输出高为 `floor((1801-9)/9)+1=200`，最后一行原始纬度像素不会被 patch embed 覆盖；这是原模型语义，不是 Nova 的额外裁剪。
+- 输出直接是 TokenMajor `[80000,1536]`，符合 Stage 8-D hidden 主干入口。
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage9a.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage9-conv/conv_deconv_flow_bench \
+  stage9a dump/stage9_a/py_ref/latest . 1 0 36 64
+```
+
+上传最小资产：
+
+```bash
+cd fuxi_nova
+tools/upload_stage9_a_assets.sh
+```
+
+#### 15.3 Stage 9-B deconv head
+
+```text
+final_h [80000,1536] TokenMajor
+
+upper_cols = SME_GEMM(final_h, W_upper) -> [80000,65*12*12]
+lower_cols = SME_GEMM(final_h, W_lower) -> [80000,20*12*12]
+
+for token=(ih,iw), channel=oc, kernel=(kh,kw):
+    oh = ih * 9 - 1 + kh
+    ow = iw * 9 - 1 + kw
+    if 0 <= oh < 1801 and 0 <= ow < 3600:
+        output[channel_offset + oc, oh, ow] += cols[token, oc, kh, kw]
+
+每个输出 channel scatter 前先填充对应 deconv bias。
+upper 输出 channel [0,65)，lower 输出 channel [65,85)。
+```
+
+边界语义：
+
+- SmoothDeconv 对齐 PyTorch `ConvTranspose2d(kernel=12,stride=9,padding=1,output_padding=1)`。
+- PyTorch 原始输出尺寸为 `1802x3602`，随后在 `SmoothDeconv.forward(input_size=1801x3600)` 中裁剪到 `:1801,:3600`。
+- Nova scatter 通过 `oh/ow` bounds 直接落到最终 `1801x3600`，等价于先生成大输出再 crop，但避免物化 `1802x3602`。
+- deconv 权重使用 PyTorch ConvTranspose2d 原始 shape `[in_channels,out_channels,12,12]`，pack 成 SME GEMM 需要的 `[1536, out_channels*12*12]` 逻辑列。
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage9b.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage9-conv/conv_deconv_flow_bench \
+  stage9b dump/stage9_b/py_ref/latest . 1 0 36 64
+```
+
+上传最小资产：
+
+```bash
+cd fuxi_nova
+tools/upload_stage9_b_assets.sh
+```
+
+#### 15.4 Stage 9-C fused deconv head
+
+Stage 9-C 验证把 Stage 9-B 的 upper/lower SmoothDeconv 合并为一次 GEMM 是否更合理。它复用 Stage 9-B dump 和现有 upper/lower 权重文件，不需要重新生成 Python dump 或新增权重资产。
+
+逻辑等价关系：
+
+```text
+W_upper [1536,65,12,12]
+W_lower [1536,20,12,12]
+b_upper [65]
+b_lower [20]
+
+W_fused = concat(W_upper, W_lower, dim=out_channel) -> [1536,85,12,12]
+b_fused = concat(b_upper, b_lower)                  -> [85]
+
+final_h [80000,1536] x W_fused_packed [1536,85*12*12]
+  -> fused_cols [80000,85*12*12]
+  -> same col2im scatter as Stage 9-B
+```
+
+这样不会改变数学语义，因为 upper/lower channel 之间没有交叉累加。预期收益来自：
+
+- 同一个 `final_h` tile 只需要被 SME scratch-pack 一次，而不是 upper/lower 各 pack 一次。
+- GEMM 调度从两次 kernel 调用变成一次，减少调度和同步开销。
+- scatter 仍然需要写完整 `[85,1801,3600]`，因此如果 Stage 9-B 主要受 scatter/DDR 写入限制，Stage 9-C 总收益会被压低。
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage9c.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage9-conv/conv_deconv_flow_bench \
+  stage9c dump/stage9_b/py_ref/latest . 1 0 36 64
+```
+
+上传最小资产：
+
+```bash
+cd fuxi_nova
+tools/upload_stage9_c_assets.sh
+```
+
+`upload_stage9_c_assets.sh` 只是显式 wrapper，实际调用 `upload_stage9_b_assets.sh`，因为两者资产完全相同。
+
+#### 15.5 第一版 GEMM-based 的边界和后续方向
+
+- 这与 FuxiCpp 当前实现一致：Conv2d 是 im2col + GEMM，SmoothDeconv 是 GEMM + col2im/scatter。
+- GEMM-based 路径更容易复用已有 SME GEMM、packing、bf16 权重导出和性能统计体系。
+- patch/deconv 每次推理只发生一次，不应在 full path 正确性闭环之前投入大量时间写复杂 direct conv。
+- default/direct conv 对论文主线价值较低，且 direct deconv 的边界 scatter/crop 更容易出错。
+- Stage 9-A 当前物化完整 im2col，后续可做 fused im2col+SME A packing，避免 `[80000,6886]` 的大中间矩阵。
+- Stage 9-B 当前物化 upper/lower GEMM columns，后续可做 GEMM tile 后立即 scatter，减少 `upper_gemm/lower_gemm` 的大 workspace。
+- output 很大，deconv 的 workspace 和最终输出更可能受 DDR 带宽影响；HBM 不适合长期放完整 output，但可作为 deconv workspace ablation。
+
+### 16. Stage 10-A decoder core full-flow bench
+
+Stage 10-A 第一次把 decoder core 的已验证模块串成端到端生产式链路：
+
+```text
+normalized/reset decoder input [1,1,85,1801,3600]
+const [1,6,1801,3600]
+  -> Stage9-A GEMM-based patch_embed + const_embed
+  -> Nova dynamic timestep embed: hour/doy/step -> embed [1,1536]
+  -> Nova block AdaLN modulation generation
+  -> h_start [80000,1536] TokenMajor
+  -> TokenMajor -> WindowMajor
+  -> Stage8-D 30-block Nova WindowMajor Swin backbone
+  -> WindowMajor -> TokenMajor
+  -> final AdaLN + h0 residual
+  -> Stage9-B split upper/lower GEMM-based SmoothDeconv
+  -> pred_output [1,85,1801,3600]
+```
+
+边界：
+
+- Stage 10-A 是 decoder core，不包含外层 70/85 channel glue、forcing 拼接、sst 修正、unnormalize、restore output 或文件格式转换。
+- Stage 10-B 再接这些外层逐元素/拷贝逻辑。
+- Stage 10-A 仍是 bench 大文件实现，目的是快速验证端到端正确性、误差传播和分段耗时；成功后再抽 production 架构。
+
+#### 16.1 资产复用
+
+Stage 10-A 默认不要求重新生成 `.bin`，复用已有资产：
+
+```text
+dump/stage9_a/py_ref/latest:
+  001_decoder_input_reset_f32_InputNTCHW_1x1x85x1801x3600.bin
+  002_const_f32_ConstNCHW_1x6x1801x3600.bin
+  030_h0_f32_HiddenTokenMajor_80000x1536.bin
+  040_h_start_f32_HiddenTokenMajor_80000x1536.bin
+
+dump/stage9_b/py_ref/latest:
+  500_final_h_f32_HiddenTokenMajor_80000x1536.bin
+  600_pred_output_f32_OutputNCHW_1x85x1801x3600.bin
+
+dump/stage8_d/py_ref/latest:
+  020_embed_f32_Embed_1x1536.bin  # dynamic embed correctness reference or dump fallback
+
+weights/ and weights_f32/:
+  patch/const embed weights
+  step/hour/doy TimestepEmbed weights
+  block attention/FFN/AdaLN/final AdaLN weights
+  upper/lower deconv weights
+```
+
+注意：这些 dump 必须来自同一个 checkpoint 和同一份输入/时间条件。Stage 10-A 默认不再消费 PyTorch `embed` 作为生产输入，而是在 C++ 中从 `hour/doy/step` 动态生成；PyTorch `embed` dump 只用于 `stage10a_dynamic_embed_vs_py` 检查或 `FUXI_NOVA_EMBED_SOURCE=dump` fallback。
+
+若本地或目标机缺少 timestep embed 权重，重新导出：
+
+```bash
+cd fuxi_nova
+python3 tools/export_attn_weights.py \
+  --ckpt ../fuxi_py/model/fuxi.pt \
+  --out-root . \
+  --blocks $(seq 0 29) \
+  --dtype both \
+  --include embed
+```
+
+#### 16.2 运行方式
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage10a.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage10-decoder/decoder_full_flow_bench \
+  stage10a \
+  dump/stage9_a/py_ref/latest \
+  dump/stage9_b/py_ref/latest \
+  dump/stage8_d/py_ref/latest \
+  . 1 0 36 64 scalar check dynamic 0.0 0.7013698630136986 0.0
+```
+
+如果目标机已有 Stage9-A、Stage9-B、Stage8-D 和权重资产，不需要上传。显式检查/上传入口：
+
+```bash
+tools/upload_stage10_a_assets.sh
+```
+
+该脚本默认只打印所需远端路径，不上传。若目标机缺少复用资产，可设置：
+
+```bash
+FUXI_NOVA_UPLOAD_REUSED_ASSETS=1 tools/upload_stage10_a_assets.sh
+```
+
+若目标机只缺动态 timestep 权重，可只上传这一小组权重：
+
+```bash
+FUXI_NOVA_UPLOAD_TIMESTEP_WEIGHTS=1 tools/upload_stage10_a_assets.sh
+```
+
+#### 16.3 主要输出
+
+Stage 10-A 输出下列关键 timing：
+
+```text
+stage10a_patch_embed_total
+stage10a_const_embed_total
+stage10a_timestep_embed_total
+stage10a_block_adaln_modulation_total
+stage10a_h0_plus_const
+stage10a_initial_token_to_window
+stage10a_30block_chain_wall
+stage10a_final_window_to_token
+stage10a_final_adaln_residual_total
+stage10a_deconv_upper_total
+stage10a_deconv_lower_total
+stage10a_deconv_total
+stage10a_decoder_core_full_wall
+```
+
+正确性检查：
+
+```text
+stage10a_h0_vs_py
+stage10a_h_start_vs_py
+stage10a_dynamic_embed_vs_py
+stage10a_final_h_vs_py
+stage10a_pred_output_workspace_f32_vs_py
+stage10a_pred_output_bf16_vs_py
+```
+
+判读：
+
+- `h0/h_start` 对齐说明 Stage9-A conv embed 接入无误。
+- `stage10a_dynamic_embed_vs_py` 对齐说明 Nova 的 `hour/doy/step -> TimestepEmbed` 动态路径正确。
+- `final_h` 对齐说明 Stage10-A 的 h_start、WindowMajor backbone、final AdaLN 与 Stage8-D/Stage9-B reference 一致。
+- `pred_output` 对齐说明 deconv 接入后端到端 decoder core 闭环健康。
+- 如果 `h_start` 正确但 `final_h` 错，优先检查 timestep 参数、TimestepEmbed 权重、block AdaLN 权重和 dump 是否来自同一组输入/时间条件。
+- 如果 `final_h` 正确但 `pred_output` 错，优先检查 deconv 权重布局、upper/lower channel offset 和 crop 边界。
+
+#### 16.4 Stage 10-B original outer wrapper
+
+Stage 10-B 验证原始 Python 外层包装语义，不重复运行 decoder core：
+
+```text
+DIDA raw input [1,70,1801,3600] + forcing [2,1801,3600]
+  -> generate_input: DIDA70 -> Fuxi85, q*1e3, forcing(sst/tcw), ws10m
+  -> normalize/reset_input
+  -> compare Stage9-A decoder_input_reset
+
+Stage9-B pred_output [1,85,1801,3600]
+  -> sst fix
+  -> unnormalize
+  -> degenerate_output: Fuxi85 -> DIDA70, q/1e3
+  -> compare Stage10-B PyTorch final DIDA output
+```
+
+设计边界：
+
+- Stage 10-B 是 outer-wrapper bench。decoder core 的性能与精度由 Stage 10-A 覆盖。
+- 这样拆分能避免每次只研究通道包装时重复跑 42s decoder core。
+- Stage 10-C 若做静态通道重排消拷贝，应以 Stage 10-B 作为原始语义 baseline。
+
+先在本地生成 PyTorch final DIDA reference：
+
+```bash
+cd fuxi_nova
+scripts/generate_stage10b_py_dump.sh
+```
+
+该脚本默认使用：
+
+```text
+../fuxi_py/data/fp32_input.bin
+../fuxi_py/data/fp32_forcing.bin
+../fuxi_py/model/fuxi.pt
+```
+
+并写出：
+
+```text
+dump/stage10_b/py_ref/latest/rank000/700_dida_output_f32_DidaNCHW_1x70x1801x3600.bin
+```
+
+导出/上传最小资产：
+
+```bash
+cd fuxi_nova
+tools/upload_stage10_b_assets.sh
+```
+
+该脚本会：
+
+- 调用 `tools/export_model_buffers.py`，从 `../fuxi_py/model/{mean,std,const,channel_mask}.nc` 导出 `model_buffers/`。
+- 上传 `data/fp32_input.bin`、`data/fp32_forcing.bin`、`model_buffers/` 和 Stage10-B final dump。
+- 默认使用 `rsync --ignore-existing` 避免反复上传大文件。如果 checkpoint/input 变了，设置 `FUXI_NOVA_FORCE_STATIC_UPLOAD=1` 或 `FUXI_NOVA_FORCE_DUMP_UPLOAD=1`。
+- 默认不上传 Stage9-A/Stage9-B 复用资产；若目标机缺少，设置 `FUXI_NOVA_UPLOAD_STAGE9=1`。
+
+目标机运行：
+
+```bash
+cd ~/shy/fuxi_nova
+scripts/run_stage10b.sh
+```
+
+等价裸命令：
+
+```bash
+numactl --physcpubind=0-35 --localalloc \
+  ./build-stage10-decoder/decoder_full_flow_bench \
+  stage10b \
+  data/fp32_input.bin \
+  data/fp32_forcing.bin \
+  model_buffers \
+  dump/stage9_a/py_ref/latest \
+  dump/stage9_b/py_ref/latest \
+  dump/stage10_b/py_ref/latest \
+  1 0 36 check fix
+```
+
+设置 `FUXI_NOVA_SST_MODE=skip` 可跳过 `output[68]=sst` 写回，用于验证后续去掉 Fuxi85 输出通道时的 no-SST-writeback 路径。
+
+主要输出：
+
+```text
+stage10b_generate_input_70_to_85
+stage10b_normalize
+stage10b_reset_input
+stage10b_input_wrapper_total
+stage10b_pred_output_boundary_copy
+stage10b_sst_fix
+stage10b_unnormalize
+stage10b_degenerate_output_85_to_70
+stage10b_output_wrapper_total
+stage10b_outer_wrapper_wall
+```
+
+正确性：
+
+```text
+stage10b_decoder_input_reset_vs_stage9a_py
+stage10b_dida_output_vs_py
+```
+
+判读：
+
+- `decoder_input_reset_vs_stage9a_py` 对齐，说明 `generate_input + normalize + reset_input` 语义正确。
+- `dida_output_vs_py` 对齐，说明 `sst fix + unnormalize + degenerate_output` 语义正确。
+- 如果输入 wrapper 正确但最终 DIDA 错，优先检查 `sst` 修正 index、`q` 通道 `/1e3` 和 Stage9-B/Stage10-B dump 是否来自同一次 PyTorch 运行。
+- 当前单步 DIDA70 输出不包含 `sst`，因此 `FUXI_NOVA_SST_MODE=skip` 理论上应与 `fix` 得到相同 DIDA 输出。这个模式只适用于当前单步包装验证；如果未来单次调用内做多步 rollout，需要重新定义下一步输入的 `sst` 来源。

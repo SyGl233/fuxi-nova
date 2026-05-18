@@ -273,6 +273,15 @@ if(FUXI_NOVA_BUILD_BENCH)
     add_executable(block_dump_flow_bench bench/sme_attention_full_flow_bench.cpp)
     configure_fuxi_nova_bench(block_dump_flow_bench)
 
+    add_executable(decoder_full_flow_bench bench/sme_attention_full_flow_bench.cpp)
+    configure_fuxi_nova_bench(decoder_full_flow_bench)
+
+    add_executable(adaln_flow_bench bench/adaln_flow_bench.cpp)
+    configure_fuxi_nova_portable_bench(adaln_flow_bench)
+
+    add_executable(conv_deconv_flow_bench bench/conv_deconv_flow_bench.cpp)
+    configure_fuxi_nova_bench(conv_deconv_flow_bench)
+
     add_executable(qkv_projection_layout_isolation_bench bench/qkv_projection_flow_bench.cpp)
     configure_fuxi_nova_qkv_projection_layout_isolation_bench(qkv_projection_layout_isolation_bench)
 endif()

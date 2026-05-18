@@ -1,6 +1,9 @@
 build/
 build-*/
+.pycache_tmp/
+__pycache__/
 dump/
+model_buffers/
 packed_weights/
 weights/
 weights_f32/

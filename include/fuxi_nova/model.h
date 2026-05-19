@@ -2,6 +2,7 @@
 
 #include "fuxi_nova/static_config.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -93,6 +94,27 @@ struct RunSummary {
     bool forcing_updated = false;
     double wall_ms = 0.0;
 };
+
+enum class FullFlowStage {
+    TimestepEmbed,
+    BlockAdalnModulation,
+    DidaDirectPatchEmbed,
+    ConstEmbed,
+    H0PlusConst,
+    TokenToWindow,
+    SwinBlocks,
+    WindowToToken,
+    FinalAdalnResidual,
+    DidaDirectDeconv,
+    ForcingUpdate,
+};
+
+constexpr int kFullFlowStageCount = 11;
+
+// 生产版 run_one_step 的固定数据流骨架。这里先把 stage 顺序显式写入
+// model 层，后续把 bench 中剩余 block chain 迁入时按该顺序串接。
+std::array<FullFlowStage, kFullFlowStageCount> full_flow_stage_order();
+const char* full_flow_stage_name(FullFlowStage stage);
 
 class FuxiNovaModel {
 public:

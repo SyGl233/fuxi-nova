@@ -1,6 +1,7 @@
 #include "fuxi_nova/channel_mapping.h"
 #include "fuxi_nova/model.h"
 
+#include <cstddef>
 #include <exception>
 #include <iostream>
 
@@ -56,6 +57,15 @@ int main() {
         std::cout << "fuxi_tcw_channel=" << ChannelMapping::kFuxiTcw
                   << " name=" << fuxi_channel_name(ChannelMapping::kFuxiTcw) << "\n";
         std::cout << "stage10c_oracle_output=" << model.options().stage10c_oracle_output << "\n";
+        std::cout << "full_flow_stage_order=";
+        const auto stages = full_flow_stage_order();
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            if (i != 0) {
+                std::cout << ",";
+            }
+            std::cout << full_flow_stage_name(stages[i]);
+        }
+        std::cout << "\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "FuxiNova Phase1 production skeleton smoke failed: " << ex.what() << "\n";

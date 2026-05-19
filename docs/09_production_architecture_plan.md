@@ -262,12 +262,16 @@ run_one_step
   -> prepare_timestep_embed(ts)
   -> prepare_block_adaln_modulations(embed)
   -> patch_embed_dida_direct(input70, forcing, HiddenPing)
-  -> add_const_embed_and_save_h0(HiddenPing, H0Skip)
+  -> const_embed(ConstField, ConstHidden)
+  -> h0_plus_const_and_save_h0(HiddenPing, ConstHidden, H0Skip)
+  -> token_to_window(H0Skip, BlockInput)
   -> for block in 0..29:
        run_swin_block(block, in, out, shifted = block % 2 == 1)
        swap(in, out)
-  -> final_adaln_residual(final_hidden, H0Skip)
+  -> window_to_token(final_block_output, FinalTokenMajor)
+  -> final_adaln_residual(FinalTokenMajor, H0Skip)
   -> deconv_dida_direct(final_hidden, output70)
+  -> update_forcing_if_needed(output_aux_tcw, forcing)
 ```
 
 每个 `run_swin_block` 的生产切分：
@@ -587,6 +591,7 @@ Phase 1-B:
 - Phase 1-A：`fuxi_nova_phase1_smoke` 通过，接口中 forcing 为可变状态，默认 oracle 路径不会被覆盖。
 - Phase 1-B 第一块：Fuxi85/DIDA70 channel mapping、forcing rollout channel 和 DIDA-direct normalize/reset 语义进入 `src/model`，bench 复用同一份生产 mapping，避免 `68/83/84` 等魔法数漂移。
 - Phase 1-B 第二块：DIDA-direct patch im2col producer 进入 `src/model/patch_embed.cpp`，Stage10-C bench 保留计时 wrapper 和 `ThreadTeam` 调度，但每个 token range 调用生产 patch producer。
+- Phase 1-B 追加进展：生产 `ThreadTeam`、`model_sme` 边界、patch/const embed、timestep/block AdaLN/final AdaLN、WindowMajor layout adapter、SwinBlock 普通逐元素/归一化算子、SwinBlock FFN SME 子路径、attention 非 SME ops、QK/softmax/PV attention core、DIDA-direct deconv 已进入 `src/model`。`FuxiNovaModel` 已固定 `full_flow_stage_order()`，当前剩余最大缺口是完整 attention pipeline 编排、完整 30-block chain 编排与权重/工作区装配。
 - Phase 1-B：1p 输出与 Stage10-C 一致。
 - Phase 1-B：hot wall 与 Stage10-C 接近，允许少量抽象开销，但不能超过 `1~2%`。
 - Phase 1-B：生产源码结构清晰，bench 只负责调用和验证。

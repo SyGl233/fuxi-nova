@@ -31,6 +31,11 @@ struct StaticConfig {
     static constexpr int kWindows = kWindowGridH * kWindowGridW;
     static constexpr int kAttnTile = 128;
     static constexpr int kBlocks = 30;
+    static constexpr int kUpperChannels = 65;
+    static constexpr int kLowerChannels = 20;
+    static constexpr int kDeconvKernel = 12;
+    static constexpr int kDeconvPad = 1;
+    static constexpr int kDeconvStride = 9;
 };
 
 static_assert(StaticConfig::kHidden == StaticConfig::kHeads * StaticConfig::kHeadDim);

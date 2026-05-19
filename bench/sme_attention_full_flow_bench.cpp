@@ -1,5 +1,9 @@
 #include "fuxi_nova/activation.h"
+#include "fuxi_nova/attention_ops.h"
+#include "fuxi_nova/block_ops.h"
 #include "fuxi_nova/channel_mapping.h"
+#include "fuxi_nova/conditioning.h"
+#include "fuxi_nova/layout_ops.h"
 #include "fuxi_nova/patch_embed.h"
 #include "fuxi_nova/static_config.h"
 #include "fuxi_nova/thread_team.h"
@@ -86,7 +90,6 @@ constexpr float kAttentionScale = 1.0f / 8.0f;
 constexpr float kRopeScale = 6.25f;
 constexpr float kRopeTheta = 10000.0f;
 constexpr int kEmbedFreq = 32;
-constexpr double kTimestepMaxPeriod = 10000.0;
 volatile double g_benchmark_sink = 0.0;
 
 struct PackedQkv {
@@ -336,27 +339,16 @@ std::size_t hidden_index(int window, int token, int dim) {
     return (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden + dim;
 }
 
-std::size_t window_major_row_from_hw(int h, int w) {
-    const int window_h = h / fuxi_nova::StaticConfig::kWindowH;
-    const int window_w = w / fuxi_nova::StaticConfig::kWindowW;
-    const int local_h = h % fuxi_nova::StaticConfig::kWindowH;
-    const int local_w = w % fuxi_nova::StaticConfig::kWindowW;
-    const int window = window_h * kWindowGridW + window_w;
-    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
-    return static_cast<std::size_t>(window) * kValidTokens + token;
-}
-
 std::size_t fused_index(int window, int token, int qkv_offset, int head, int dim) {
-    const std::size_t row = static_cast<std::size_t>(window) * kValidTokens + token;
-    return row * kQkvDim + qkv_offset + head * kHeadDim + dim;
+    return fuxi_nova::attention_fused_index(window, token, qkv_offset, head, dim);
 }
 
 std::size_t packed_index(int window, int head, int token, int dim) {
-    return (((static_cast<std::size_t>(window) * kHeads + head) * kPaddedTokens + token) * kHeadDim + dim);
+    return fuxi_nova::attention_packed_index(window, head, token, dim);
 }
 
 std::size_t scratch_index(int head, int token_in_tile, int dim) {
-    return ((static_cast<std::size_t>(head) * kPostprocessTileTokens + token_in_tile) * kHeadDim + dim);
+    return fuxi_nova::attention_rope_scratch_index(head, token_in_tile, dim);
 }
 
 std::uint16_t deterministic_bf16(std::size_t index, std::uint32_t seed) {
@@ -743,6 +735,16 @@ struct TimestepEmbedWeights {
     std::vector<float> w2;
     std::vector<float> b2;
     bool periodic = false;
+
+    fuxi_nova::TimestepEmbedLayerWeights view() const {
+        return fuxi_nova::TimestepEmbedLayerWeights{
+            w0.data(),
+            b0.data(),
+            w2.data(),
+            b2.data(),
+            periodic,
+        };
+    }
 };
 
 std::string timestep_embed_filename(const std::string& name, int mlp_index, const char* kind) {
@@ -774,57 +776,6 @@ TimestepEmbedWeights load_timestep_embed_weights(
     return weights;
 }
 
-void build_sincos_embedding_scalar(double value, bool periodic, std::array<float, kEmbedFreq>& out) {
-    if (periodic) {
-        value *= 2.0 * std::acos(-1.0);
-    }
-    constexpr int half = kEmbedFreq / 2;
-    for (int i = 0; i < half; ++i) {
-        double omega = static_cast<double>(i);
-        if (!periodic) {
-            omega /= static_cast<double>(half);
-            omega = 1.0 / std::pow(kTimestepMaxPeriod, omega);
-        }
-        const double phase = value * omega;
-        out[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(phase));
-        out[static_cast<std::size_t>(half + i)] = static_cast<float>(std::cos(phase));
-    }
-}
-
-void run_one_timestep_embed_layer(
-    double value,
-    const TimestepEmbedWeights& weights,
-    std::vector<float>& hidden0,
-    std::vector<float>& activated,
-    std::vector<float>& layer_out,
-    ThreadTeam& team) {
-    std::array<float, kEmbedFreq> sincos{};
-    build_sincos_embedding_scalar(value, weights.periodic, sincos);
-
-    team.run(kHidden, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const float* w = weights.w0.data() + static_cast<std::size_t>(row) * kEmbedFreq;
-            float acc = weights.b0[static_cast<std::size_t>(row)];
-            for (int col = 0; col < kEmbedFreq; ++col) {
-                acc = std::fma(w[col], sincos[static_cast<std::size_t>(col)], acc);
-            }
-            hidden0[static_cast<std::size_t>(row)] = acc;
-            activated[static_cast<std::size_t>(row)] = fuxi_nova::silu_reference(acc);
-        }
-    });
-
-    team.run(kHidden, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const float* w = weights.w2.data() + static_cast<std::size_t>(row) * kHidden;
-            float acc = weights.b2[static_cast<std::size_t>(row)];
-            for (int col = 0; col < kHidden; ++col) {
-                acc = std::fma(w[col], activated[static_cast<std::size_t>(col)], acc);
-            }
-            layer_out[static_cast<std::size_t>(row)] = acc;
-        }
-    });
-}
-
 double generate_timestep_embed(
     double hour,
     double doy,
@@ -834,25 +785,28 @@ double generate_timestep_embed(
     const TimestepEmbedWeights& doy_weights,
     std::vector<float>& embed,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    embed.assign(kHidden, 0.0f);
     std::vector<float> hidden0(kHidden);
     std::vector<float> activated(kHidden);
     std::vector<float> layer_out(kHidden);
-
-    auto accumulate_layer = [&](double value, const TimestepEmbedWeights& weights) {
-        run_one_timestep_embed_layer(value, weights, hidden0, activated, layer_out, team);
-        team.run(kHidden, [&](int begin_row, int end_row) {
-            for (int row = begin_row; row < end_row; ++row) {
-                embed[static_cast<std::size_t>(row)] += layer_out[static_cast<std::size_t>(row)];
-            }
-        });
-    };
-
-    accumulate_layer(step, step_weights);
-    accumulate_layer(hour, hour_weights);
-    accumulate_layer(doy, doy_weights);
-    return elapsed_ms(begin, Clock::now());
+    embed.resize(kHidden);
+    return fuxi_nova::generate_timestep_embed(
+        fuxi_nova::Timestamp{
+            static_cast<float>(hour),
+            static_cast<float>(doy),
+            static_cast<float>(step),
+        },
+        fuxi_nova::TimestepEmbedWeights{
+            step_weights.view(),
+            hour_weights.view(),
+            doy_weights.view(),
+        },
+        fuxi_nova::TimestepEmbedWorkspace{
+            hidden0.data(),
+            activated.data(),
+            layer_out.data(),
+        },
+        embed.data(),
+        team);
 }
 
 PackedQkv make_packed_qkv(int windows) {
@@ -897,71 +851,25 @@ FUXI_NOVA_NOINLINE void direct_rope_pack_from_fused_tiled(
     PostprocessScratch& scratch,
     int window_begin,
     int window_end) {
-    std::uint16_t* q_scratch = scratch.q.data();
-    std::uint16_t* k_scratch = scratch.k.data();
-    std::uint16_t* v_scratch = scratch.v.data();
-
-    for (int window = window_begin; window < window_end; ++window) {
-        for (int token0 = 0; token0 < kValidTokens; token0 += kPostprocessTileTokens) {
-            const int tile_tokens = std::min(kPostprocessTileTokens, kValidTokens - token0);
-
-            for (int local_token = 0; local_token < tile_tokens; ++local_token) {
-                const int token = token0 + local_token;
-                const int pos = window * kValidTokens + token;
-                const float* cos_row = cos_values + static_cast<std::size_t>(pos) * kHalfDim;
-                const float* sin_row = sin_values + static_cast<std::size_t>(pos) * kHalfDim;
-
-                for (int head = 0; head < kHeads; ++head) {
-                    const std::uint16_t* q_src = fused + fused_index(window, token, 0, head, 0);
-                    const std::uint16_t* k_src = fused + fused_index(window, token, kHidden, head, 0);
-                    const std::uint16_t* v_src = fused + fused_index(window, token, 2 * kHidden, head, 0);
-                    std::uint16_t* q_dst = q_scratch + scratch_index(head, local_token, 0);
-                    std::uint16_t* k_dst = k_scratch + scratch_index(head, local_token, 0);
-                    std::uint16_t* v_dst = v_scratch + scratch_index(head, local_token, 0);
-
-                    for (int d = 0; d < kHalfDim; ++d) {
-                        const int real_dim = 2 * d;
-                        const int imag_dim = real_dim + 1;
-                        const float c = cos_row[d];
-                        const float s = sin_row[d];
-
-                        const float qr = bf16_to_f32(q_src[real_dim]);
-                        const float qi = bf16_to_f32(q_src[imag_dim]);
-                        const float kr = bf16_to_f32(k_src[real_dim]);
-                        const float ki = bf16_to_f32(k_src[imag_dim]);
-
-                        q_dst[real_dim] = f32_to_bf16(qr * c - qi * s);
-                        q_dst[imag_dim] = f32_to_bf16(qr * s + qi * c);
-                        k_dst[real_dim] = f32_to_bf16(kr * c - ki * s);
-                        k_dst[imag_dim] = f32_to_bf16(kr * s + ki * c);
-                    }
-
-                    std::memcpy(v_dst, v_src, static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t));
-                }
-            }
-
-            for (int head = 0; head < kHeads; ++head) {
-                const std::size_t values = static_cast<std::size_t>(tile_tokens) * kHeadDim;
-                const std::size_t bytes = values * sizeof(std::uint16_t);
-                std::memcpy(q_packed + packed_index(window, head, token0, 0),
-                            q_scratch + scratch_index(head, 0, 0),
-                            bytes);
-                std::memcpy(k_packed + packed_index(window, head, token0, 0),
-                            k_scratch + scratch_index(head, 0, 0),
-                            bytes);
-                std::memcpy(v_packed + packed_index(window, head, token0, 0),
-                            v_scratch + scratch_index(head, 0, 0),
-                            bytes);
-            }
-        }
-
-        for (int head = 0; head < kHeads; ++head) {
-            const std::size_t pad_values = static_cast<std::size_t>(kPaddedTokens - kValidTokens) * kHeadDim;
-            std::memset(q_packed + packed_index(window, head, kValidTokens, 0), 0, pad_values * sizeof(std::uint16_t));
-            std::memset(k_packed + packed_index(window, head, kValidTokens, 0), 0, pad_values * sizeof(std::uint16_t));
-            std::memset(v_packed + packed_index(window, head, kValidTokens, 0), 0, pad_values * sizeof(std::uint16_t));
-        }
-    }
+    fuxi_nova::direct_rope_pack_from_fused_scalar_range(
+        fuxi_nova::RopePackArgs{
+            fused,
+            fuxi_nova::PackedQkvView{
+                q_packed,
+                k_packed,
+                v_packed,
+                kWindowsTotal,
+            },
+            cos_values,
+            sin_values,
+            fuxi_nova::RopePackScratchView{
+                scratch.q.data(),
+                scratch.k.data(),
+                scratch.v.data(),
+            },
+        },
+        window_begin,
+        window_end);
 }
 
 #if FUXI_NOVA_ENABLE_SVE
@@ -1151,43 +1059,20 @@ double run_postprocess(
 }
 
 void build_shifted_last_row_mask(std::vector<float>& mask) {
-    mask.assign(static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens, 0.0f);
-    const int shift_h = fuxi_nova::StaticConfig::kWindowH / 2;
-    const int split_row = fuxi_nova::StaticConfig::kWindowH - shift_h;
-
-    for (int row = 0; row < kValidTokens; ++row) {
-        const int row_region = (row / fuxi_nova::StaticConfig::kWindowW) < split_row ? 0 : 1;
-        for (int col = 0; col < kValidTokens; ++col) {
-            const int col_region = (col / fuxi_nova::StaticConfig::kWindowW) < split_row ? 0 : 1;
-            if (row_region != col_region) {
-                mask[static_cast<std::size_t>(row) * kPaddedTokens + col] = -100.0f;
-            }
-        }
-    }
+    mask.resize(static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens);
+    fuxi_nova::build_shifted_last_row_mask(mask.data(), mask.size());
 }
 
 int count_nonzero_mask(const std::vector<float>& mask) {
-    int count = 0;
-    for (float value : mask) {
-        if (value != 0.0f) {
-            ++count;
-        }
-    }
-    return count;
+    return fuxi_nova::count_nonzero_values(mask.data(), mask.size());
 }
 
 bool is_last_latitude_window(int window) {
-    return (window / kWindowGridW) == (kWindowGridH - 1);
+    return fuxi_nova::is_last_latitude_window(window);
 }
 
 int count_masked_windows(int windows) {
-    int count = 0;
-    for (int window = 0; window < windows; ++window) {
-        if (is_last_latitude_window(window)) {
-            ++count;
-        }
-    }
-    return count;
+    return fuxi_nova::count_masked_windows(windows);
 }
 
 void merge_softmax_diag(SoftmaxDiagStats& dst, const SoftmaxDiagStats& src) {
@@ -1333,81 +1218,97 @@ void softmax_valid_bf16(
     softmax_valid_bf16_shifted_last_row_mask(logits, probs, scratch, diag);
 }
 
-void prepare_attention_slice_inputs(
-    const PackedQkv& qkv,
-    int window,
-    int head,
-    AttentionScratch& scratch) {
-    const std::uint16_t* q = qkv.q.data() + packed_index(window, head, 0, 0);
-    const std::uint16_t* k = qkv.k.data() + packed_index(window, head, 0, 0);
-    const std::uint16_t* v = qkv.v.data() + packed_index(window, head, 0, 0);
-
-    pack_a_2way(q, scratch.q_packed.data(), kPaddedTokens, kHeadDim);
-
-    for (int dim = 0; dim < kHeadDim; ++dim) {
-        for (int token = 0; token < kPaddedTokens; ++token) {
-            scratch.kt_rowmajor[static_cast<std::size_t>(dim) * kPaddedTokens + token] =
-                k[static_cast<std::size_t>(token) * kHeadDim + dim];
-        }
-    }
-    pack_b_2way(scratch.kt_rowmajor.data(), scratch.kt_packed.data(), kHeadDim, kPaddedTokens);
-    pack_b_2way(v, scratch.v_packed.data(), kPaddedTokens, kHeadDim);
+#if FUXI_NOVA_ENABLE_SME
+void copy_production_softmax_diag(
+    SoftmaxDiagStats& dst,
+    const fuxi_nova::model::sme::SoftmaxDiagStats& src) {
+    dst.sampled = src.sampled;
+    dst.lt_neg20 = src.lt_neg20;
+    dst.lt_neg40 = src.lt_neg40;
+    dst.lt_neg80 = src.lt_neg80;
+    dst.lt_neg100 = src.lt_neg100;
+    dst.lt_neg700 = src.lt_neg700;
+    dst.masked_skipped = src.masked_skipped;
+    dst.min_arg = src.min_arg;
+    dst.max_arg = src.max_arg;
 }
 
-#if FUXI_NOVA_ENABLE_SME
-void run_attention_slice_sme(
-    const PackedQkv& qkv,
-    std::vector<std::uint16_t>& output,
-    const float* mask,
-    int window,
-    int head,
-    AttentionScratch& scratch,
-    AttentionWorkerTimings& timings) {
-    ++timings.slices;
-    if (mask != nullptr) {
-        ++timings.masked_slices;
+AttentionTimings to_bench_attention_timings(
+    const fuxi_nova::model::sme::AttentionCoreSmeTimings& production_timings) {
+    AttentionTimings out;
+    out.input_pack_thread_avg_ms = production_timings.input_pack_thread_avg_ms;
+    out.qk_thread_avg_ms = production_timings.qk_thread_avg_ms;
+    out.softmax_thread_avg_ms = production_timings.softmax_thread_avg_ms;
+    out.softmax_thread_min_ms = production_timings.softmax_thread_min_ms;
+    out.softmax_thread_max_ms = production_timings.softmax_thread_max_ms;
+    out.p_pack_thread_avg_ms = production_timings.p_pack_thread_avg_ms;
+    out.pv_thread_avg_ms = production_timings.pv_thread_avg_ms;
+    out.worker_thread_avg_total_ms = production_timings.worker_thread_avg_total_ms;
+    out.wall_ms = production_timings.wall_ms;
+    out.masked_slices = production_timings.masked_slices;
+    copy_production_softmax_diag(out.softmax_diag, production_timings.softmax_diag);
+    return out;
+}
+
+PipelineTimings to_bench_pipeline_timings(
+    const fuxi_nova::model::sme::AttentionPipelineSmeTimings& production_timings) {
+    PipelineTimings out;
+    out.projection_pack_only_ms = production_timings.projection_pack_only_ms;
+    out.projection_ms = production_timings.projection_ms;
+    out.rope_pack_ms = production_timings.rope_pack_ms;
+    out.attention = to_bench_attention_timings(production_timings.attention);
+    out.wo.input_layout_ms = production_timings.wo.input_layout_ms;
+    out.wo.projection_ms = production_timings.wo.projection_ms;
+    out.wo.total_ms = production_timings.wo.total_ms;
+    out.total_ms = production_timings.total_ms;
+    return out;
+}
+
+FfnTimings to_bench_ffn_timings(
+    const fuxi_nova::model::sme::FfnSmeTimings& production_timings) {
+    FfnTimings out;
+    out.w1_ms = production_timings.w1_ms;
+    out.w3_ms = production_timings.w3_ms;
+    out.gate_ms = production_timings.gate_ms;
+    out.w2_ms = production_timings.w2_ms;
+    out.total_ms = production_timings.total_ms;
+    return out;
+}
+
+BlockTimings to_bench_block_timings(
+    const fuxi_nova::model::sme::SwinBlockSmeTimings& production_timings) {
+    BlockTimings out;
+    out.norm1_ms = production_timings.norm1_ms;
+    out.token_to_windows_ms = production_timings.shift_to_attention_ms;
+    out.attention = to_bench_pipeline_timings(production_timings.attention);
+    out.windows_to_token_ms = production_timings.unshift_from_attention_ms;
+    out.residual1_ms = production_timings.residual1_ms;
+    out.norm2_ms = production_timings.norm2_ms;
+    out.ffn = to_bench_ffn_timings(production_timings.ffn);
+    out.residual2_ms = production_timings.residual2_ms;
+    out.total_ms = production_timings.total_ms;
+    return out;
+}
+
+void print_swin_block_chain_progress(
+    int block,
+    bool shifted,
+    const fuxi_nova::model::sme::SwinBlockSmeTimings* timing,
+    const void* user) {
+    const char* prefix = static_cast<const char*>(user);
+    if (timing == nullptr) {
+        std::cout << "  " << prefix << "_progress run_block_begin block="
+                  << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                  << " shifted=" << (shifted ? "yes" : "no") << "\n";
+        return;
     }
-    const auto pack_begin = Clock::now();
-    prepare_attention_slice_inputs(qkv, window, head, scratch);
-    const auto pack_end = Clock::now();
-
-    fuxi_nova::kernels::sme::gemm_4za_packed(
-        kPaddedTokens,
-        kPaddedTokens,
-        kHeadDim,
-        scratch.q_packed.data(),
-        scratch.kt_packed.data(),
-        scratch.s.data(),
-        kPaddedTokens);
-    const auto qk_end = Clock::now();
-
-    softmax_valid_bf16(
-        scratch.s.data(),
-        mask,
-        scratch.p.data(),
-        scratch.softmax_scratch.data(),
-        &timings.softmax_diag);
-    const auto softmax_end = Clock::now();
-
-    pack_a_2way(scratch.p.data(), scratch.p_packed.data(), kPaddedTokens, kPaddedTokens);
-    const auto p_pack_end = Clock::now();
-
-    std::uint16_t* o = output.data() + packed_index(window, head, 0, 0);
-    fuxi_nova::kernels::sme::gemm_4za_packed(
-        kPaddedTokens,
-        kHeadDim,
-        kPaddedTokens,
-        scratch.p_packed.data(),
-        scratch.v_packed.data(),
-        o,
-        kHeadDim);
-    const auto pv_end = Clock::now();
-
-    timings.input_pack_ms += elapsed_ms(pack_begin, pack_end);
-    timings.qk_ms += elapsed_ms(pack_end, qk_end);
-    timings.softmax_ms += elapsed_ms(qk_end, softmax_end);
-    timings.p_pack_ms += elapsed_ms(softmax_end, p_pack_end);
-    timings.pv_ms += elapsed_ms(p_pack_end, pv_end);
+    std::cout << "  " << prefix << "_progress run_block_done  block="
+              << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+              << " wall_ms=" << std::fixed << std::setprecision(3)
+              << timing->total_ms
+              << " attn_ms=" << timing->attention.total_ms
+              << " ffn_ms=" << timing->ffn.total_ms
+              << "\n";
 }
 
 AttentionTimings run_attention_core_sme(
@@ -1418,54 +1319,38 @@ AttentionTimings run_attention_core_sme(
     int windows,
     ThreadTeam& team,
     std::vector<AttentionScratch>& scratch_by_thread) {
-    const int slices = windows * kHeads;
-    std::vector<AttentionWorkerTimings> worker_timings(static_cast<std::size_t>(team.size()));
-
-    const auto wall_begin = Clock::now();
-    const int workers = team.size();
-    team.run_indexed(workers, [&](int tid, int, int) {
+    std::vector<fuxi_nova::model::sme::AttentionCoreScratchView> scratch_views(
+        static_cast<std::size_t>(team.size()));
+    for (int tid = 0; tid < team.size(); ++tid) {
         AttentionScratch& scratch = scratch_by_thread[static_cast<std::size_t>(tid)];
-        AttentionWorkerTimings& local_timing = worker_timings[static_cast<std::size_t>(tid)];
-        for (int task = tid; task < slices; task += workers) {
-            const int window = task / kHeads;
-            const int head = task % kHeads;
-            const float* mask = (odd_last_row_mask && is_last_latitude_window(window)) ? shifted_last_row_mask : nullptr;
-            run_attention_slice_sme(qkv, output, mask, window, head, scratch, local_timing);
-        }
-    });
-    const auto wall_end = Clock::now();
-
-    AttentionWorkerTimings sum;
-    double softmax_min = std::numeric_limits<double>::infinity();
-    double softmax_max = 0.0;
-    for (const AttentionWorkerTimings& timing : worker_timings) {
-        sum.input_pack_ms += timing.input_pack_ms;
-        sum.qk_ms += timing.qk_ms;
-        sum.softmax_ms += timing.softmax_ms;
-        sum.p_pack_ms += timing.p_pack_ms;
-        sum.pv_ms += timing.pv_ms;
-        sum.slices += timing.slices;
-        sum.masked_slices += timing.masked_slices;
-        merge_softmax_diag(sum.softmax_diag, timing.softmax_diag);
-        softmax_min = std::min(softmax_min, timing.softmax_ms);
-        softmax_max = std::max(softmax_max, timing.softmax_ms);
+        scratch_views[static_cast<std::size_t>(tid)] =
+            fuxi_nova::model::sme::AttentionCoreScratchView{
+                scratch.q_packed.data(),
+                scratch.kt_rowmajor.data(),
+                scratch.kt_packed.data(),
+                scratch.v_packed.data(),
+                scratch.s.data(),
+                scratch.p.data(),
+                scratch.p_packed.data(),
+                scratch.softmax_scratch.data(),
+            };
     }
 
-    AttentionTimings out;
-    const double inv_threads = 1.0 / static_cast<double>(team.size());
-    out.input_pack_thread_avg_ms = sum.input_pack_ms * inv_threads;
-    out.qk_thread_avg_ms = sum.qk_ms * inv_threads;
-    out.softmax_thread_avg_ms = sum.softmax_ms * inv_threads;
-    out.softmax_thread_min_ms = softmax_min == std::numeric_limits<double>::infinity() ? 0.0 : softmax_min;
-    out.softmax_thread_max_ms = softmax_max;
-    out.p_pack_thread_avg_ms = sum.p_pack_ms * inv_threads;
-    out.pv_thread_avg_ms = sum.pv_ms * inv_threads;
-    out.worker_thread_avg_total_ms =
-        (sum.input_pack_ms + sum.qk_ms + sum.softmax_ms + sum.p_pack_ms + sum.pv_ms) * inv_threads;
-    out.wall_ms = elapsed_ms(wall_begin, wall_end);
-    out.masked_slices = sum.masked_slices;
-    out.softmax_diag = sum.softmax_diag;
-    return out;
+    const fuxi_nova::model::sme::AttentionCoreSmeTimings production_timings =
+        fuxi_nova::model::sme::run_attention_core(
+            fuxi_nova::model::sme::AttentionCoreSmeArgs{
+                qkv.q.data(),
+                qkv.k.data(),
+                qkv.v.data(),
+                output.data(),
+                shifted_last_row_mask,
+                odd_last_row_mask,
+                windows,
+            },
+            team,
+            scratch_views.data());
+
+    return to_bench_attention_timings(production_timings);
 }
 
 double run_output_packed_to_wo_input(
@@ -1473,24 +1358,13 @@ double run_output_packed_to_wo_input(
     std::vector<std::uint16_t>& wo_input,
     int windows,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    team.run(windows, [&](int window_begin, int window_end) {
-        for (int window = window_begin; window < window_end; ++window) {
-            for (int token = 0; token < kValidTokens; ++token) {
-                std::uint16_t* dst =
-                    wo_input.data() + (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden;
-                for (int head = 0; head < kHeads; ++head) {
-                    const std::uint16_t* src = output_packed.data() + packed_index(window, head, token, 0);
-                    std::memcpy(
-                        dst + head * kHeadDim,
-                        src,
-                        static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t));
-                }
-            }
-        }
-    });
-    const auto end = Clock::now();
-    return elapsed_ms(begin, end);
+    return fuxi_nova::output_packed_to_wo_input_bf16(
+        fuxi_nova::OutputPackedToWoInputArgs{
+            output_packed.data(),
+            wo_input.data(),
+            windows,
+        },
+        team);
 }
 
 bool check_sme_shape(int m, int n, int k, int svcntw, std::string& reason) {
@@ -1552,6 +1426,107 @@ PipelineTimings run_sme_full_flow(
     std::vector<AttentionScratch>& attention_scratch,
     PostprocessKernel post_kernel,
     int repeat) {
+    if (post_kernel == PostprocessKernel::Scalar) {
+        std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> scratch_views(
+            static_cast<std::size_t>(team.size()));
+        for (int tid = 0; tid < team.size(); ++tid) {
+            PostprocessScratch& post = post_scratch[static_cast<std::size_t>(tid)];
+            AttentionScratch& attention = attention_scratch[static_cast<std::size_t>(tid)];
+            scratch_views[static_cast<std::size_t>(tid)] =
+                fuxi_nova::model::sme::AttentionPipelineScratchView{
+                    fuxi_nova::RopePackScratchView{
+                        post.q.data(),
+                        post.k.data(),
+                        post.v.data(),
+                    },
+                    fuxi_nova::model::sme::AttentionCoreScratchView{
+                        attention.q_packed.data(),
+                        attention.kt_rowmajor.data(),
+                        attention.kt_packed.data(),
+                        attention.v_packed.data(),
+                        attention.s.data(),
+                        attention.p.data(),
+                        attention.p_packed.data(),
+                        attention.softmax_scratch.data(),
+                    },
+                };
+        }
+
+        PipelineTimings total;
+        for (int i = 0; i < repeat; ++i) {
+            const fuxi_nova::model::sme::AttentionPipelineSmeTimings production_timings =
+                fuxi_nova::model::sme::run_attention_pipeline_window_major(
+                    fuxi_nova::model::sme::AttentionPipelineSmeArgs{
+                        hidden.data(),
+                        weight_packed.data(),
+                        fused.data(),
+                        fuxi_nova::PackedQkvView{
+                            packed.q.data(),
+                            packed.k.data(),
+                            packed.v.data(),
+                            windows,
+                        },
+                        output.data(),
+                        enable_wo ? wo_weight_packed.data() : nullptr,
+                        enable_wo ? wo_input.data() : nullptr,
+                        enable_wo ? wo_output.data() : nullptr,
+                        enable_wo,
+                        cos_values.data(),
+                        sin_values.data(),
+                        shifted_last_row_mask.data(),
+                        odd_last_row_mask,
+                        m,
+                        windows,
+                        m_block,
+                        true,
+                    },
+                    team,
+                    projection_scratch.ptrs.data(),
+                    scratch_views.data());
+            const PipelineTimings current = to_bench_pipeline_timings(production_timings);
+            total.projection_pack_only_ms += current.projection_pack_only_ms;
+            total.projection_ms += current.projection_ms;
+            total.rope_pack_ms += current.rope_pack_ms;
+            total.attention.input_pack_thread_avg_ms += current.attention.input_pack_thread_avg_ms;
+            total.attention.qk_thread_avg_ms += current.attention.qk_thread_avg_ms;
+            total.attention.softmax_thread_avg_ms += current.attention.softmax_thread_avg_ms;
+            total.attention.softmax_thread_min_ms += current.attention.softmax_thread_min_ms;
+            total.attention.softmax_thread_max_ms += current.attention.softmax_thread_max_ms;
+            total.attention.p_pack_thread_avg_ms += current.attention.p_pack_thread_avg_ms;
+            total.attention.pv_thread_avg_ms += current.attention.pv_thread_avg_ms;
+            total.attention.worker_thread_avg_total_ms +=
+                current.attention.worker_thread_avg_total_ms;
+            total.attention.wall_ms += current.attention.wall_ms;
+            total.attention.masked_slices += current.attention.masked_slices;
+            merge_softmax_diag(total.attention.softmax_diag, current.attention.softmax_diag);
+            total.wo.input_layout_ms += current.wo.input_layout_ms;
+            total.wo.projection_ms += current.wo.projection_ms;
+            total.wo.total_ms += current.wo.total_ms;
+            total.total_ms += current.total_ms;
+        }
+
+        const double inv = 1.0 / static_cast<double>(repeat);
+        total.projection_pack_only_ms *= inv;
+        total.projection_ms *= inv;
+        total.rope_pack_ms *= inv;
+        total.attention.input_pack_thread_avg_ms *= inv;
+        total.attention.qk_thread_avg_ms *= inv;
+        total.attention.softmax_thread_avg_ms *= inv;
+        total.attention.softmax_thread_min_ms *= inv;
+        total.attention.softmax_thread_max_ms *= inv;
+        total.attention.p_pack_thread_avg_ms *= inv;
+        total.attention.pv_thread_avg_ms *= inv;
+        total.attention.worker_thread_avg_total_ms *= inv;
+        total.attention.wall_ms *= inv;
+        total.attention.masked_slices =
+            static_cast<int>(std::llround(static_cast<double>(total.attention.masked_slices) * inv));
+        total.wo.input_layout_ms *= inv;
+        total.wo.projection_ms *= inv;
+        total.wo.total_ms *= inv;
+        total.total_ms *= inv;
+        return total;
+    }
+
     PipelineTimings total;
     const int m_blocks = m / m_block;
     for (int i = 0; i < repeat; ++i) {
@@ -1676,26 +1651,16 @@ double run_rmsnorm_scale(
     const float* scale,
     std::vector<std::uint16_t>& output,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    team.run(kTokens, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const std::uint16_t* src = input.data() + static_cast<std::size_t>(row) * kHidden;
-            std::uint16_t* dst = output.data() + static_cast<std::size_t>(row) * kHidden;
-            double sum_sq = 0.0;
-            for (int col = 0; col < kHidden; ++col) {
-                const float value = bf16_to_f32(src[col]);
-                sum_sq += static_cast<double>(value) * static_cast<double>(value);
-            }
-            const float inv_rms =
-                1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(kHidden)) + 1.0e-6f);
-            for (int col = 0; col < kHidden; ++col) {
-                const float value =
-                    bf16_to_f32(src[col]) * inv_rms * bf16_to_f32(norm_weight[col]) * (1.0f + scale[col]);
-                dst[col] = f32_to_bf16(value);
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::run_rmsnorm_scale_bf16(
+        fuxi_nova::RmsNormScaleArgs{
+            input.data(),
+            norm_weight.data(),
+            scale,
+            output.data(),
+            kTokens,
+            kHidden,
+        },
+        team);
 }
 
 double run_token_to_attention_windows(
@@ -1765,24 +1730,11 @@ double run_token_major_to_window_major_adapter(
     const std::vector<T>& token_major,
     std::vector<T>& window_major,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
-        for (int window = window_begin; window < window_end; ++window) {
-            const int window_h = window / kWindowGridW;
-            const int window_w = window % kWindowGridW;
-            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
-                const int h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
-                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
-                    const int w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const T* src = token_major.data() + (static_cast<std::size_t>(h) * kGridW + w) * kHidden;
-                    T* dst = window_major.data() + (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden;
-                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(T));
-                }
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::hidden_token_major_to_window_major_bytes(
+        token_major.data(),
+        window_major.data(),
+        sizeof(T),
+        team);
 }
 
 template <typename T>
@@ -1790,84 +1742,31 @@ double run_window_major_to_token_major_adapter(
     const std::vector<T>& window_major,
     std::vector<T>& token_major,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
-        for (int window = window_begin; window < window_end; ++window) {
-            const int window_h = window / kWindowGridW;
-            const int window_w = window % kWindowGridW;
-            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
-                const int h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
-                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
-                    const int w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const T* src = window_major.data() + (static_cast<std::size_t>(window) * kValidTokens + token) * kHidden;
-                    T* dst = token_major.data() + (static_cast<std::size_t>(h) * kGridW + w) * kHidden;
-                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(T));
-                }
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::hidden_window_major_to_token_major_bytes(
+        window_major.data(),
+        token_major.data(),
+        sizeof(T),
+        team);
 }
 
 double run_window_major_to_shifted_window_major(
     const std::vector<std::uint16_t>& canonical,
     std::vector<std::uint16_t>& shifted_windows,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int shift_h = fuxi_nova::StaticConfig::kWindowH / 2;
-    const int shift_w = fuxi_nova::StaticConfig::kWindowW / 2;
-    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
-        for (int window = window_begin; window < window_end; ++window) {
-            const int window_h = window / kWindowGridW;
-            const int window_w = window % kWindowGridW;
-            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
-                const int shifted_h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
-                const int src_h = (shifted_h + shift_h) % kGridH;
-                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
-                    const int shifted_w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const int src_w = (shifted_w + shift_w) % kGridW;
-                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const std::size_t src_row = window_major_row_from_hw(src_h, src_w);
-                    const std::size_t dst_row = static_cast<std::size_t>(window) * kValidTokens + token;
-                    const std::uint16_t* src = canonical.data() + src_row * kHidden;
-                    std::uint16_t* dst = shifted_windows.data() + dst_row * kHidden;
-                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t));
-                }
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::hidden_window_major_to_shifted_window_major_bf16(
+        canonical.data(),
+        shifted_windows.data(),
+        team);
 }
 
 double run_shifted_window_major_to_window_major(
     const std::vector<std::uint16_t>& shifted_windows,
     std::vector<std::uint16_t>& canonical,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int shift_h = fuxi_nova::StaticConfig::kWindowH / 2;
-    const int shift_w = fuxi_nova::StaticConfig::kWindowW / 2;
-    team.run(kWindowsTotal, [&](int window_begin, int window_end) {
-        for (int window = window_begin; window < window_end; ++window) {
-            const int window_h = window / kWindowGridW;
-            const int window_w = window % kWindowGridW;
-            for (int local_h = 0; local_h < fuxi_nova::StaticConfig::kWindowH; ++local_h) {
-                const int shifted_h = window_h * fuxi_nova::StaticConfig::kWindowH + local_h;
-                const int dst_h = (shifted_h + shift_h) % kGridH;
-                for (int local_w = 0; local_w < fuxi_nova::StaticConfig::kWindowW; ++local_w) {
-                    const int shifted_w = window_w * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const int dst_w = (shifted_w + shift_w) % kGridW;
-                    const int token = local_h * fuxi_nova::StaticConfig::kWindowW + local_w;
-                    const std::size_t src_row = static_cast<std::size_t>(window) * kValidTokens + token;
-                    const std::size_t dst_row = window_major_row_from_hw(dst_h, dst_w);
-                    const std::uint16_t* src = shifted_windows.data() + src_row * kHidden;
-                    std::uint16_t* dst = canonical.data() + dst_row * kHidden;
-                    std::memcpy(dst, src, static_cast<std::size_t>(kHidden) * sizeof(std::uint16_t));
-                }
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::hidden_shifted_window_major_to_window_major_bf16(
+        shifted_windows.data(),
+        canonical.data(),
+        team);
 }
 
 double run_residual_gate(
@@ -1876,40 +1775,16 @@ double run_residual_gate(
     const float* gate,
     std::vector<std::uint16_t>& output,
     ThreadTeam& team) {
-    const auto begin = Clock::now();
-    team.run(kTokens, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const std::uint16_t* residual_row = residual.data() + static_cast<std::size_t>(row) * kHidden;
-            const std::uint16_t* branch_row = branch.data() + static_cast<std::size_t>(row) * kHidden;
-            std::uint16_t* dst = output.data() + static_cast<std::size_t>(row) * kHidden;
-            for (int col = 0; col < kHidden; ++col) {
-                const float value = bf16_to_f32(residual_row[col]) + gate[col] * bf16_to_f32(branch_row[col]);
-                dst[col] = f32_to_bf16(value);
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
-double run_silu_gate_inplace(
-    std::uint16_t* w1_gate,
-    const std::uint16_t* w3,
-    std::size_t count,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int chunks = std::max(1, team.size() * 16);
-    team.run(chunks, [&](int chunk_begin, int chunk_end) {
-        for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
-            const std::size_t start = (count * static_cast<std::size_t>(chunk)) / static_cast<std::size_t>(chunks);
-            const std::size_t finish = (count * static_cast<std::size_t>(chunk + 1)) / static_cast<std::size_t>(chunks);
-            for (std::size_t i = start; i < finish; ++i) {
-                const float lhs = bf16_to_f32(w1_gate[i]);
-                const float rhs = bf16_to_f32(w3[i]);
-                w1_gate[i] = f32_to_bf16(fuxi_nova::silu_selected(lhs) * rhs);
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
+    return fuxi_nova::run_residual_gate_bf16(
+        fuxi_nova::ResidualGateArgs{
+            residual.data(),
+            branch.data(),
+            gate,
+            output.data(),
+            kTokens,
+            kHidden,
+        },
+        team);
 }
 
 FfnTimings run_sme_ffn_token_flow(
@@ -1923,69 +1798,25 @@ FfnTimings run_sme_ffn_token_flow(
     int m_block,
     ThreadTeam& team,
     ProjectionScratch& scratch) {
-    FfnTimings timings;
-    const int m_blocks = kTokens / m_block;
-    const auto total_begin = Clock::now();
+    const fuxi_nova::model::sme::FfnSmeTimings production_timings =
+        fuxi_nova::model::sme::run_ffn_token_flow(
+            fuxi_nova::model::sme::FfnSmeArgs{
+                input.data(),
+                w1_packed.data(),
+                w3_packed.data(),
+                w2_packed.data(),
+                w1_gate.data(),
+                w3_out.data(),
+                output.data(),
+                kTokens,
+                m_block,
+                kHidden,
+                kFfnHidden,
+            },
+            team,
+            scratch.ptrs.data());
 
-    const auto w1_begin = Clock::now();
-    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
-        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
-            block_begin * m_block,
-            block_end * m_block,
-            m_block,
-            kFfnHidden,
-            kHidden,
-            input.data(),
-            kHidden,
-            w1_packed.data(),
-            w1_gate.data(),
-            kFfnHidden,
-            scratch.ptrs[static_cast<std::size_t>(tid)]);
-    });
-    const auto w1_end = Clock::now();
-
-    const auto w3_begin = Clock::now();
-    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
-        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
-            block_begin * m_block,
-            block_end * m_block,
-            m_block,
-            kFfnHidden,
-            kHidden,
-            input.data(),
-            kHidden,
-            w3_packed.data(),
-            w3_out.data(),
-            kFfnHidden,
-            scratch.ptrs[static_cast<std::size_t>(tid)]);
-    });
-    const auto w3_end = Clock::now();
-
-    const double gate_ms = run_silu_gate_inplace(w1_gate.data(), w3_out.data(), w1_gate.size(), team);
-
-    const auto w2_begin = Clock::now();
-    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
-        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
-            block_begin * m_block,
-            block_end * m_block,
-            m_block,
-            kHidden,
-            kFfnHidden,
-            w1_gate.data(),
-            kFfnHidden,
-            w2_packed.data(),
-            output.data(),
-            kHidden,
-            scratch.ptrs[static_cast<std::size_t>(tid)]);
-    });
-    const auto w2_end = Clock::now();
-
-    timings.w1_ms = elapsed_ms(w1_begin, w1_end);
-    timings.w3_ms = elapsed_ms(w3_begin, w3_end);
-    timings.gate_ms = gate_ms;
-    timings.w2_ms = elapsed_ms(w2_begin, w2_end);
-    timings.total_ms = elapsed_ms(total_begin, w2_end);
-    return timings;
+    return to_bench_ffn_timings(production_timings);
 }
 
 void accumulate_pipeline(BlockTimings& total, const PipelineTimings& value) {
@@ -2212,6 +2043,90 @@ BlockTimings run_sme_block_flow_window_major(
     std::vector<std::uint16_t>& w3_out,
     std::vector<std::uint16_t>& ffn_output,
     std::vector<std::uint16_t>& block_output) {
+    if (post_kernel == PostprocessKernel::Scalar) {
+        std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> scratch_views(
+            static_cast<std::size_t>(team.size()));
+        for (int tid = 0; tid < team.size(); ++tid) {
+            PostprocessScratch& post = post_scratch[static_cast<std::size_t>(tid)];
+            AttentionScratch& attention = attention_scratch[static_cast<std::size_t>(tid)];
+            scratch_views[static_cast<std::size_t>(tid)] =
+                fuxi_nova::model::sme::AttentionPipelineScratchView{
+                    fuxi_nova::RopePackScratchView{
+                        post.q.data(),
+                        post.k.data(),
+                        post.v.data(),
+                    },
+                    fuxi_nova::model::sme::AttentionCoreScratchView{
+                        attention.q_packed.data(),
+                        attention.kt_rowmajor.data(),
+                        attention.kt_packed.data(),
+                        attention.v_packed.data(),
+                        attention.s.data(),
+                        attention.p.data(),
+                        attention.p_packed.data(),
+                        attention.softmax_scratch.data(),
+                    },
+                };
+        }
+
+        BlockTimings total;
+        for (int i = 0; i < repeat; ++i) {
+            const fuxi_nova::model::sme::SwinBlockSmeTimings production_timings =
+                fuxi_nova::model::sme::run_swin_block_window_major(
+                    fuxi_nova::model::sme::SwinBlockSmeArgs{
+                        block_input.data(),
+                        block_output.data(),
+                        scale1,
+                        gate1,
+                        scale2,
+                        gate2,
+                        norm1_weight.data(),
+                        norm2_weight.data(),
+                        qkv_weight_packed.data(),
+                        wo_weight_packed.data(),
+                        w1_packed.data(),
+                        w3_packed.data(),
+                        w2_packed.data(),
+                        cos_values.data(),
+                        sin_values.data(),
+                        shifted_last_row_mask.data(),
+                        fuxi_nova::model::sme::SwinBlockWorkspaceView{
+                            norm1_out.data(),
+                            shifted_attn_input.data(),
+                            fused.data(),
+                            fuxi_nova::PackedQkvView{
+                                packed.q.data(),
+                                packed.k.data(),
+                                packed.v.data(),
+                                kWindowsTotal,
+                            },
+                            attn_packed_output.data(),
+                            wo_input.data(),
+                            attn_windows_output.data(),
+                            attn_canonical_output.data(),
+                            after_attn.data(),
+                            norm2_out.data(),
+                            w1_gate.data(),
+                            w3_out.data(),
+                            ffn_output.data(),
+                        },
+                        shifted,
+                        kTokens,
+                        kWindowsTotal,
+                        m_block,
+                        true,
+                    },
+                    team,
+                    projection_scratch.ptrs.data(),
+                    scratch_views.data());
+            accumulate_block_timing(total, to_bench_block_timings(production_timings));
+        }
+
+        const double inv = 1.0 / static_cast<double>(repeat);
+        scale_block_timing(total, inv);
+        return total;
+    }
+
     BlockTimings total;
     const int m = kTokens;
     for (int i = 0; i < repeat; ++i) {
@@ -2554,12 +2469,11 @@ void compute_silu_embed(
     std::vector<float>& silu_embed,
     ThreadTeam& team) {
     silu_embed.resize(embed.size());
-    team.run(kHidden, [&](int begin, int end) {
-        for (int i = begin; i < end; ++i) {
-            silu_embed[static_cast<std::size_t>(i)] =
-                fuxi_nova::silu_selected(embed[static_cast<std::size_t>(i)]);
-        }
-    });
+    fuxi_nova::compute_silu_embed(
+        embed.data(),
+        static_cast<int>(embed.size()),
+        silu_embed.data(),
+        team);
 }
 
 void compute_adaln_modulation_bf16(
@@ -2570,54 +2484,16 @@ void compute_adaln_modulation_bf16(
     ThreadTeam& team) {
     constexpr int kRows = 4 * kHidden;
     modulation.resize(static_cast<std::size_t>(kRows));
-    team.run(kRows, [&](int begin, int end) {
-        for (int row = begin; row < end; ++row) {
-            const std::uint16_t* weight_row =
-                weight.data() + static_cast<std::size_t>(row) * kHidden;
-            float acc = bf16_to_f32(bias[static_cast<std::size_t>(row)]);
-            for (int k = 0; k < kHidden; ++k) {
-                acc = std::fma(
-                    bf16_to_f32(weight_row[static_cast<std::size_t>(k)]),
-                    silu_embed[static_cast<std::size_t>(k)],
-                    acc);
-            }
-            modulation[static_cast<std::size_t>(row)] = acc;
-        }
-    });
+    fuxi_nova::compute_adaln_modulation_bf16(
+        silu_embed.data(),
+        weight.data(),
+        bias.data(),
+        kRows,
+        modulation.data(),
+        team);
 }
 
-double compute_final_modulation_bf16(
-    const std::vector<float>& silu_embed,
-    const std::vector<std::uint16_t>& weight,
-    const std::vector<std::uint16_t>& bias,
-    std::vector<float>& modulation,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int rows = 2 * kHidden;
-    modulation.resize(static_cast<std::size_t>(rows));
-    team.run(rows, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const std::uint16_t* weight_row =
-                weight.data() + static_cast<std::size_t>(row) * kHidden;
-            float acc = bf16_to_f32(bias[static_cast<std::size_t>(row)]);
-            for (int k = 0; k < kHidden; ++k) {
-                acc = std::fma(
-                    bf16_to_f32(weight_row[static_cast<std::size_t>(k)]),
-                    silu_embed[static_cast<std::size_t>(k)],
-                    acc);
-            }
-            modulation[static_cast<std::size_t>(row)] = acc;
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
-struct FinalAdalnTimings {
-    double silu_ms = 0.0;
-    double modulation_ms = 0.0;
-    double layernorm_affine_residual_ms = 0.0;
-    double total_ms = 0.0;
-};
+using FinalAdalnTimings = fuxi_nova::FinalAdalnTimings;
 
 FinalAdalnTimings run_final_adaln_residual_bf16(
     const std::vector<float>& embed,
@@ -2628,59 +2504,22 @@ FinalAdalnTimings run_final_adaln_residual_bf16(
     std::vector<std::uint16_t>& final_h,
     std::vector<float>& final_modulation,
     ThreadTeam& team) {
-    FinalAdalnTimings timings;
-    const auto total_begin = Clock::now();
-
     std::vector<float> silu_embed;
-    const auto silu_begin = Clock::now();
-    compute_silu_embed(embed, silu_embed, team);
-    timings.silu_ms = elapsed_ms(silu_begin, Clock::now());
-
-    timings.modulation_ms =
-        compute_final_modulation_bf16(silu_embed, final_weight, final_bias, final_modulation, team);
-
-    const auto body_begin = Clock::now();
     final_h.resize(block29_token_major.size());
-    const float* scale = final_modulation.data();
-    const float* shift = final_modulation.data() + kHidden;
-    team.run(kTokens, [&](int token_begin, int token_end) {
-        for (int token = token_begin; token < token_end; ++token) {
-            const std::uint16_t* src =
-                block29_token_major.data() + static_cast<std::size_t>(token) * kHidden;
-            const std::uint16_t* residual =
-                h0_token_major.data() + static_cast<std::size_t>(token) * kHidden;
-            std::uint16_t* dst =
-                final_h.data() + static_cast<std::size_t>(token) * kHidden;
-
-            double sum = 0.0;
-            for (int d = 0; d < kHidden; ++d) {
-                sum += bf16_to_f32(src[static_cast<std::size_t>(d)]);
-            }
-            const double mean = sum / static_cast<double>(kHidden);
-
-            double var_sum = 0.0;
-            for (int d = 0; d < kHidden; ++d) {
-                const double diff =
-                    static_cast<double>(bf16_to_f32(src[static_cast<std::size_t>(d)])) - mean;
-                var_sum += diff * diff;
-            }
-            const double var = var_sum / static_cast<double>(kHidden - 1);
-            const float inv_std = 1.0f / std::sqrt(static_cast<float>(var) + 1.0e-6f);
-
-            for (int d = 0; d < kHidden; ++d) {
-                const std::size_t idx = static_cast<std::size_t>(d);
-                const float norm =
-                    static_cast<float>(static_cast<double>(bf16_to_f32(src[idx])) - mean) * inv_std;
-                const std::uint16_t norm_bf16 = f32_to_bf16(norm);
-                const std::uint16_t affine_bf16 =
-                    f32_to_bf16(bf16_to_f32(norm_bf16) * (1.0f + scale[idx]) + shift[idx]);
-                dst[idx] = f32_to_bf16(bf16_to_f32(affine_bf16) + bf16_to_f32(residual[idx]));
-            }
-        }
-    });
-    timings.layernorm_affine_residual_ms = elapsed_ms(body_begin, Clock::now());
-    timings.total_ms = elapsed_ms(total_begin, Clock::now());
-    return timings;
+    final_modulation.resize(static_cast<std::size_t>(2) * kHidden);
+    silu_embed.resize(kHidden);
+    return fuxi_nova::run_final_adaln_residual_bf16(
+        fuxi_nova::FinalAdalnResidualArgs{
+            embed.data(),
+            block29_token_major.data(),
+            h0_token_major.data(),
+            final_weight.data(),
+            final_bias.data(),
+            final_h.data(),
+            final_modulation.data(),
+            silu_embed.data(),
+        },
+        team);
 }
 
 struct Stage10ConvTimings {
@@ -2932,44 +2771,6 @@ Stage10ConvTimings run_stage10_conv_embed(
 #endif
 }
 
-double scatter_deconv_head(
-    const std::vector<std::uint16_t>& gemm,
-    const std::vector<std::uint16_t>& bias,
-    int out_ch,
-    int channel_offset,
-    std::vector<float>& output,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int cols = out_ch * kDeconvKernel * kDeconvKernel;
-    team.run(out_ch, [&](int channel_begin, int channel_end) {
-        for (int oc = channel_begin; oc < channel_end; ++oc) {
-            float* plane = output.data() + static_cast<std::size_t>(channel_offset + oc) * kImageH * kImageW;
-            std::fill(plane, plane + static_cast<std::size_t>(kImageH) * kImageW, bf16_to_f32(bias[static_cast<std::size_t>(oc)]));
-            for (int ih = 0; ih < kGridH; ++ih) {
-                for (int iw = 0; iw < kGridW; ++iw) {
-                    const int token = ih * kGridW + iw;
-                    const std::uint16_t* row = gemm.data() + static_cast<std::size_t>(token) * cols;
-                    for (int kh = 0; kh < kDeconvKernel; ++kh) {
-                        const int oh = ih * kDeconvStride - kDeconvPad + kh;
-                        if (oh < 0 || oh >= kImageH) {
-                            continue;
-                        }
-                        for (int kw = 0; kw < kDeconvKernel; ++kw) {
-                            const int ow = iw * kDeconvStride - kDeconvPad + kw;
-                            if (ow < 0 || ow >= kImageW) {
-                                continue;
-                            }
-                            const int col = (oc * kDeconvKernel + kh) * kDeconvKernel + kw;
-                            plane[static_cast<std::size_t>(oh) * kImageW + ow] += bf16_to_f32(row[col]);
-                        }
-                    }
-                }
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
 Stage10DeconvTimings run_stage10_deconv_head(
     const char* label,
     const std::vector<std::uint16_t>& hidden,
@@ -2982,17 +2783,46 @@ Stage10DeconvTimings run_stage10_deconv_head(
     int m_block,
     ThreadTeam& team,
     ProjectionScratch& scratch) {
+#if FUXI_NOVA_ENABLE_SME
+    fuxi_nova::model::sme::DeconvHeadSmeArgs args;
+    args.hidden = hidden.data();
+    args.weight_packed = weight_packed.data();
+    args.bias = bias.data();
+    args.gemm = gemm.data();
+    args.output_fuxi85 = output.data();
+    args.out_channels = out_ch;
+    args.channel_offset = channel_offset;
+    args.m_block = m_block;
+    args.hidden_dim = kHidden;
+
+    const fuxi_nova::model::sme::DeconvSmeTimings production_timings =
+        fuxi_nova::model::sme::run_deconv_head_to_fuxi(
+            args,
+            team,
+            scratch.ptrs.data());
+
     Stage10DeconvTimings timings;
-    const int cols = out_ch * kDeconvKernel * kDeconvKernel;
-    const auto gemm_begin = Clock::now();
-    run_stage10_sme_gemm(kTokens, cols, kHidden, m_block, hidden.data(), kHidden, weight_packed.data(), gemm.data(), cols, team, scratch);
-    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
-    timings.scatter_ms = scatter_deconv_head(gemm, bias, out_ch, channel_offset, output, team);
+    timings.gemm_ms = production_timings.gemm_ms;
+    timings.scatter_ms = production_timings.scatter_ms;
 
     std::cout << "  " << label << "_gemm                " << std::fixed << std::setprecision(6) << timings.gemm_ms << " ms\n";
     std::cout << "  " << label << "_scatter_col2im      " << timings.scatter_ms << " ms\n";
     std::cout << "  " << label << "_total               " << timings.total_ms() << " ms\n";
     return timings;
+#else
+    (void)label;
+    (void)hidden;
+    (void)weight_packed;
+    (void)bias;
+    (void)out_ch;
+    (void)channel_offset;
+    (void)gemm;
+    (void)output;
+    (void)m_block;
+    (void)team;
+    (void)scratch;
+    throw std::runtime_error("SME is disabled");
+#endif
 }
 
 constexpr int kStage10BForcingChannels = 2;
@@ -3379,58 +3209,6 @@ void validate_stage10c_dida_channel_coverage(
     }
 }
 
-double scatter_deconv_subset_to_dida(
-    const std::vector<std::uint16_t>& gemm,
-    const std::vector<std::uint16_t>& bias,
-    const std::vector<int>& selected_local_channels,
-    const std::vector<int>& dida_channels,
-    int fuxi_channel_offset,
-    const std::vector<float>& mean,
-    const std::vector<float>& stddev,
-    std::vector<float>& dida_output,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int out_count = static_cast<int>(selected_local_channels.size());
-    const int cols = out_count * kDeconvKernel * kDeconvKernel;
-    team.run(out_count, [&](int selected_begin, int selected_end) {
-        for (int s = selected_begin; s < selected_end; ++s) {
-            const int local_channel = selected_local_channels[static_cast<std::size_t>(s)];
-            const int fuxi_channel = fuxi_channel_offset + local_channel;
-            const int dida_channel = dida_channels[static_cast<std::size_t>(s)];
-            float* plane = dida_output.data() + static_cast<std::size_t>(dida_channel) * kImageH * kImageW;
-            std::fill(plane, plane + static_cast<std::size_t>(kImageH) * kImageW, bf16_to_f32(bias[static_cast<std::size_t>(local_channel)]));
-            for (int ih = 0; ih < kGridH; ++ih) {
-                for (int iw = 0; iw < kGridW; ++iw) {
-                    const int token = ih * kGridW + iw;
-                    const std::uint16_t* row = gemm.data() + static_cast<std::size_t>(token) * cols;
-                    for (int kh = 0; kh < kDeconvKernel; ++kh) {
-                        const int oh = ih * kDeconvStride - kDeconvPad + kh;
-                        if (oh < 0 || oh >= kImageH) {
-                            continue;
-                        }
-                        for (int kw = 0; kw < kDeconvKernel; ++kw) {
-                            const int ow = iw * kDeconvStride - kDeconvPad + kw;
-                            if (ow < 0 || ow >= kImageW) {
-                                continue;
-                            }
-                            const int col = (s * kDeconvKernel + kh) * kDeconvKernel + kw;
-                            plane[static_cast<std::size_t>(oh) * kImageW + ow] += bf16_to_f32(row[col]);
-                        }
-                    }
-                }
-            }
-
-            const float m = mean[static_cast<std::size_t>(fuxi_channel)];
-            const float st = stddev[static_cast<std::size_t>(fuxi_channel)];
-            const float out_scale = stage10b_is_q_dida_channel(dida_channel) ? 0.001f : 1.0f;
-            for (std::size_t i = 0; i < static_cast<std::size_t>(kImageH) * kImageW; ++i) {
-                plane[i] = (plane[i] * st + m) * out_scale;
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
 Stage10DeconvTimings run_stage10c_deconv_subset_to_dida(
     const char* label,
     const std::vector<std::uint16_t>& hidden,
@@ -3446,26 +3224,53 @@ Stage10DeconvTimings run_stage10c_deconv_subset_to_dida(
     int m_block,
     ThreadTeam& team,
     ProjectionScratch& scratch) {
+#if FUXI_NOVA_ENABLE_SME
+    fuxi_nova::model::sme::DeconvDidaSmeArgs args;
+    args.hidden = hidden.data();
+    args.weight_packed = weight_packed.data();
+    args.bias = bias.data();
+    args.gemm = gemm.data();
+    args.output_dida70 = dida_output.data();
+    args.selected_local_channels = selected_local_channels.data();
+    args.dida_channels = dida_channels.data();
+    args.selected_count = static_cast<int>(selected_local_channels.size());
+    args.fuxi_channel_offset = fuxi_channel_offset;
+    args.mean85 = mean.data();
+    args.std85 = stddev.data();
+    args.m_block = m_block;
+    args.hidden_dim = kHidden;
+
+    const fuxi_nova::model::sme::DeconvSmeTimings production_timings =
+        fuxi_nova::model::sme::run_deconv_subset_to_dida(
+            args,
+            team,
+            scratch.ptrs.data());
+
     Stage10DeconvTimings timings;
-    const int cols = static_cast<int>(selected_local_channels.size()) * kDeconvKernel * kDeconvKernel;
-    const auto gemm_begin = Clock::now();
-    run_stage10_sme_gemm(kTokens, cols, kHidden, m_block, hidden.data(), kHidden, weight_packed.data(), gemm.data(), cols, team, scratch);
-    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
-    timings.scatter_ms = scatter_deconv_subset_to_dida(
-        gemm,
-        bias,
-        selected_local_channels,
-        dida_channels,
-        fuxi_channel_offset,
-        mean,
-        stddev,
-        dida_output,
-        team);
+    timings.gemm_ms = production_timings.gemm_ms;
+    timings.scatter_ms = production_timings.scatter_ms;
 
     std::cout << "  " << label << "_gemm                " << std::fixed << std::setprecision(6) << timings.gemm_ms << " ms\n";
     std::cout << "  " << label << "_scatter_unnorm_dida " << timings.scatter_ms << " ms\n";
     std::cout << "  " << label << "_total               " << timings.total_ms() << " ms\n";
     return timings;
+#else
+    (void)label;
+    (void)hidden;
+    (void)weight_packed;
+    (void)bias;
+    (void)selected_local_channels;
+    (void)dida_channels;
+    (void)fuxi_channel_offset;
+    (void)mean;
+    (void)stddev;
+    (void)gemm;
+    (void)dida_output;
+    (void)m_block;
+    (void)team;
+    (void)scratch;
+    throw std::runtime_error("SME is disabled");
+#endif
 }
 
 bool stage10c_dump_path_enabled(const std::filesystem::path& path) {
@@ -6439,20 +6244,44 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
               << elapsed_ms(static_begin, Clock::now())
               << " ms (offline/static; not counted in hot total)\n";
 
+    std::vector<const std::uint16_t*> adaln_weight_ptrs(kSwinBlocks);
+    std::vector<const std::uint16_t*> adaln_bias_ptrs(kSwinBlocks);
+    std::vector<float*> adaln_modulation_ptrs(kSwinBlocks);
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+        adaln_weight_ptrs[static_cast<std::size_t>(block)] = block_assets.adaln_weight.data();
+        adaln_bias_ptrs[static_cast<std::size_t>(block)] = block_assets.adaln_bias.data();
+        block_assets.modulation.resize(static_cast<std::size_t>(4) * kHidden);
+        adaln_modulation_ptrs[static_cast<std::size_t>(block)] = block_assets.modulation.data();
+    }
+    std::vector<fuxi_nova::model::sme::SwinBlockParameterView> block_parameter_views(
+        static_cast<std::size_t>(kSwinBlocks));
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        const PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+        block_parameter_views[static_cast<std::size_t>(block)] =
+            fuxi_nova::model::sme::SwinBlockParameterView{
+                block_assets.modulation.data(),
+                block_assets.norm1_weight.data(),
+                block_assets.norm2_weight.data(),
+                block_assets.qkv_weight_packed.data(),
+                block_assets.wo_weight_packed.data(),
+                block_assets.w1_packed.data(),
+                block_assets.w3_packed.data(),
+                block_assets.w2_packed.data(),
+            };
+    }
+    std::vector<float> adaln_silu_workspace(kHidden);
     auto generate_block_adaln_modulations = [&](const std::vector<float>& embed) {
-        const auto begin = Clock::now();
-        std::vector<float> silu_embed;
-        compute_silu_embed(embed, silu_embed, team);
-        for (int block = 0; block < kSwinBlocks; ++block) {
-            PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
-            compute_adaln_modulation_bf16(
-                silu_embed,
-                block_assets.adaln_weight,
-                block_assets.adaln_bias,
-                block_assets.modulation,
-                team);
-        }
-        return elapsed_ms(begin, Clock::now());
+        return fuxi_nova::generate_block_adaln_modulations_bf16(
+            fuxi_nova::BlockAdalnModulationArgs{
+                embed.data(),
+                adaln_weight_ptrs.data(),
+                adaln_bias_ptrs.data(),
+                adaln_modulation_ptrs.data(),
+                kSwinBlocks,
+                adaln_silu_workspace.data(),
+            },
+            team);
     };
 
     std::vector<float> cos_values;
@@ -6471,7 +6300,7 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
     std::vector<std::uint16_t> h0(hidden_count);
     std::vector<std::uint16_t> const_embed(hidden_count);
     std::vector<std::uint16_t> h_start(hidden_count);
-    std::vector<std::uint16_t> block0_input(hidden_count);
+    std::vector<std::uint16_t> block_hidden(hidden_count);
     std::vector<std::uint16_t> norm1_out(hidden_count);
     std::vector<std::uint16_t> shifted_attn_input(hidden_count);
     std::vector<std::uint16_t> fused(hidden_count * 3);
@@ -6485,8 +6314,12 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
     std::vector<std::uint16_t> w1_gate(ffn_count);
     std::vector<std::uint16_t> w3_out(ffn_count);
     std::vector<std::uint16_t> ffn_output(hidden_count);
-    std::vector<std::uint16_t> ping(hidden_count);
-    std::vector<std::uint16_t> pong(hidden_count);
+    std::vector<std::uint16_t> fallback_ping;
+    std::vector<std::uint16_t> fallback_pong;
+    if (post_kernel != PostprocessKernel::Scalar) {
+        fallback_ping.resize(hidden_count);
+        fallback_pong.resize(hidden_count);
+    }
     std::vector<std::uint16_t> final_block_token_major(hidden_count);
     std::vector<std::uint16_t> final_h(hidden_count);
     std::vector<float> final_modulation;
@@ -6496,6 +6329,30 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
     ProjectionScratch projection_scratch(threads, m_block, std::max(patch_k, kFfnHidden));
     std::vector<PostprocessScratch> post_scratch(static_cast<std::size_t>(threads));
     std::vector<AttentionScratch> attention_scratch(static_cast<std::size_t>(threads));
+    std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> attention_pipeline_scratch(
+        static_cast<std::size_t>(threads));
+    for (int tid = 0; tid < threads; ++tid) {
+        PostprocessScratch& post = post_scratch[static_cast<std::size_t>(tid)];
+        AttentionScratch& attention = attention_scratch[static_cast<std::size_t>(tid)];
+        attention_pipeline_scratch[static_cast<std::size_t>(tid)] =
+            fuxi_nova::model::sme::AttentionPipelineScratchView{
+                fuxi_nova::RopePackScratchView{
+                    post.q.data(),
+                    post.k.data(),
+                    post.v.data(),
+                },
+                fuxi_nova::model::sme::AttentionCoreScratchView{
+                    attention.q_packed.data(),
+                    attention.kt_rowmajor.data(),
+                    attention.kt_packed.data(),
+                    attention.v_packed.data(),
+                    attention.s.data(),
+                    attention.p.data(),
+                    attention.p_packed.data(),
+                    attention.softmax_scratch.data(),
+                },
+            };
+    }
 
     auto run_one_block = [&](int block,
                              const std::vector<std::uint16_t>& input,
@@ -6612,32 +6469,84 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
         const double h_add_ms = add_bf16_vectors(h0, const_embed, h_start, team);
         std::cout << "  stage10a_h0_plus_const          " << h_add_ms << " ms\n";
 
-        const double token_to_window_ms = run_token_major_to_window_major_adapter(h_start, block0_input, team);
+        const double token_to_window_ms = run_token_major_to_window_major_adapter(h_start, block_hidden, team);
         std::cout << "  stage10a_initial_token_to_window " << token_to_window_ms << " ms\n";
 
-        const auto chain_begin = Clock::now();
-        const std::vector<std::uint16_t>* current_input = &block0_input;
         std::array<BlockTimings, kSwinBlocks> iter_block_timings{};
-        for (int block = 0; block < kSwinBlocks; ++block) {
-            std::cout << "  stage10a_progress run_block_begin block="
-                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
-                      << " shifted=" << (((block % 2) == 1) ? "yes" : "no") << "\n";
-            std::vector<std::uint16_t>& output = (block % 2) == 0 ? ping : pong;
-            iter_block_timings[static_cast<std::size_t>(block)] =
-                run_one_block(block, *current_input, output);
-            std::cout << "  stage10a_progress run_block_done  block="
-                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
-                      << " wall_ms=" << std::fixed << std::setprecision(3)
-                      << iter_block_timings[static_cast<std::size_t>(block)].total_ms
-                      << " attn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].attention.total_ms
-                      << " ffn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].ffn.total_ms
-                      << "\n";
-            current_input = &output;
+        double chain_ms = 0.0;
+        if (post_kernel == PostprocessKernel::Scalar) {
+            std::array<fuxi_nova::model::sme::SwinBlockSmeTimings, kSwinBlocks> production_block_timings{};
+            const fuxi_nova::model::sme::SwinBlockChainSmeTimings chain_timing =
+                fuxi_nova::model::sme::run_swin_block_chain_window_major(
+                    fuxi_nova::model::sme::SwinBlockChainSmeArgs{
+                        block_hidden.data(),
+                        block_parameter_views.data(),
+                        kSwinBlocks,
+                        cos_values.data(),
+                        sin_values.data(),
+                        shifted_last_row_mask.data(),
+                        fuxi_nova::model::sme::SwinBlockWorkspaceView{
+                            norm1_out.data(),
+                            shifted_attn_input.data(),
+                            fused.data(),
+                            fuxi_nova::PackedQkvView{
+                                packed.q.data(),
+                                packed.k.data(),
+                                packed.v.data(),
+                                kWindowsTotal,
+                            },
+                            attn_packed_output.data(),
+                            wo_input.data(),
+                            attn_windows_output.data(),
+                            attn_canonical_output.data(),
+                            after_attn.data(),
+                            norm2_out.data(),
+                            w1_gate.data(),
+                            w3_out.data(),
+                            ffn_output.data(),
+                        },
+                        production_block_timings.data(),
+                        kTokens,
+                        kWindowsTotal,
+                        m_block,
+                        true,
+                        print_swin_block_chain_progress,
+                        "stage10a",
+                    },
+                    team,
+                    projection_scratch.ptrs.data(),
+                    attention_pipeline_scratch.data());
+            chain_ms = chain_timing.total_ms;
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                iter_block_timings[static_cast<std::size_t>(block)] =
+                    to_bench_block_timings(production_block_timings[static_cast<std::size_t>(block)]);
+            }
+        } else {
+            const auto chain_begin = Clock::now();
+            const std::vector<std::uint16_t>* current_input = &block_hidden;
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                std::cout << "  stage10a_progress run_block_begin block="
+                          << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                          << " shifted=" << (((block % 2) == 1) ? "yes" : "no") << "\n";
+                std::vector<std::uint16_t>& output = (block % 2) == 0 ? fallback_ping : fallback_pong;
+                iter_block_timings[static_cast<std::size_t>(block)] =
+                    run_one_block(block, *current_input, output);
+                std::cout << "  stage10a_progress run_block_done  block="
+                          << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                          << " wall_ms=" << std::fixed << std::setprecision(3)
+                          << iter_block_timings[static_cast<std::size_t>(block)].total_ms
+                          << " attn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].attention.total_ms
+                          << " ffn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].ffn.total_ms
+                          << "\n";
+                current_input = &output;
+            }
+            chain_ms = elapsed_ms(chain_begin, Clock::now());
         }
-        const double chain_ms = elapsed_ms(chain_begin, Clock::now());
 
         const std::vector<std::uint16_t>& final_block_output =
-            (kSwinBlocks % 2) == 1 ? ping : pong;
+            post_kernel == PostprocessKernel::Scalar
+                ? block_hidden
+                : ((kSwinBlocks % 2) == 1 ? fallback_ping : fallback_pong);
         const double window_to_token_ms =
             run_window_major_to_token_major_adapter(final_block_output, final_block_token_major, team);
         std::cout << "  stage10a_final_window_to_token   " << window_to_token_ms << " ms\n";
@@ -7345,20 +7254,44 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
               << elapsed_ms(static_begin, Clock::now())
               << " ms (offline/static; not counted in hot total)\n";
 
+    std::vector<const std::uint16_t*> adaln_weight_ptrs(kSwinBlocks);
+    std::vector<const std::uint16_t*> adaln_bias_ptrs(kSwinBlocks);
+    std::vector<float*> adaln_modulation_ptrs(kSwinBlocks);
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+        adaln_weight_ptrs[static_cast<std::size_t>(block)] = block_assets.adaln_weight.data();
+        adaln_bias_ptrs[static_cast<std::size_t>(block)] = block_assets.adaln_bias.data();
+        block_assets.modulation.resize(static_cast<std::size_t>(4) * kHidden);
+        adaln_modulation_ptrs[static_cast<std::size_t>(block)] = block_assets.modulation.data();
+    }
+    std::vector<fuxi_nova::model::sme::SwinBlockParameterView> block_parameter_views(
+        static_cast<std::size_t>(kSwinBlocks));
+    for (int block = 0; block < kSwinBlocks; ++block) {
+        const PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
+        block_parameter_views[static_cast<std::size_t>(block)] =
+            fuxi_nova::model::sme::SwinBlockParameterView{
+                block_assets.modulation.data(),
+                block_assets.norm1_weight.data(),
+                block_assets.norm2_weight.data(),
+                block_assets.qkv_weight_packed.data(),
+                block_assets.wo_weight_packed.data(),
+                block_assets.w1_packed.data(),
+                block_assets.w3_packed.data(),
+                block_assets.w2_packed.data(),
+            };
+    }
+    std::vector<float> adaln_silu_workspace(kHidden);
     auto generate_block_adaln_modulations = [&](const std::vector<float>& embed) {
-        const auto begin = Clock::now();
-        std::vector<float> silu_embed;
-        compute_silu_embed(embed, silu_embed, team);
-        for (int block = 0; block < kSwinBlocks; ++block) {
-            PackedBlockAssets& block_assets = assets[static_cast<std::size_t>(block)];
-            compute_adaln_modulation_bf16(
-                silu_embed,
-                block_assets.adaln_weight,
-                block_assets.adaln_bias,
-                block_assets.modulation,
-                team);
-        }
-        return elapsed_ms(begin, Clock::now());
+        return fuxi_nova::generate_block_adaln_modulations_bf16(
+            fuxi_nova::BlockAdalnModulationArgs{
+                embed.data(),
+                adaln_weight_ptrs.data(),
+                adaln_bias_ptrs.data(),
+                adaln_modulation_ptrs.data(),
+                kSwinBlocks,
+                adaln_silu_workspace.data(),
+            },
+            team);
     };
 
     std::vector<float> cos_values;
@@ -7376,7 +7309,7 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
     std::vector<std::uint16_t> h0(hidden_count);
     std::vector<std::uint16_t> const_embed(hidden_count);
     std::vector<std::uint16_t> h_start(hidden_count);
-    std::vector<std::uint16_t> block0_input(hidden_count);
+    std::vector<std::uint16_t> block_hidden(hidden_count);
     std::vector<std::uint16_t> norm1_out(hidden_count);
     std::vector<std::uint16_t> shifted_attn_input(hidden_count);
     std::vector<std::uint16_t> fused(hidden_count * 3);
@@ -7390,8 +7323,12 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
     std::vector<std::uint16_t> w1_gate(ffn_count);
     std::vector<std::uint16_t> w3_out(ffn_count);
     std::vector<std::uint16_t> ffn_output(hidden_count);
-    std::vector<std::uint16_t> ping(hidden_count);
-    std::vector<std::uint16_t> pong(hidden_count);
+    std::vector<std::uint16_t> fallback_ping;
+    std::vector<std::uint16_t> fallback_pong;
+    if (post_kernel != PostprocessKernel::Scalar) {
+        fallback_ping.resize(hidden_count);
+        fallback_pong.resize(hidden_count);
+    }
     std::vector<std::uint16_t> final_block_token_major(hidden_count);
     std::vector<std::uint16_t> final_h(hidden_count);
     std::vector<float> final_modulation;
@@ -7402,6 +7339,30 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
     ProjectionScratch projection_scratch(threads, m_block, std::max(patch_k, kFfnHidden));
     std::vector<PostprocessScratch> post_scratch(static_cast<std::size_t>(threads));
     std::vector<AttentionScratch> attention_scratch(static_cast<std::size_t>(threads));
+    std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> attention_pipeline_scratch(
+        static_cast<std::size_t>(threads));
+    for (int tid = 0; tid < threads; ++tid) {
+        PostprocessScratch& post = post_scratch[static_cast<std::size_t>(tid)];
+        AttentionScratch& attention = attention_scratch[static_cast<std::size_t>(tid)];
+        attention_pipeline_scratch[static_cast<std::size_t>(tid)] =
+            fuxi_nova::model::sme::AttentionPipelineScratchView{
+                fuxi_nova::RopePackScratchView{
+                    post.q.data(),
+                    post.k.data(),
+                    post.v.data(),
+                },
+                fuxi_nova::model::sme::AttentionCoreScratchView{
+                    attention.q_packed.data(),
+                    attention.kt_rowmajor.data(),
+                    attention.kt_packed.data(),
+                    attention.v_packed.data(),
+                    attention.s.data(),
+                    attention.p.data(),
+                    attention.p_packed.data(),
+                    attention.softmax_scratch.data(),
+                },
+            };
+    }
 
     auto run_one_block = [&](int block,
                              const std::vector<std::uint16_t>& input,
@@ -7513,32 +7474,84 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
         const double h_add_ms = add_bf16_vectors(h0, const_embed, h_start, team);
         std::cout << "  stage10c_h0_plus_const          " << h_add_ms << " ms\n";
 
-        const double token_to_window_ms = run_token_major_to_window_major_adapter(h_start, block0_input, team);
+        const double token_to_window_ms = run_token_major_to_window_major_adapter(h_start, block_hidden, team);
         std::cout << "  stage10c_initial_token_to_window " << token_to_window_ms << " ms\n";
 
-        const auto chain_begin = Clock::now();
-        const std::vector<std::uint16_t>* current_input = &block0_input;
         std::array<BlockTimings, kSwinBlocks> iter_block_timings{};
-        for (int block = 0; block < kSwinBlocks; ++block) {
-            std::cout << "  stage10c_progress run_block_begin block="
-                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
-                      << " shifted=" << (((block % 2) == 1) ? "yes" : "no") << "\n";
-            std::vector<std::uint16_t>& output = (block % 2) == 0 ? ping : pong;
-            iter_block_timings[static_cast<std::size_t>(block)] =
-                run_one_block(block, *current_input, output);
-            std::cout << "  stage10c_progress run_block_done  block="
-                      << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
-                      << " wall_ms=" << std::fixed << std::setprecision(3)
-                      << iter_block_timings[static_cast<std::size_t>(block)].total_ms
-                      << " attn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].attention.total_ms
-                      << " ffn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].ffn.total_ms
-                      << "\n";
-            current_input = &output;
+        double chain_ms = 0.0;
+        if (post_kernel == PostprocessKernel::Scalar) {
+            std::array<fuxi_nova::model::sme::SwinBlockSmeTimings, kSwinBlocks> production_block_timings{};
+            const fuxi_nova::model::sme::SwinBlockChainSmeTimings chain_timing =
+                fuxi_nova::model::sme::run_swin_block_chain_window_major(
+                    fuxi_nova::model::sme::SwinBlockChainSmeArgs{
+                        block_hidden.data(),
+                        block_parameter_views.data(),
+                        kSwinBlocks,
+                        cos_values.data(),
+                        sin_values.data(),
+                        shifted_last_row_mask.data(),
+                        fuxi_nova::model::sme::SwinBlockWorkspaceView{
+                            norm1_out.data(),
+                            shifted_attn_input.data(),
+                            fused.data(),
+                            fuxi_nova::PackedQkvView{
+                                packed.q.data(),
+                                packed.k.data(),
+                                packed.v.data(),
+                                kWindowsTotal,
+                            },
+                            attn_packed_output.data(),
+                            wo_input.data(),
+                            attn_windows_output.data(),
+                            attn_canonical_output.data(),
+                            after_attn.data(),
+                            norm2_out.data(),
+                            w1_gate.data(),
+                            w3_out.data(),
+                            ffn_output.data(),
+                        },
+                        production_block_timings.data(),
+                        kTokens,
+                        kWindowsTotal,
+                        m_block,
+                        true,
+                        print_swin_block_chain_progress,
+                        "stage10c",
+                    },
+                    team,
+                    projection_scratch.ptrs.data(),
+                    attention_pipeline_scratch.data());
+            chain_ms = chain_timing.total_ms;
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                iter_block_timings[static_cast<std::size_t>(block)] =
+                    to_bench_block_timings(production_block_timings[static_cast<std::size_t>(block)]);
+            }
+        } else {
+            const auto chain_begin = Clock::now();
+            const std::vector<std::uint16_t>* current_input = &block_hidden;
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                std::cout << "  stage10c_progress run_block_begin block="
+                          << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                          << " shifted=" << (((block % 2) == 1) ? "yes" : "no") << "\n";
+                std::vector<std::uint16_t>& output = (block % 2) == 0 ? fallback_ping : fallback_pong;
+                iter_block_timings[static_cast<std::size_t>(block)] =
+                    run_one_block(block, *current_input, output);
+                std::cout << "  stage10c_progress run_block_done  block="
+                          << std::setw(2) << std::setfill('0') << block << std::setfill(' ')
+                          << " wall_ms=" << std::fixed << std::setprecision(3)
+                          << iter_block_timings[static_cast<std::size_t>(block)].total_ms
+                          << " attn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].attention.total_ms
+                          << " ffn_ms=" << iter_block_timings[static_cast<std::size_t>(block)].ffn.total_ms
+                          << "\n";
+                current_input = &output;
+            }
+            chain_ms = elapsed_ms(chain_begin, Clock::now());
         }
-        const double chain_ms = elapsed_ms(chain_begin, Clock::now());
 
         const std::vector<std::uint16_t>& final_block_output =
-            (kSwinBlocks % 2) == 1 ? ping : pong;
+            post_kernel == PostprocessKernel::Scalar
+                ? block_hidden
+                : ((kSwinBlocks % 2) == 1 ? fallback_ping : fallback_pong);
         const double window_to_token_ms =
             run_window_major_to_token_major_adapter(final_block_output, final_block_token_major, team);
         std::cout << "  stage10c_final_window_to_token   " << window_to_token_ms << " ms\n";

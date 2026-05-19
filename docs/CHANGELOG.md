@@ -12,6 +12,588 @@
 
 ## 2026-05-19
 
+### 实现 Phase 1-B 第十六块：30 层 SwinBlock chain 迁入生产接口并取消 hidden ping-pong
+
+在第十五块中，单个 SwinBlock 已经进入生产 `model_sme`。本次继续把 30 层 Swin 主干的循环也迁入生产接口，并按新的设计取消层间 hidden ping-pong：30 层主干使用一个 canonical WindowMajor hidden buffer 原地更新。
+
+关键判断：
+
+- 单个 `run_swin_block_window_major()` 的数据依赖允许 `input == output`：
+  - `input` 先被 `norm1` 读取，生成 `norm1_out`。
+  - `input` 再在 `residual1` 中读取，生成 `after_attention`。
+  - 最终 `output` 只在 `residual2` 写回，此时原始 `input` 已不再需要。
+- 因此 30 层之间不需要 `ping/pong` 两份 hidden buffer。block 内仍保留必要 workspace，例如 `norm1_out`、shifted attention input、attention output、`after_attention`、`norm2_out`、FFN intermediate。
+- 这一步主要减少常驻 hidden 内存和简化 HBM/production workspace 管理；性能收益不会特别大，因为旧 ping-pong 主要是指针切换，不是额外全量拷贝。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`：
+  - 新增 `SwinBlockParameterView`，以指针视图描述每层 block 的 modulation、norm 权重、attention packed 权重和 FFN packed 权重。
+  - 新增 `SwinBlockProgressCallback`，允许 bench 在 production chain 内部仍保留 `run_block_begin/run_block_done` 风格日志，但 production 接口本身不直接依赖 `std::cout`。
+  - 新增 `SwinBlockChainSmeTimings` 和 `SwinBlockChainSmeArgs`。
+  - 新增生产接口 `run_swin_block_chain_window_major()`。
+- `src/model/sme_model.cpp`：
+  - 新增 chain 参数校验。
+  - 新增 `run_swin_block_chain_window_major()`，内部循环调用 `run_swin_block_window_major()`：
+
+```text
+hidden_in_out = canonical WindowMajor hidden
+for block in 0..29:
+    run_swin_block_window_major(
+        input  = hidden_in_out,
+        output = hidden_in_out,
+        shifted = block % 2 == 1,
+        weights = blocks[block],
+        shared_workspace = workspace
+    )
+```
+
+  - `per_block_timings` 可选输出每层 timing，便于 bench 继续打印与历史日志一致的 block summary。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 新增 `print_swin_block_chain_progress()`，作为 production chain 的可选 progress callback。
+  - Stage10-A 默认 `post=scalar` 路径改为调用 `run_swin_block_chain_window_major()`。
+  - Stage10-C 默认 `post=scalar` 路径改为调用 `run_swin_block_chain_window_major()`。
+  - Stage10-A/C 默认 scalar 路径均取消层间 `ping/pong`，改为 `block_hidden` 单 buffer 原地更新。
+  - `post=sve` fallback 仍保留旧循环和 fallback ping-pong，因为 SVE RoPE 仍是专项实验路径，暂不纳入生产 chain。
+
+设计意义：
+
+- Swin 主干现在已经成为生产层接口，上层不再需要知道 30 个 block 如何循环、如何判定奇偶 shift、如何复用 block workspace。
+- 这为后续 `FuxiNovaModel::run_one_step()` 提供了更干净的阶段边界：
+
+```text
+patch/const embed
+  -> token_to_window
+  -> run_swin_block_chain_window_major()
+  -> window_to_token
+  -> final AdaLN
+  -> deconv
+```
+
+- 单 hidden buffer 让后续 HBM 策略更直接：如果 hidden 常驻 HBM，只需要管理一份主 hidden，而不是 `ping/pong` 两份。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_SVE=0 -DFUXI_NOVA_USE_OPENMP=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c bench/sme_attention_full_flow_bench.cpp -o /private/tmp/fuxi_nova_decoder_bench_sme_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建和 smoke 通过；bench 的 `FUXI_NOVA_ENABLE_SME=1` 语法编译检查通过。目标机下一轮重点验证 Stage10-C 的 `stage10c_30block_chain_wall`、per-block `wall/attn/ffn` 和最终 DIDA correctness 是否与 v14 保持一致。
+
+### 实现 Phase 1-B 第十五块：完整 SwinBlock 迁入 `model_sme`
+
+用户拉取 `logs_nova/phase1-b/v14.log` 后，确认完整 scalar Attention pipeline 迁入生产层后又慢了一点，但幅度仍可接受。本次继续抽取完整 SwinBlock，把 `norm/shift/attention/FFN/residual` 的 block 级 orchestration 从 bench 下沉到生产 `model_sme`。
+
+v14 结果摘要：
+
+```text
+stage10c_iter_full_wall        46056.744686 ms
+stage10c_30block_chain_wall    44090.098272 ms
+stage10c_even_avg_wall          1465.640846 ms
+stage10c_odd_avg_wall           1473.315897 ms
+stage10c_even_avg_attn           777.858494 ms
+stage10c_odd_avg_attn            770.436853 ms
+stage10c_even_avg_ffn            631.534060 ms
+stage10c_odd_avg_ffn             633.678805 ms
+nonfinite_stage10c_dida_output=0
+stage10c_dida_output_vs_py rmse/ref_std=0.013388%
+```
+
+判断：
+
+- 相比 v13，`stage10c_iter_full_wall` 从约 45.79s 增至约 46.06s，`30block_chain` 从约 43.83s 增至约 44.09s，慢了约 0.26s。
+- attention 平均值仍在 770 到 778ms 区间，FFN 平均约 632ms；没有出现某个子段异常劣化。
+- 最终 checksum、nonfinite 和 DIDA 输出误差与 v13 一致，说明第十四块迁移没有改变数值路径。
+- 当前阶段仍优先生产化抽取，后续在生产接口稳定后再集中处理这些接口边界和编译布局导致的小退化。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`：
+  - 新增 `SwinBlockSmeTimings`，记录单个 block 内 `norm1`、shift、attention pipeline、unshift、residual1、`norm2`、FFN、residual2 和总时间。
+  - 新增 `SwinBlockWorkspaceView`，描述 block 级 workspace：`norm1_out`、`shifted_attention_input`、`fused_qkv`、`packed_qkv`、attention 输出、`after_attention`、`norm2_out`、FFN 中间结果等。
+  - 新增 `SwinBlockSmeArgs`，描述 block 输入输出、AdaLN modulation 的 `scale/gate`、norm/attention/FFN 权重、RoPE 常量、mask、workspace、shift 标记和 m_block。
+  - 新增生产接口 `run_swin_block_window_major()`。
+- `src/model/sme_model.cpp`：
+  - 新增 SwinBlock 参数和 workspace 校验。
+  - 新增 `run_swin_block_window_major()`，输入/输出均为 canonical WindowMajor hidden，内部执行：
+
+```text
+canonical WindowMajor input
+  -> RMSNorm + scale1
+  -> optional shifted WindowMajor
+  -> run_attention_pipeline_window_major()
+  -> optional unshift to canonical WindowMajor
+  -> gate1 residual
+  -> RMSNorm + scale2
+  -> run_ffn_token_flow()
+  -> gate2 residual
+  -> canonical WindowMajor output
+```
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - `run_sme_block_flow_window_major()` 的默认 `post=scalar` 路径改为构造 `SwinBlockSmeArgs` 和 `SwinBlockWorkspaceView`，调用生产 `run_swin_block_window_major()`。
+  - `post=sve` 路径仍保留旧的 bench orchestration，因为 SVE RoPE 当前仍是专项实验路径。
+  - bench 原有 `BlockTimings` 和日志字段保持不变，仅做 production timing 到 bench timing 的映射。
+
+设计意义：
+
+- 现在 Stage10-C 默认路径中的单个 SwinBlock 已经形成生产接口，上层无需知道 block 内部如何串联 norm、shift、attention、FFN 和 residual。
+- 这一步是从“大 bench 修补”走向生产模型代码的关键边界：下一步可以把 30 层 chain 从 Stage10-C 循环中抽出，形成生产 `run_swin_block_chain_window_major()` 或直接纳入 `FuxiNovaModel::run_one_step()` 的内部阶段。
+- 接口仍显式传入 workspace，这是有意设计：后续做 HBM 静态分配、动态预取或 ping-pong buffer 复用时，可以在模型级 workspace 管理层统一决定每块 scratch 放 DDR 还是 HBM。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_SVE=0 -DFUXI_NOVA_USE_OPENMP=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c bench/sme_attention_full_flow_bench.cpp -o /private/tmp/fuxi_nova_decoder_bench_sme_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建和 smoke 通过；bench 的 `FUXI_NOVA_ENABLE_SME=1` 语法编译检查通过。目标机下一轮重点验证 block 级字段是否与 v14 对齐：`norm1/token_to_windows/attention/windows_to_token/residual/norm2/ffn/residual2`，以及最终 DIDA correctness。
+
+### 实现 Phase 1-B 第十四块：完整 scalar Attention pipeline 迁入 `model_sme`
+
+用户拉取 `logs_nova/phase1-b/v13.log` 后，确认第十三块迁移后的 attention 稳定轻微变慢，但 correctness 仍然健康。本次继续按 Phase 1 方向抽取生产接口，把默认 scalar RoPE 路径下的完整 Attention pipeline 从 bench orchestration 迁入 `model_sme`。
+
+v13 结果摘要：
+
+```text
+stage10c_iter_full_wall        45792.841338 ms
+stage10c_30block_chain_wall    43829.683277 ms
+stage10c_even_avg_attn           776.007662 ms
+stage10c_odd_avg_attn            776.652459 ms
+nonfinite_stage10c_dida_output=0
+stage10c_dida_output_vs_py rmse/ref_std=0.013388%
+```
+
+判断：
+
+- attention 的确比前一轮稳定慢了一点，但偶数/奇数块 average attention 基本一致，说明没有重新出现 odd mask 或线程负载的大问题。
+- `nonfinite=0` 且最终 DIDA 输出 `rmse/ref_std=0.013388%`，正确性仍在健康范围内。
+- 这类轻微退化暂时不作为阻塞项。当前优先级仍是把可运行的 Stage10-C 全流程从 bench 大文件抽取到生产代码，后续再做专门的性能回收。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`：
+  - 新增 `AttentionWoSmeTimings`，记录 `O packed -> Wo input` 和 WO projection 的分段时间。
+  - 新增 `AttentionPipelineSmeTimings`，记录 `QKV projection -> RoPE+pack -> attention core -> WO` 的完整 pipeline timing。
+  - 新增 `AttentionPipelineScratchView`，把每个 worker 的 RoPE scratch 和 attention core scratch 组合成生产接口使用的 scratch view。
+  - 新增 `AttentionPipelineSmeArgs`，描述完整 WindowMajor attention pipeline 的输入、权重、输出、RoPE 常量、mask、窗口数和 m_block。
+  - 新增生产接口 `run_attention_pipeline_window_major()`。
+- `src/model/sme_model.cpp`：
+  - 新增完整 attention pipeline 参数校验和 scratch 校验。
+  - 新增 `run_attention_pipeline_window_major()`，内部执行：
+
+```text
+WindowMajor hidden
+  -> QKV SME GEMM
+  -> scalar RoPE + Q/K/V packed layout
+  -> run_attention_core()
+  -> O packed 转 WO input
+  -> WO SME GEMM
+```
+
+  - 保留 `projection_pack_only_ms` 作为诊断计时；它不属于生产热路径，但用于继续和已有 bench 日志字段对齐。
+- `src/model/attention_ops.cpp`：
+  - 修正 `direct_rope_pack_from_fused_scalar()` 的校验顺序：多线程入口应验证 `scratch_by_thread`，再用 worker scratch 校验基础参数；否则生产 pipeline 传入空占位 scratch 会被错误拒绝。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - `post=scalar` 的 `run_sme_full_flow()` 改为构造 `AttentionPipelineSmeArgs` 和 `AttentionPipelineScratchView`，调用生产 `fuxi_nova::model::sme::run_attention_pipeline_window_major()`。
+  - `post=sve` 仍保留原 bench 路径，避免破坏之前用于专项测试的 SVE RoPE 实验。
+  - bench 日志字段保持不变，只做 production timing 到 bench timing 的映射。
+
+设计意义：
+
+- 到这一块为止，Stage10-C 默认路径中的 Attention 主体已经不再由 bench 自己组织，而是进入生产 `model_sme` 边界。
+- 生产层现在已经具备一个接近最终模型调用形态的 Attention API：上层只需要传入 WindowMajor hidden、packed 权重、scratch 和常量，即可得到 WO output。
+- 下一步应抽取完整 SwinBlock：把 `norm1 -> optional shift -> attention pipeline -> unshift -> residual1 -> norm2 -> FFN -> residual2` 组合成生产 `run_swin_block_window_major()`，这样 30 层 chain 就可以从 bench 主循环继续下沉。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_SVE=0 -DFUXI_NOVA_USE_OPENMP=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c bench/sme_attention_full_flow_bench.cpp -o /private/tmp/fuxi_nova_decoder_bench_sme_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建和 smoke 通过；bench 的 `FUXI_NOVA_ENABLE_SME=1` 语法编译检查通过。目标机下一轮重点看 `projection_ms/rope_pack/attention_wall/wo_projection` 是否与 v13 基本一致，以及最终 DIDA correctness 是否保持健康。
+
+### 实现 Phase 1-B 第十三块：QK/softmax/PV attention core 迁入 `model_sme`
+
+目标机验证第十二块后 correctness 正常。本次继续迁移 attention pipeline 的核心 SME 段，把每个 `(window, head)` slice 的 `QK -> softmax -> PV` 从 bench 私有实现迁入生产 `model_sme`。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`：
+  - 新增 `SoftmaxDiagStats`，承载 softmax 诊断统计。
+  - 新增 `AttentionCoreScratchView`，描述每个 worker 的 attention scratch：`q_packed`、`kt_rowmajor`、`kt_packed`、`v_packed`、`s`、`p`、`p_packed`、`softmax_scratch`。
+  - 新增 `AttentionCoreSmeArgs`，描述 packed Q/K/V、packed O、shifted last-row mask 和窗口数。
+  - 新增 `AttentionCoreSmeTimings` 和生产接口 `run_attention_core()`。
+- `src/model/sme_model.cpp`：
+  - 新增 attention core 参数校验与 scratch 校验。
+  - 新增私有 `pack_a_2way()` / `pack_b_2way()`，用于 Q、K^T、P、V 的 SME packed 输入构造。
+  - 新增 production softmax 实现，包括 nomask 和 shifted last-row structural-mask 两条路径。
+  - 新增 production slice pipeline：
+
+```text
+packed Q/K/V
+  -> prepare Q packed / K^T packed / V packed
+  -> SME QK GEMM
+  -> valid-token softmax
+  -> P pack
+  -> SME PV GEMM
+  -> packed O
+```
+
+  - 新增 `run_attention_core()`，按 worker round-robin 分配 `windows * heads` 个 slice，并输出与 bench 原有格式对齐的 timing/diag。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 删除 bench 本地 `prepare_attention_slice_inputs()` 和 `run_attention_slice_sme()`。
+  - `run_attention_core_sme()` 改为构造 `AttentionCoreSmeArgs` 和 `AttentionCoreScratchView`，调用生产 `fuxi_nova::model::sme::run_attention_core()`。
+  - bench 原有 `AttentionTimings` 和日志格式保持不变，仅做 production timing 到 bench timing 的映射。
+
+设计意义：
+
+- 到这一块为止，attention pipeline 的核心 `QK/softmax/PV` 已经进入生产层。bench 侧不再直接组织 per-slice SME attention 计算。
+- attention 中剩余仍在 bench 组合的主要部分是：QKV projection、RoPE+pack、attention core、O->Wo input、Wo projection 的 pipeline 级 orchestration。下一步可以把这整段组合为生产 `run_attention_pipeline_window_major()`。
+- softmax 仍保留当前已验证的 double-exp/reference 语义和 structural-mask 优化，不引入新的 fast exp 或 flash attention 变化。
+
+关于目标机 44s 轻微变慢的判断：
+
+- 当前迁移会增加生产接口参数校验、scratch 表校验，以及跨翻译单元调用边界。
+- 更重要的是，迁入 `model_sme` 后编译器不一定能像 bench 单文件那样做常量传播和内联，可能导致固定 shape 热循环少量退化。
+- 函数调用本身不应贡献秒级开销，目标机运行状态和指令布局/cache 行为变化也可能参与。现阶段可接受，后续生产稳定后可以用固定 shape 专门化或 runtime-check 开关回收。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建通过；`sme_model.cpp` 可在普通编译选项下独立编译；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要重点验证 `attention_qk/softmax/p_pack/pv/wall/masked_slices` 与最终 correctness。
+
+### 实现 Phase 1-B 第十二块：attention 非 SME ops 迁入生产代码
+
+继续拆分 attention pipeline。考虑到完整 attention core 还包含 QK/softmax/PV 的 SME 计算和较多 profiling 统计，本次先迁移不依赖 SME intrinsic 的 attention ops，覆盖 Stage10-C 默认 `post=scalar` 会使用的 RoPE+pack 路径，以及 O packed 到 Wo input 的 layout。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/attention_ops.h` 和 `src/model/attention_ops.cpp`：
+  - 新增 `attention_fused_index()`、`attention_packed_index()`、`attention_rope_scratch_index()`，统一 attention 内部索引语义。
+  - 新增 `PackedQkvView`、`RopePackScratchView`、`RopePackArgs`。
+  - 新增 `direct_rope_pack_from_fused_scalar_range()` 和 `direct_rope_pack_from_fused_scalar()`，对应 Stage10-C 默认 scalar RoPE+pack 路径。
+  - 新增 `build_shifted_last_row_mask()`、`is_last_latitude_window()`、`count_masked_windows()`、`count_nonzero_values()`。
+  - 新增 `OutputPackedToWoInputArgs` 和 `output_packed_to_wo_input_bf16()`，对应 attention 输出到 Wo GEMM 输入的 layout 整理。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - bench 本地 `fused_index()`、`packed_index()`、`scratch_index()` 改为转调生产 attention index helper。
+  - scalar `direct_rope_pack_from_fused_tiled()` 改为转调生产 `direct_rope_pack_from_fused_scalar_range()`。
+  - `build_shifted_last_row_mask()`、`count_nonzero_mask()`、`is_last_latitude_window()`、`count_masked_windows()` 改为转调生产接口。
+  - `run_output_packed_to_wo_input()` 改为转调生产 `output_packed_to_wo_input_bf16()`。
+  - SVE RoPE bench 路径暂时保留在 bench 内；当前 Stage10-C 默认 `post=scalar` 不走这条路径。
+- `CMakeLists.txt`：
+  - 将 `src/model/attention_ops.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- attention pipeline 中的 layout/packing/mask 语义开始从 bench 迁入生产层。后续迁移 QK/softmax/PV SME core 时，可以复用同一套索引、mask 和 O-layout 实现。
+- 本次没有把 SVE RoPE 或 SME attention core 一次性搬走，避免同时改变太多路径；目标机验证失败时更容易定位。
+- 生产 `attention_ops` 不依赖 `-march=sme`，仍符合 SME 编译隔离原则。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/attention_ops.cpp -o /private/tmp/fuxi_nova_attention_ops_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建通过；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要重点验证 `rope_pack`、`wo_input_layout`、奇数块 mask 统计和最终 correctness。
+
+### 实现 Phase 1-B 第十一块：SwinBlock FFN SME 子路径迁入 `model_sme`
+
+目标机确认 Stage10-C correctness 正常后，继续抽取 30-block chain。由于 attention 路径还包含 RoPE、softmax、mask 和多类 scratch，本次先迁移更独立的 FFN 子路径。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`：
+  - 新增 `FfnSmeArgs` 和 `FfnSmeTimings`。
+  - 新增生产接口 `run_ffn_token_flow()`，表示：
+
+```text
+input -> W1 SME GEMM
+input -> W3 SME GEMM
+W1 = SiLU(W1) * W3
+W1 -> W2 SME GEMM -> output
+```
+
+- `src/model/sme_model.cpp`：
+  - 新增 `validate_ffn_args()`。
+  - 新增 `run_ffn_token_flow()` 实现，内部复用 `model_sme` 的 `gemm_4za_scratch_packed_b_range()` 边界。
+  - FFN gate 阶段调用生产 `run_silu_gate_inplace_bf16()`，因此 fast-silu ablation 继续由 `fuxi_nova_core` 统一控制。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - `run_sme_ffn_token_flow()` 不再直接调用 `fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range()`。
+  - bench wrapper 改为构造 `fuxi_nova::model::sme::FfnSmeArgs` 并调用生产 `run_ffn_token_flow()`，然后把生产 timing 映射回 bench 原有 `FfnTimings`，保持日志格式不变。
+
+设计意义：
+
+- SwinBlock 的 FFN 已经从 bench 私有实现迁入 `model_sme`。这一步之后，block chain 中“norm/residual/layout/FFN”大部分都已经有生产归属。
+- `model_sme` 仍然只暴露普通 C++ 指针接口，不把 SME intrinsic 暴露给 bench 或未来 `run_one_step()`。
+- 后续抽取完整 `run_swin_block_window_major()` 时，FFN 不需要再从大 bench 复制，attention pipeline 会成为剩余最大块。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/block_ops.cpp -o /private/tmp/fuxi_nova_block_ops_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建通过；`sme_model.cpp` 可在普通编译选项下独立编译；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要重点验证 `ffn_w1/ffn_w3/ffn_gate/ffn_w2/ffn_total` timing 与迁移前一致。
+
+### 修复 Phase 1-B 第八块后 Stage10-A/C 动态 AdaLN 输出 buffer 未分配问题
+
+目标机运行 Stage10-C 时报错：
+
+```text
+BlockAdalnModulationArgs contains null block buffer
+```
+
+原因：
+
+- bench 侧在 Stage10-A/C 中构造 `adaln_modulation_ptrs` 时，直接保存了 `block_assets.modulation.data()`。
+- 此时 `block_assets.modulation` 还是空 vector，`.data()` 返回空指针。
+- 迁入生产 `generate_block_adaln_modulations_bf16()` 后新增了参数校验，因此这个原来隐含的 buffer 生命周期问题被显式暴露。
+
+修复：
+
+- 在 Stage10-A 和 Stage10-C 构造 `adaln_modulation_ptrs` 前，先对每个 block 执行：
+
+```cpp
+block_assets.modulation.resize(4 * kHidden);
+```
+
+- 然后再把 `block_assets.modulation.data()` 传给生产 `BlockAdalnModulationArgs`。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` bench 构建通过；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要重新同步并重跑 Stage10-C。
+
+### 实现 Phase 1-B 第十块：SwinBlock 普通逐元素/归一化算子迁入生产代码
+
+继续缩小 Stage10-C 大 bench 中的私有实现。本次抽取 SwinBlock 内部不依赖 SME 的普通 C++ 算子，包括 AdaLN RMSNorm 分支、残差门控和 FFN SwiGLU 门控。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/block_ops.h` 和 `src/model/block_ops.cpp`：
+  - 新增 `RmsNormScaleArgs` 和 `run_rmsnorm_scale_bf16()`。
+  - 新增 `ResidualGateArgs` 和 `run_residual_gate_bf16()`。
+  - 新增 `run_silu_gate_inplace_bf16()`，用于 FFN 中 `w1 = silu(w1) * w3` 的原位门控。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - `run_rmsnorm_scale()` 改为调用生产 `fuxi_nova::run_rmsnorm_scale_bf16()`。
+  - `run_residual_gate()` 改为调用生产 `fuxi_nova::run_residual_gate_bf16()`。
+  - `run_silu_gate_inplace()` 改为调用生产 `fuxi_nova::run_silu_gate_inplace_bf16()`。
+  - bench 仍保留计时 wrapper 和 block 编排逻辑。
+- `CMakeLists.txt`：
+  - 将 `src/model/block_ops.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- 当前 SwinBlock chain 中，非 SME 的数值语义已经进一步集中到 `src/model`。后续抽取 block chain 时，生产 block 实现可以复用这些基础算子，而不是从 bench 复制普通 C++ 循环。
+- `run_silu_gate_inplace_bf16()` 继续使用 `silu_selected()`，因此 fast-silu ablation 仍然是全工程统一开关，不会出现 bench 和生产路径 SiLU 不一致的问题。
+- 这一步仍然不改变 attention/FFN GEMM 的 SME 边界，保持风险可控。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/block_ops.cpp -o /private/tmp/fuxi_nova_block_ops_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建通过；Phase1 smoke 正常；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要观察 `norm1/norm2/residual1/residual2/ffn_gate` 相关计时是否与迁移前一致。
+
+### 实现 Phase 1-B 第九块：WindowMajor layout adapter 迁入生产代码
+
+继续把 Stage10-C 大 bench 中的全流程热路径拆到生产代码。本次优先抽取不依赖 SME 的 layout 操作，包括 `TokenMajor <-> WindowMajor` 转换和奇数 SwinBlock 使用的 `WindowMajor <-> ShiftedWindowMajor` 转换。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/layout_ops.h` 和 `src/model/layout_ops.cpp`：
+  - 新增 `hidden_token_major_to_window_major_bytes()` 和 `hidden_window_major_to_token_major_bytes()`，用于 full-flow skeleton 中 block chain 前后的 layout 边界。
+  - 新增 BF16/F32 typed wrapper，生产代码可以直接表达 hidden tensor 的元素类型。
+  - 新增 `hidden_window_major_to_shifted_window_major_bf16()` 和 `hidden_shifted_window_major_to_window_major_bf16()`，用于奇数 SwinBlock 的 cyclic shift/unshift。
+  - 新增 `hidden_window_major_row_from_hw()`，统一 HW 坐标到 WindowMajor row 的索引语义。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 删除 bench 本地 `window_major_row_from_hw()` 实现。
+  - `run_token_major_to_window_major_adapter()`、`run_window_major_to_token_major_adapter()`、`run_window_major_to_shifted_window_major()`、`run_shifted_window_major_to_window_major()` 改为调用生产 `layout_ops`。
+  - bench 的输出格式和计时项保持不变，因此 Stage7/8/10 日志可以继续横向比较。
+- `CMakeLists.txt`：
+  - 将 `src/model/layout_ops.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- `TokenMajor -> WindowMajor -> 30 SwinBlocks -> TokenMajor` 是当前 full-flow skeleton 的明确边界。本次迁移后，这个边界已经不再由 bench 私有实现定义，而是由生产 `src/model` 定义。
+- layout 操作保持在普通 C++ 编译单元中，不依赖 SME intrinsic，符合“只有 SME kernel 源文件使用 `-march=sme`”的隔离原则。
+- 这一步为后续抽取 `SwinBlock chain` 降低了风险：后续 block 生产接口可以直接假设输入输出都是 canonical WindowMajor，只在奇数块内部调用 shifted layout adapter。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/layout_ops.cpp -o /private/tmp/fuxi_nova_layout_ops_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Phase1 smoke 仍输出完整 full-flow stage order；Stage10-C 仍能进入并在 SME disabled 边界退出。目标机需要用 Stage10-C 或 Stage7-A2 验证 `initial_token_to_window`、`final_window_to_token`、奇数块 `wm_shift_permutation/wm_unshift_permutation` 与迁移前保持一致。
+
+### 实现 Phase 1-B 第八块：timestep/AdaLN/final AdaLN 迁入生产代码，并固定 full-flow skeleton
+
+继续从 Stage10-C 大 bench 向生产代码抽取。本次把 timestep embed、block AdaLN modulation 和 final AdaLN+h0 residual 迁入 `src/model`，并在 `FuxiNovaModel` 层显式定义单步推理 full-flow stage 顺序。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/conditioning.h` 和 `src/model/conditioning.cpp`：
+  - 新增 `TimestepEmbedLayerWeights`、`TimestepEmbedWeights`、`TimestepEmbedWorkspace`。
+  - 新增生产 `generate_timestep_embed()`，对应 Stage10-A/C 中的动态 timestep/hour/doy embed 生成。
+  - 新增 `compute_silu_embed()` 和 `compute_adaln_modulation_bf16()`。
+  - 新增 `BlockAdalnModulationArgs` 和 `generate_block_adaln_modulations_bf16()`，一次生成 30 个 block 的 AdaLN modulation。
+  - 新增 `FinalAdalnResidualArgs` 和 `run_final_adaln_residual_bf16()`，完整执行 final AdaLN + h0 residual。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - timestep embed wrapper 改为调用生产 `fuxi_nova::generate_timestep_embed()`。
+  - block AdaLN 生成改为调用生产 `fuxi_nova::generate_block_adaln_modulations_bf16()`。
+  - final AdaLN wrapper 改为调用生产 `fuxi_nova::run_final_adaln_residual_bf16()`。
+  - bench 仍保留权重加载、计时输出和 correctness/dump driver。
+- `include/fuxi_nova/model.h` 和 `src/model/fuxi_nova_model.cpp`：
+  - 新增 `FullFlowStage`、`full_flow_stage_order()` 和 `full_flow_stage_name()`。
+  - 固定生产单步推理 skeleton 顺序：
+
+```text
+timestep_embed
+block_adaln_modulation
+dida_direct_patch_embed
+const_embed
+h0_plus_const
+token_to_window
+swin_blocks
+window_to_token
+final_adaln_residual
+dida_direct_deconv
+forcing_update
+```
+
+- `src/app/fuxi_nova_phase1_smoke.cpp`：
+  - smoke 输出 `full_flow_stage_order=...`，用于显式确认生产 skeleton。
+- `CMakeLists.txt`：
+  - 将 `src/model/conditioning.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- Stage10-C 外围路径继续收敛到生产代码：目前已经迁入生产 stage 的部分包括 input patch/const embed、timestep/AdaLN/final AdaLN、output deconv，以及基础 thread team。
+- `run_one_step()` 仍不伪装执行完整模型，因为 30 个 SwinBlock chain、权重/工作区装配和正式 runtime 还没有全部从 bench 迁出；但 full-flow skeleton 已经在 model 层固定，后续生产串接不会再依赖口头约定。
+- timestep MLP 内部 SiLU 继续使用 reference SiLU，保持与 PyTorch dump 对齐；FFN/其他路径的 fast-silu ablation 仍由 `silu_selected()` 控制。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/conditioning.cpp -o /private/tmp/fuxi_nova_conditioning_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Phase1 smoke 输出完整 full-flow stage order；Stage10-C 仍能正常进入并在 SME disabled 边界退出。目标机需要重点验证 `stage10c_timestep_embed`、`stage10c_block_adaln_modulation`、`stage10c_final_*` 的耗时和最终 correctness 是否保持不变。
+
+### 实现 Phase 1-B 第七块：完整 deconv stage 迁入生产代码
+
+本次不再拆小步，直接把 Stage10-A/Stage10-C 使用的完整 deconv 路径迁入生产代码。生产侧现在覆盖：
+
+```text
+完整 Fuxi85 deconv:
+hidden -> SME GEMM -> scatter/col2im -> Fuxi85 OutputNCHW
+
+Stage10-C DIDA-direct deconv:
+hidden -> SME GEMM(selected channels) -> scatter/col2im -> unnormalize -> DIDA70
+```
+
+代码变更：
+
+- `include/fuxi_nova/static_config.h`：
+  - 新增 deconv 固定常量：`kUpperChannels=65`、`kLowerChannels=20`、`kDeconvKernel=12`、`kDeconvPad=1`、`kDeconvStride=9`。
+- 新增 `include/fuxi_nova/deconv.h` 和 `src/model/deconv.cpp`：
+  - 新增 `DeconvHeadScatterArgs`、`scatter_deconv_head_range()`、`scatter_deconv_head()`。
+  - 新增 `DeconvDidaScatterArgs`、`scatter_deconv_subset_to_dida_range()`、`scatter_deconv_subset_to_dida()`。
+  - DIDA-direct scatter 内部完成 Fuxi85 mean/std unnormalize，并对 DIDA q 通道应用 `0.001` 输出缩放，因此不需要物化完整 Fuxi85 output。
+- `include/fuxi_nova/model_sme.h` 和 `src/model/sme_model.cpp`：
+  - 新增 `DeconvSmeTimings`、`DeconvHeadSmeArgs`、`DeconvDidaSmeArgs`。
+  - 新增 `run_deconv_head_to_fuxi()`，完整执行普通 deconv head 的 `SME GEMM + scatter/col2im`。
+  - 新增 `run_deconv_subset_to_dida()`，完整执行 Stage10-C DIDA-direct selected deconv 的 `SME GEMM + scatter/unnormalize`。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 删除 bench 本地 `scatter_deconv_head()` 和 `scatter_deconv_subset_to_dida()` 实现。
+  - `run_stage10_deconv_head()` 改为调用生产 `fuxi_nova::model::sme::run_deconv_head_to_fuxi()`。
+  - `run_stage10c_deconv_subset_to_dida()` 改为调用生产 `fuxi_nova::model::sme::run_deconv_subset_to_dida()`。
+- `CMakeLists.txt`：
+  - 将 `src/model/deconv.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- 到这一块为止，Stage10-C 外围的输入 patch/const embed 和输出 deconv 都已经有生产 stage。bench 中剩余的大块主要是 timestep/AdaLN、30 block chain、最终 AdaLN 和 correctness/dump/profile glue。
+- DIDA-direct deconv 是 Stage10-C 去掉 Fuxi85 输出大张量的关键之一。现在这部分语义已经从 bench 迁入 `src/model`，后续正式生产 full-flow 可以直接复用，不需要重新实现输出侧通道选择、unnormalize 和 DIDA q 缩放。
+- scatter/col2im 没有放进 `model_sme.cpp`，而是放进普通 `deconv.cpp`，因为它本身不依赖 SME；`model_sme` 只负责把 SME GEMM 与 scatter stage 组合起来。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Stage10-C 仍能正常进入并在 SME disabled 边界退出；`sme_model.cpp` 可按普通 C++ 编译成 object。目标机需要重点验证 `stage10a_deconv_*`、`stage10c_deconv_*` 的耗时和最终 correctness 是否保持不变。
+
 ### 实现 Phase 1-B 第六块：通用 NCHW conv/const embed stage 迁入生产代码
 
 继续加速从 Stage10-C 大 bench 向生产代码抽取。本次把通用 `NCHW f32 -> patch im2col -> SME GEMM -> bias -> LayerNorm` 路径迁入生产 `patch_embed/model_sme`，覆盖 Stage10-A 的 patch/const embed 和 Stage10-C 的 const embed 路径。

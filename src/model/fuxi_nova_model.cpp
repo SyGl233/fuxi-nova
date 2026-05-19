@@ -122,6 +122,50 @@ void update_forcing_from_fuxi85_output(ConstF32NchwView fuxi85_output, ForcingSt
     }
 }
 
+std::array<FullFlowStage, kFullFlowStageCount> full_flow_stage_order() {
+    return {
+        FullFlowStage::TimestepEmbed,
+        FullFlowStage::BlockAdalnModulation,
+        FullFlowStage::DidaDirectPatchEmbed,
+        FullFlowStage::ConstEmbed,
+        FullFlowStage::H0PlusConst,
+        FullFlowStage::TokenToWindow,
+        FullFlowStage::SwinBlocks,
+        FullFlowStage::WindowToToken,
+        FullFlowStage::FinalAdalnResidual,
+        FullFlowStage::DidaDirectDeconv,
+        FullFlowStage::ForcingUpdate,
+    };
+}
+
+const char* full_flow_stage_name(FullFlowStage stage) {
+    switch (stage) {
+        case FullFlowStage::TimestepEmbed:
+            return "timestep_embed";
+        case FullFlowStage::BlockAdalnModulation:
+            return "block_adaln_modulation";
+        case FullFlowStage::DidaDirectPatchEmbed:
+            return "dida_direct_patch_embed";
+        case FullFlowStage::ConstEmbed:
+            return "const_embed";
+        case FullFlowStage::H0PlusConst:
+            return "h0_plus_const";
+        case FullFlowStage::TokenToWindow:
+            return "token_to_window";
+        case FullFlowStage::SwinBlocks:
+            return "swin_blocks";
+        case FullFlowStage::WindowToToken:
+            return "window_to_token";
+        case FullFlowStage::FinalAdalnResidual:
+            return "final_adaln_residual";
+        case FullFlowStage::DidaDirectDeconv:
+            return "dida_direct_deconv";
+        case FullFlowStage::ForcingUpdate:
+            return "forcing_update";
+    }
+    return "unknown";
+}
+
 void FuxiNovaModel::init(ModelAssets assets, RunOptions options) {
     if (options.threads <= 0) {
         throw std::invalid_argument("RunOptions::threads must be positive");
@@ -150,14 +194,16 @@ RunSummary FuxiNovaModel::run_one_step(
     const auto start = std::chrono::steady_clock::now();
 
     if (!options_.validate_only) {
-        // Phase 1 的目标是先固定生产接口和状态契约。真正的 Stage10-C
-        // 热路径拆分会在后续提交中从 bench 迁入 src/model；这里故意不
-        // 通过 include bench 或 system() 调用旧 bench，避免把临时验证代码
-        // 伪装成生产实现。
+        // full-flow skeleton 已经固定在 full_flow_stage_order()。当前已经
+        // 抽入生产代码的 stage 包括 timestep/AdaLN、patch/const embed、
+        // final AdaLN 和 deconv；剩余最大缺口是 30 个 SwinBlock chain 以及
+        // 权重/工作区装配。这里仍然不通过 include bench 或 system() 调用旧
+        // bench，避免把临时验证代码伪装成生产实现。
         throw std::logic_error(
-            "FuxiNovaModel Phase 1 skeleton is initialized, but the Stage10-C hot path "
-            "has not been extracted into src/model yet. Use validate_only for interface "
-            "checks or decoder_full_flow_bench stage10c as the current oracle.");
+            "FuxiNovaModel full-flow skeleton is initialized, but the SwinBlock chain "
+            "and weight/workspace orchestration are not fully extracted into src/model yet. "
+            "Use validate_only for interface checks or decoder_full_flow_bench stage10c "
+            "as the current oracle.");
     }
 
     const auto end = std::chrono::steady_clock::now();

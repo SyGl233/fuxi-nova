@@ -75,9 +75,14 @@ endif()
 
 add_library(fuxi_nova_core
     src/debug_dump.cpp
+    src/model/attention_ops.cpp
+    src/model/block_ops.cpp
     src/model/channel_mapping.cpp
+    src/model/conditioning.cpp
+    src/model/deconv.cpp
     src/model/dida_io.cpp
     src/model/fuxi_nova_model.cpp
+    src/model/layout_ops.cpp
     src/model/patch_embed.cpp
     src/memory_plan.cpp
     src/runtime_allocator.cpp

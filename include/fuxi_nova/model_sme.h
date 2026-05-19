@@ -1,11 +1,14 @@
 #pragma once
 
+#include "fuxi_nova/attention_ops.h"
 #include "fuxi_nova/dida_io.h"
+#include "fuxi_nova/deconv.h"
 #include "fuxi_nova/patch_embed.h"
 #include "fuxi_nova/static_config.h"
 #include "fuxi_nova/thread_team.h"
 
 #include <cstdint>
+#include <limits>
 
 namespace fuxi_nova::model::sme {
 
@@ -74,6 +77,262 @@ struct PatchEmbedSmeTimings {
 
 using ConvEmbedSmeTimings = PatchEmbedSmeTimings;
 
+struct DeconvSmeTimings {
+    double gemm_ms = 0.0;
+    double scatter_ms = 0.0;
+
+    double total_ms() const;
+};
+
+struct FfnSmeTimings {
+    double w1_ms = 0.0;
+    double w3_ms = 0.0;
+    double gate_ms = 0.0;
+    double w2_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+struct FfnSmeArgs {
+    const std::uint16_t* input = nullptr;     // [rows, hidden]
+    const std::uint16_t* w1_packed = nullptr; // packed [hidden, ffn_hidden]
+    const std::uint16_t* w3_packed = nullptr; // packed [hidden, ffn_hidden]
+    const std::uint16_t* w2_packed = nullptr; // packed [ffn_hidden, hidden]
+
+    std::uint16_t* w1_gate = nullptr;         // [rows, ffn_hidden]
+    std::uint16_t* w3_out = nullptr;          // [rows, ffn_hidden]
+    std::uint16_t* output = nullptr;          // [rows, hidden]
+
+    int rows = StaticConfig::kTokens;
+    int m_block = 64;
+    int hidden = StaticConfig::kHidden;
+    int ffn_hidden = StaticConfig::kFfnHidden;
+};
+
+struct SoftmaxDiagStats {
+    std::uint64_t sampled = 0;
+    std::uint64_t lt_neg20 = 0;
+    std::uint64_t lt_neg40 = 0;
+    std::uint64_t lt_neg80 = 0;
+    std::uint64_t lt_neg100 = 0;
+    std::uint64_t lt_neg700 = 0;
+    std::uint64_t masked_skipped = 0;
+    double min_arg = std::numeric_limits<double>::infinity();
+    double max_arg = -std::numeric_limits<double>::infinity();
+};
+
+struct AttentionCoreSmeTimings {
+    double input_pack_thread_avg_ms = 0.0;
+    double qk_thread_avg_ms = 0.0;
+    double softmax_thread_avg_ms = 0.0;
+    double softmax_thread_min_ms = 0.0;
+    double softmax_thread_max_ms = 0.0;
+    double p_pack_thread_avg_ms = 0.0;
+    double pv_thread_avg_ms = 0.0;
+    double worker_thread_avg_total_ms = 0.0;
+    double wall_ms = 0.0;
+    int masked_slices = 0;
+    SoftmaxDiagStats softmax_diag{};
+};
+
+struct AttentionCoreScratchView {
+    std::uint16_t* q_packed = nullptr;    // [padded_tokens, head_dim]
+    std::uint16_t* kt_rowmajor = nullptr; // [head_dim, padded_tokens]
+    std::uint16_t* kt_packed = nullptr;   // packed [head_dim, padded_tokens]
+    std::uint16_t* v_packed = nullptr;    // packed [padded_tokens, head_dim]
+    std::uint16_t* s = nullptr;           // [padded_tokens, padded_tokens]
+    std::uint16_t* p = nullptr;           // [padded_tokens, padded_tokens]
+    std::uint16_t* p_packed = nullptr;    // packed [padded_tokens, padded_tokens]
+    float* softmax_scratch = nullptr;     // [valid_tokens]
+};
+
+struct AttentionCoreSmeArgs {
+    const std::uint16_t* q = nullptr; // [windows, heads, padded_tokens, head_dim]
+    const std::uint16_t* k = nullptr; // [windows, heads, padded_tokens, head_dim]
+    const std::uint16_t* v = nullptr; // [windows, heads, padded_tokens, head_dim]
+    std::uint16_t* output = nullptr;  // [windows, heads, padded_tokens, head_dim]
+
+    const float* shifted_last_row_mask = nullptr; // [padded_tokens, padded_tokens]
+    bool odd_last_row_mask = false;
+    int windows = StaticConfig::kWindows;
+};
+
+struct AttentionWoSmeTimings {
+    double input_layout_ms = 0.0;
+    double projection_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+struct AttentionPipelineSmeTimings {
+    double projection_pack_only_ms = 0.0;
+    double projection_ms = 0.0;
+    double rope_pack_ms = 0.0;
+    AttentionCoreSmeTimings attention{};
+    AttentionWoSmeTimings wo{};
+    double total_ms = 0.0;
+};
+
+struct AttentionPipelineScratchView {
+    RopePackScratchView rope{};
+    AttentionCoreScratchView core{};
+};
+
+struct AttentionPipelineSmeArgs {
+    const std::uint16_t* hidden = nullptr;          // [windows * valid_tokens, hidden]
+    const std::uint16_t* qkv_weight_packed = nullptr; // packed [hidden, 3 * hidden]
+    std::uint16_t* fused_qkv = nullptr;             // [windows * valid_tokens, 3 * hidden]
+    PackedQkvView packed_qkv{};                     // [windows, heads, padded_tokens, head_dim]
+    std::uint16_t* output_packed = nullptr;         // [windows, heads, padded_tokens, head_dim]
+
+    const std::uint16_t* wo_weight_packed = nullptr; // packed [hidden, hidden]
+    std::uint16_t* wo_input = nullptr;              // [windows * valid_tokens, hidden]
+    std::uint16_t* wo_output = nullptr;             // [windows * valid_tokens, hidden]
+    bool enable_wo = true;
+
+    const float* cos_values = nullptr;              // [windows * valid_tokens, head_dim / 2]
+    const float* sin_values = nullptr;              // [windows * valid_tokens, head_dim / 2]
+    const float* shifted_last_row_mask = nullptr;   // [padded_tokens, padded_tokens]
+    bool odd_last_row_mask = false;
+
+    int rows = StaticConfig::kTokens;
+    int windows = StaticConfig::kWindows;
+    int m_block = 64;
+    bool measure_projection_pack_only = true;
+};
+
+struct SwinBlockSmeTimings {
+    double norm1_ms = 0.0;
+    double shift_to_attention_ms = 0.0;
+    AttentionPipelineSmeTimings attention{};
+    double unshift_from_attention_ms = 0.0;
+    double residual1_ms = 0.0;
+    double norm2_ms = 0.0;
+    FfnSmeTimings ffn{};
+    double residual2_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+struct SwinBlockWorkspaceView {
+    std::uint16_t* norm1_out = nullptr;             // [tokens, hidden]
+    std::uint16_t* shifted_attention_input = nullptr; // [tokens, hidden]
+    std::uint16_t* fused_qkv = nullptr;             // [tokens, 3 * hidden]
+    PackedQkvView packed_qkv{};
+    std::uint16_t* attention_packed_output = nullptr; // [windows, heads, padded_tokens, head_dim]
+    std::uint16_t* wo_input = nullptr;              // [tokens, hidden]
+    std::uint16_t* attention_windows_output = nullptr; // [tokens, hidden]
+    std::uint16_t* attention_canonical_output = nullptr; // [tokens, hidden]
+    std::uint16_t* after_attention = nullptr;       // [tokens, hidden]
+    std::uint16_t* norm2_out = nullptr;             // [tokens, hidden]
+    std::uint16_t* w1_gate = nullptr;               // [tokens, ffn_hidden]
+    std::uint16_t* w3_out = nullptr;                // [tokens, ffn_hidden]
+    std::uint16_t* ffn_output = nullptr;            // [tokens, hidden]
+};
+
+struct SwinBlockSmeArgs {
+    const std::uint16_t* input = nullptr;           // canonical WindowMajor [tokens, hidden]
+    std::uint16_t* output = nullptr;                // canonical WindowMajor [tokens, hidden]
+
+    const float* scale1 = nullptr;                  // [hidden]
+    const float* gate1 = nullptr;                   // [hidden]
+    const float* scale2 = nullptr;                  // [hidden]
+    const float* gate2 = nullptr;                   // [hidden]
+
+    const std::uint16_t* norm1_weight = nullptr;    // [hidden]
+    const std::uint16_t* norm2_weight = nullptr;    // [hidden]
+    const std::uint16_t* qkv_weight_packed = nullptr;
+    const std::uint16_t* wo_weight_packed = nullptr;
+    const std::uint16_t* w1_packed = nullptr;
+    const std::uint16_t* w3_packed = nullptr;
+    const std::uint16_t* w2_packed = nullptr;
+
+    const float* cos_values = nullptr;
+    const float* sin_values = nullptr;
+    const float* shifted_last_row_mask = nullptr;
+
+    SwinBlockWorkspaceView workspace{};
+
+    bool shifted = false;
+    int rows = StaticConfig::kTokens;
+    int windows = StaticConfig::kWindows;
+    int m_block = 64;
+    bool measure_projection_pack_only = true;
+};
+
+struct SwinBlockParameterView {
+    const float* modulation = nullptr;              // [4, hidden]: scale1, gate1, scale2, gate2
+    const std::uint16_t* norm1_weight = nullptr;    // [hidden]
+    const std::uint16_t* norm2_weight = nullptr;    // [hidden]
+    const std::uint16_t* qkv_weight_packed = nullptr;
+    const std::uint16_t* wo_weight_packed = nullptr;
+    const std::uint16_t* w1_packed = nullptr;
+    const std::uint16_t* w3_packed = nullptr;
+    const std::uint16_t* w2_packed = nullptr;
+};
+
+using SwinBlockProgressCallback = void (*)(
+    int block,
+    bool shifted,
+    const SwinBlockSmeTimings* timing,
+    const void* user);
+
+struct SwinBlockChainSmeTimings {
+    double total_ms = 0.0;
+};
+
+struct SwinBlockChainSmeArgs {
+    // 30 层主干允许原地更新 hidden：每个 block 会在读完 input 后才写回 output。
+    // 因此 hidden_in_out 可以作为所有 block 的 input/output 单 buffer。
+    std::uint16_t* hidden_in_out = nullptr;         // canonical WindowMajor [tokens, hidden]
+    const SwinBlockParameterView* blocks = nullptr; // [block_count]
+    int block_count = StaticConfig::kBlocks;
+
+    const float* cos_values = nullptr;
+    const float* sin_values = nullptr;
+    const float* shifted_last_row_mask = nullptr;
+
+    SwinBlockWorkspaceView workspace{};
+    SwinBlockSmeTimings* per_block_timings = nullptr; // optional [block_count]
+
+    int rows = StaticConfig::kTokens;
+    int windows = StaticConfig::kWindows;
+    int m_block = 64;
+    bool measure_projection_pack_only = true;
+
+    SwinBlockProgressCallback progress_callback = nullptr;
+    const void* progress_user = nullptr;
+};
+
+struct DeconvHeadSmeArgs {
+    const std::uint16_t* hidden = nullptr;
+    const std::uint16_t* weight_packed = nullptr;
+    const std::uint16_t* bias = nullptr;
+    std::uint16_t* gemm = nullptr;
+    float* output_fuxi85 = nullptr;
+
+    int out_channels = 0;
+    int channel_offset = 0;
+    int m_block = 64;
+    int hidden_dim = StaticConfig::kHidden;
+};
+
+struct DeconvDidaSmeArgs {
+    const std::uint16_t* hidden = nullptr;
+    const std::uint16_t* weight_packed = nullptr;
+    const std::uint16_t* bias = nullptr;
+    std::uint16_t* gemm = nullptr;
+    float* output_dida70 = nullptr;
+
+    const int* selected_local_channels = nullptr;
+    const int* dida_channels = nullptr;
+    int selected_count = 0;
+    int fuxi_channel_offset = 0;
+
+    const float* mean85 = nullptr;
+    const float* std85 = nullptr;
+
+    int m_block = 64;
+    int hidden_dim = StaticConfig::kHidden;
+};
+
 // DIDA-direct patch embed 的生产 range 入口：
 //   DIDA70/forcing -> normalized patch im2col -> SME GEMM -> bias -> LayerNorm
 //
@@ -99,5 +358,66 @@ ConvEmbedSmeTimings run_conv_embed_from_nchw(
     const ConvEmbedSmeArgs& args,
     ThreadTeam& team,
     std::uint16_t* const* scratch_by_thread);
+
+// 完整 deconv head：
+//   hidden -> SME GEMM -> scatter/col2im -> Fuxi85 OutputNCHW
+DeconvSmeTimings run_deconv_head_to_fuxi(
+    const DeconvHeadSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* scratch_by_thread);
+
+// Stage10-C DIDA-direct deconv：
+//   hidden -> SME GEMM(selected channels) -> scatter/unnormalize -> DIDA70
+DeconvSmeTimings run_deconv_subset_to_dida(
+    const DeconvDidaSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* scratch_by_thread);
+
+// SwinBlock FFN:
+//   input -> W1/W3 SME GEMM -> in-place SiLU gate -> W2 SME GEMM -> output
+FfnSmeTimings run_ffn_token_flow(
+    const FfnSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* scratch_by_thread);
+
+// Swin attention core:
+//   packed Q/K/V -> QK SME GEMM -> valid-token softmax -> PV SME GEMM -> packed O
+AttentionCoreSmeTimings run_attention_core(
+    const AttentionCoreSmeArgs& args,
+    ThreadTeam& team,
+    AttentionCoreScratchView* scratch_by_thread);
+
+// 完整 WindowMajor attention pipeline：
+//   hidden -> QKV SME GEMM -> RoPE+pack -> attention core -> O layout -> WO SME GEMM
+//
+// 当前生产默认使用 scalar RoPE+pack；SVE RoPE 仍保留在 bench 中作为专项实验路径。
+AttentionPipelineSmeTimings run_attention_pipeline_window_major(
+    const AttentionPipelineSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* gemm_scratch_by_thread,
+    AttentionPipelineScratchView* scratch_by_thread);
+
+// 单个 SwinBlock 的生产入口：
+//   canonical WindowMajor hidden
+//     -> AdaLN RMSNorm
+//     -> optional shifted WindowMajor attention
+//     -> gate residual
+//     -> AdaLN RMSNorm
+//     -> SME FFN
+//     -> gate residual
+//     -> canonical WindowMajor hidden
+SwinBlockSmeTimings run_swin_block_window_major(
+    const SwinBlockSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* gemm_scratch_by_thread,
+    AttentionPipelineScratchView* attention_scratch_by_thread);
+
+// 30 层 Swin 主干生产入口。与早期 bench 的 ping-pong hidden 不同，这里采用
+// 单个 canonical WindowMajor hidden buffer 原地更新，减少一份 hidden 常驻内存。
+SwinBlockChainSmeTimings run_swin_block_chain_window_major(
+    const SwinBlockChainSmeArgs& args,
+    ThreadTeam& team,
+    std::uint16_t* const* gemm_scratch_by_thread,
+    AttentionPipelineScratchView* attention_scratch_by_thread);
 
 }  // namespace fuxi_nova::model::sme

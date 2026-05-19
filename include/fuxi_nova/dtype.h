@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace fuxi_nova {
@@ -31,5 +32,19 @@ constexpr std::string_view to_string(DType dtype) {
     return "unknown";
 }
 
-}  // namespace fuxi_nova
+inline std::uint16_t f32_to_bf16(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const std::uint32_t lsb = (bits >> 16) & 1U;
+    const std::uint32_t rounding_bias = 0x7FFFU + lsb;
+    return static_cast<std::uint16_t>((bits + rounding_bias) >> 16);
+}
 
+inline float bf16_to_f32(std::uint16_t value) {
+    const std::uint32_t bits = static_cast<std::uint32_t>(value) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+}  // namespace fuxi_nova

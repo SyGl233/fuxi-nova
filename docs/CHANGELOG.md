@@ -10,6 +10,303 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-19
+
+### 实现 Phase 1-B 第六块：通用 NCHW conv/const embed stage 迁入生产代码
+
+继续加速从 Stage10-C 大 bench 向生产代码抽取。本次把通用 `NCHW f32 -> patch im2col -> SME GEMM -> bias -> LayerNorm` 路径迁入生产 `patch_embed/model_sme`，覆盖 Stage10-A 的 patch/const embed 和 Stage10-C 的 const embed 路径。
+
+代码变更：
+
+- `include/fuxi_nova/patch_embed.h` 和 `src/model/patch_embed.cpp`：
+  - 新增 `patch_im2col_raw_k_for_channels()` 和 `validate_patch_im2col_shape_for_channels()`。
+  - 新增 `build_patch_im2col_from_nchw_bf16_range()` 和单线程便利入口 `build_patch_im2col_from_nchw_bf16()`。
+  - 该路径不携带 DIDA/forcing/reset 语义，只做普通连续 NCHW f32 输入的 patch im2col。
+- `include/fuxi_nova/model_sme.h` 和 `src/model/sme_model.cpp`：
+  - 新增 `ConvEmbedSmeArgs`。
+  - 新增 `run_conv_embed_from_nchw()`，生产侧完整执行：`NCHW f32 -> im2col -> SME GEMM -> BF16 bias -> LayerNorm`。
+  - 继续复用 `PatchEmbedSmeTimings` 的四段计时字段，使 bench 输出格式不变。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 删除 bench 本地 `build_patch_im2col_bf16()`。
+  - `run_stage10_conv_embed()` 改为调用生产 `fuxi_nova::model::sme::run_conv_embed_from_nchw()`。
+
+设计意义：
+
+- Stage10-C 的输入侧现在形成两个生产 stage：
+  - DIDA-direct patch embed：`run_patch_embed_from_dida_direct()`。
+  - 通用 NCHW conv/const embed：`run_conv_embed_from_nchw()`。
+- bench 中 Stage10 的 patch/const embed 不再各自维护 im2col/GEMM/bias/LN 细节，bench 更接近 profile driver，而不是实际生产实现本体。
+- 这一步为后续抽取 deconv stage、block chain stage 打基础：生产代码已经有通用 im2col producer、persistent `ThreadTeam` 和 `model_sme` GEMM stage 边界。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Stage10-C 仍能正常进入并在 SME disabled 边界退出；`sme_model.cpp` 可按普通 C++ 编译成 object。
+
+### 实现 Phase 1-B 第五块：生产 ThreadTeam 与 Stage10-C patch stage 接入
+
+本次做了一步更完整的生产化抽取：把 Stage10-C bench 中已验证的 persistent worker 调度器迁入 `fuxi_nova_core`，并让 Stage10-C 的 DIDA-direct patch embed 路径直接调用生产 `model_sme` stage。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/thread_team.h` 和 `src/thread_team.cpp`：
+  - 定义生产侧 `fuxi_nova::ThreadTeam`。
+  - 调度语义沿用 Stage10-C bench 已验证的 persistent worker：构造时创建固定线程，每次 `run()`/`run_indexed()` 只广播任务，避免算子内部反复创建线程。
+  - `run(work_items, fn)` 按连续 `[begin,end)` 区间切分；`run_indexed(work_items, fn)` 额外传入 `tid`，用于选择每线程 scratch。
+- `CMakeLists.txt`：
+  - 将 `src/thread_team.cpp` 加入 `fuxi_nova_core`。
+  - `fuxi_nova_core` 现在公开链接 `Threads::Threads`，因为生产 core 已经包含 `std::thread` 实现。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 移除本地 `ThreadTeam` 类定义，改为 `using ThreadTeam = fuxi_nova::ThreadTeam`。
+  - 移除 Stage10-C bench 内部遗留的 DIDA-direct patch im2col helper，避免 bench 和 production 继续维护两套输入语义。
+  - `run_stage10c_direct_patch_embed()` 改为调用生产 `fuxi_nova::model::sme::run_patch_embed_from_dida_direct()`。
+- `include/fuxi_nova/model_sme.h` 和 `src/model/sme_model.cpp`：
+  - 新增 `PatchEmbedSmeTimings`，保留 `im2col/gemm/bias/layernorm` 四段计时。
+  - 新增完整 stage 入口 `run_patch_embed_from_dida_direct()`，接收生产 `ThreadTeam` 和每线程 scratch table。
+
+设计意义：
+
+- 现在 Stage10-C patch 路径已经不是“bench 自己拼 helper”，而是通过生产 stage 完成：`DIDA70/forcing -> patch im2col -> SME GEMM -> bias -> LayerNorm`。
+- 这一步同时解决了生产代码缺少 persistent worker 的问题。后续把 attention、FFN、deconv 等模块从 bench 提取到 `src/model` 时，可以复用同一个 `ThreadTeam` 接口，而不是每个模块重复实现线程池。
+- patch stage 仍保留细分计时，所以目标机验证时仍可和旧 Stage10-C log 对齐，观察是否存在性能回退。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Stage10-C 仍能正常进入并在 SME disabled 边界退出；`sme_model.cpp` 仍可按普通 C++ 编译成 object。目标机需用 `FUXI_NOVA_ENABLE_SME=ON` 验证新生产 patch stage 的数值和性能。
+
+### 实现 Phase 1-B 第四块：新增生产侧 `model_sme` 边界
+
+继续把 Stage10-C bench 中已经验证的 SME 路径向生产代码迁移。本次没有把 SME intrinsic 直接放入 `fuxi_nova_core`，而是新增单独的生产 SME model 层，形成三层边界：
+
+```text
+fuxi_nova_core       普通 C++ 语义层，不依赖 SME
+fuxi_nova_model_sme  生产 model 的 SME 调用边界，不含 intrinsic
+fuxi_nova_sme_kernels  真正含 SME intrinsic 的 kernel 层，单独使用 -march=sme
+```
+
+代码变更：
+
+- 新增 `include/fuxi_nova/model_sme.h`：
+  - 暴露 `fuxi_nova::model::sme::gemm_4za_scratch_packed_b_range()`，作为生产侧调用 SME GEMM 的统一边界。
+  - 新增 `PatchEmbedSmeArgs` 和 `run_patch_embed_from_dida_direct_range()`，描述完整 patch embed range：`DIDA70/forcing -> patch im2col -> SME GEMM -> bias -> LayerNorm`。
+  - 头文件只包含普通 C++ 指针和 view 类型，不包含 SME intrinsic，也不要求调用方使用 `-march=sme`。
+- 新增 `src/model/sme_model.cpp`：
+  - 实现生产侧 SME GEMM range wrapper，并在进入 kernel 前做基础 shape/range/null pointer 校验。
+  - 实现 DIDA-direct patch embed 的生产 range 入口；调用方仍负责线程调度。
+- `CMakeLists.txt`：
+  - 在 `FUXI_NOVA_ENABLE_SME=ON` 时新增静态库 `fuxi_nova_model_sme`。
+  - `fuxi_nova_model_sme` 链接 `fuxi_nova_core` 和 `fuxi_nova_sme_kernels`，但自身不添加 `FUXI_NOVA_SME_MARCH`。
+  - benchmark 目标在 SME 打开时链接 `fuxi_nova_model_sme`。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - Stage10 系列通用 `run_stage10_sme_gemm()` 改为调用 `fuxi_nova::model::sme::gemm_4za_scratch_packed_b_range()`，不再直接穿透到 kernel 层。
+
+设计意义：
+
+- 这是从“大 bench 成功实现”走向“生产实现”的关键边界拆分。未来完整模型中的 GEMM 不应该散落调用 `kernels::sme`，而应通过 `model::sme` 或更高层 stage API 进入 SME backend。
+- 该设计保留了之前解决过的编译/性能经验：`-march=sme` 仍只限制在真正含 intrinsic 的 `fuxi_nova_sme_kernels` 源文件；普通生产逻辑不受 SME 编译选项污染。
+- `run_patch_embed_from_dida_direct_range()` 目前先作为生产 stage API 提供，bench 仍保留分段计时路径。后续将 Stage10-C 提取为规范生产代码时，可以直接复用该 range stage。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+```
+
+结果：本地 `SME=OFF` 构建通过；Stage10-C 仍能正常进入并在 SME disabled 边界退出；`sme_model.cpp` 可用普通 C++ 编译成 object，说明 `model_sme` 层没有直接引入 SME intrinsic 编译要求。目标机仍需用 `FUXI_NOVA_ENABLE_SME=ON` 验证完整链接和运行。
+
+### 实现 Phase 1-B 第三块：Stage10-C patch epilogue 迁入生产代码
+
+继续推进 Stage10-C hot path 的生产化抽取：在第二块已经迁出 DIDA-direct patch im2col 的基础上，本次把 patch GEMM 后面的 BF16 bias add 和 LayerNorm 后处理从 bench 迁到 `src/model`。
+
+代码变更：
+
+- `include/fuxi_nova/patch_embed.h`：
+  - 新增 `add_bias_bf16_range()`，处理 `[row_begin, row_end)` 行范围内的 BF16 bias add。
+  - 新增 `layernorm_bf16_range()`，处理 `[row_begin, row_end)` 行范围内的 BF16 LayerNorm。
+- `src/model/patch_embed.cpp`：
+  - 实现上述两个 range API，并加入基础 shape/range/null pointer 校验。
+  - LayerNorm 继续保留当前 Stage10-C 与 FuxiCpp 手写实现一致的方差口径：分母使用 `cols - 1`，避免重新引入 `sqrt(1536/1535)` 级别的系统性偏差。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 原 `add_bias_bf16()` 和 `layernorm_bf16()` timing wrapper 保留，但内部改为调用生产 range API。
+  - bench 仍负责 `ThreadTeam` 分发和计时；生产函数不创建线程。
+
+设计意义：
+
+- 当前 patch embed 已经形成较清晰的生产边界：`DIDA70/forcing -> patch im2col -> SME GEMM -> bias -> LayerNorm` 中，除 SME GEMM 调度外，其余输入 producer 与 epilogue 语义已经由 `src/model` 维护。
+- SME GEMM 暂时不迁入普通 `fuxi_nova_core`，因为 SME intrinsic/编译选项必须隔离在 SME kernel 源文件和专用库中，避免再次出现 `-march=sme` 污染普通 C++ 源文件导致的编译器/运行时性能问题。
+
+本地验证：
+
+```text
+git diff --check
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-local/fuxi_nova_smoke
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` 构建通过；Phase1 smoke 和 Stage1 smoke 通过；Stage10-C bench 能正常进入并在 SME disabled 边界退出。
+
+### 实现 Phase 1-B 第二块：Stage10-C DIDA-direct patch im2col 迁入生产代码
+
+继续推进 Phase 1-B：把 Stage10-C 输入侧 patch im2col producer 从 `bench/sme_attention_full_flow_bench.cpp` 迁到 `src/model`，使 bench 开始调用生产 patch producer，而不是在 bench 内部维护一份独立逻辑。
+
+代码变更：
+
+- `include/fuxi_nova/dtype.h`：
+  - 新增 `f32_to_bf16()` 和 `bf16_to_f32()`，采用与原 bench 一致的 round-to-nearest-even BF16 转换逻辑。
+- 新增 `include/fuxi_nova/patch_embed.h` 和 `src/model/patch_embed.cpp`：
+  - 定义 `PatchIm2ColShape`、`patch_im2col_raw_k()`、`validate_patch_im2col_shape()`。
+  - 实现 `build_patch_im2col_from_dida_direct_bf16_range()`，由调用方负责并行调度 token range。
+  - 实现单线程便利入口 `build_patch_im2col_from_dida_direct_bf16()`，主要用于后续小规模 smoke/reference。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - 保留原 `build_patch_im2col_from_dida_direct_bf16()` timing wrapper 和 `ThreadTeam` 调度。
+  - wrapper 内部改为调用生产 `fuxi_nova::build_patch_im2col_from_dida_direct_bf16_range()`。
+  - 这样 Stage10-C 目标机性能路径仍使用原 persistent worker 分发 token range，但 im2col 语义已经由生产代码提供。
+- `CMakeLists.txt`：
+  - 将 `src/model/patch_embed.cpp` 加入 `fuxi_nova_core`。
+
+设计意义：
+
+- 这是 Phase1-B 中第一段真正从 Stage10-C bench 迁出的 hot-path producer。当前没有触碰 SME GEMM、LayerNorm、30-block chain，因此风险集中在 patch im2col 语义。
+- range API 是刻意设计的：生产 runtime 后续可以接自己的 `ThreadTeam`，bench 也能继续使用已有 `ThreadTeam`，避免每次 im2col 临时创建线程造成性能扰动。
+- 生产 `patch_embed` 直接使用 `ChannelMapping` 和 `ModelBufferViews`，因此 `DIDA70/forcing -> normalized/reset Fuxi85 patch row` 的语义现在已经由 `src/model` 统一维护。
+
+本地验证：
+
+```text
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+git diff --check
+```
+
+结果：Phase1 smoke 通过；`decoder_full_flow_bench stage10c` 在本地 `SME=OFF` 下仍能正常进入 Stage10-C 并在 SME disabled 边界退出。
+
+### 实现 Phase 1-B 第一块：生产化 Fuxi/DIDA 通道映射与 DIDA-direct 输入语义
+
+本次推进 Phase 1-B 的第一块：先把 Stage10-C 中最容易散落魔法数的通道映射和 DIDA/forcing 输入语义抽到生产代码中，暂不一次性搬迁 30-block SME 热路径。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/channel_mapping.h` 和 `src/model/channel_mapping.cpp`：
+  - 集中定义当前 PyTorch/FuxiCpp/FuxiNova 共用的 Fuxi85 逻辑通道顺序。
+  - 明确 `Fuxi85[68]=sst`、`Fuxi85[83]=tcw`、`Fuxi85[84]=tp`、`Fuxi85[69]=ws10m`、`Fuxi85[71]=u10m`、`Fuxi85[72]=v10m`。
+  - 集中维护 `Fuxi85 -> DIDA70` 和 `DIDA70 -> Fuxi85` 映射表。
+  - 提供 `is_fuxi_q_channel()`、`is_dida_q_channel()`、`is_fuxi_zero_channel()`、`fuxi_channel_name()`、`dida_channel_name()`。
+- 新增 `include/fuxi_nova/dida_io.h` 和 `src/model/dida_io.cpp`：
+  - 定义 `ModelBufferViews`，承载 `mean85/std85/channel_mask85`。
+  - 实现 `dida_direct_normalized_reset_value()`，对应 bench 中的 `stage10c_normalized_reset_input_value()`，但不依赖 bench 的 `ThreadTeam` 或 `std::vector`。
+  - 实现 `materialize_reset_fuxi85_for_debug()`，用于 Phase1-B 对拍和调试。生产热路径长期仍应避免物化完整 Fuxi85 大张量。
+- `src/model/fuxi_nova_model.cpp`：
+  - `update_forcing_from_fuxi85_output()` 改为使用 `ChannelMapping::kFuxiSst/kFuxiTcw`，不再硬编码 `68/83`。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - Stage10-B/C 的通道常量和映射表改为复用生产 `ChannelMapping`，避免 bench 与 production mapping 漂移。
+- `src/app/fuxi_nova_phase1_smoke.cpp`：
+  - smoke 输出 `fuxi_sst_channel=68 name=sst` 和 `fuxi_tcw_channel=83 name=tcw`，用于显式确认通道顺序。
+
+语义说明：
+
+- `68/83` 对应的是当前原始 Fuxi85 逻辑通道顺序，也就是 checkpoint 中 patch/deconv 权重仍然采用的通道顺序；它们不是 DIDA70 顺序。
+- Stage10-C 虽然不物化完整 Fuxi85 输入/输出，但输入 patch im2col 和输出 selected deconv 仍按 Fuxi85 逻辑顺序解释权重，因此这套 mapping 仍是当前生产路径的一部分。
+- 如果后续做离线权重通道重排并彻底消除 Fuxi85 顺序，这些常量应只保留在权重转换脚本和 manifest 中，热路径改为新的直接通道契约。
+
+本地验证：
+
+```text
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+cmake -S . -B build-phase1-bench-local -DFUXI_NOVA_BUILD_SMOKE=OFF -DFUXI_NOVA_BUILD_BENCH=ON -DFUXI_NOVA_ENABLE_SME=OFF -DFUXI_NOVA_ENABLE_SVE=OFF
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+git diff --check
+```
+
+结果：Phase1 smoke 通过，`decoder_full_flow_bench stage10c` 在本地 `SME=OFF` 下能正常进入 Stage10-C 并在 SME disabled 边界退出，说明 bench 引用生产 mapping 后仍可编译。
+
+### 实现 Phase 1-A 生产骨架：可变 ForcingState 和只读 Stage10-C oracle 契约
+
+新增 Phase 1-A 生产代码骨架，用于从 Stage10-C 大型 bench 逐步迁移到规范 `src/model` 实现，而不是把 bench 文件直接硬搬到生产目录。
+
+代码变更：
+
+- 新增 `include/fuxi_nova/model.h`：
+  - 定义 `F32NchwView` / `ConstF32NchwView`，作为固定 9km NCHW f32 tensor 的非 owning view。
+  - 定义 `ForcingState`，明确 forcing 是可变状态，不是 `const` 输入。
+  - 定义 `Timestamp`、`ModelAssets`、`RunOptions`、`RunSummary` 和 `FuxiNovaModel` 生产接口。
+  - `RunOptions` 默认记录只读 Stage10-C oracle 路径：`dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin`。
+- 新增 `src/model/fuxi_nova_model.cpp`：
+  - 实现生产接口的 shape validation、初始化检查和 Phase 1 `validate_only` 路径。
+  - 实现 `update_forcing_from_fuxi85_output()`，按 FuxiCpp/Python 语义只在 `rollout_tcw=true` 时用 `Fuxi85::tcw` 覆盖 forcing state；`sst` 默认不覆盖。
+  - 暂不通过 `include bench` 或 `system()` 伪装生产路径。Stage10-C 热路径后续应按 stage 函数逐步迁入 `src/model`。
+- 新增 `src/app/fuxi_nova_phase1_smoke.cpp`：
+  - 提供 `fuxi_nova_phase1_smoke`，用于验证生产接口、mutable forcing 契约和 oracle 路径配置能编译运行。
+- `CMakeLists.txt`：
+  - 将 `src/model/fuxi_nova_model.cpp` 加入 `fuxi_nova_core`。
+  - 新增 smoke target `fuxi_nova_phase1_smoke`。
+
+关键语义修正：
+
+- 复查 FuxiCpp/Python forcing 逻辑后确认：`forcing_var={sst,tcw}`，`rollout={false,true}`。每步 `generate_input()` 都会把当前 forcing 的 `sst/tcw` 写入 Fuxi85 输入；`degenerate_output()` 后只会用模型输出的 `tcw` 更新 forcing，供下一步推理使用。
+- 因此生产接口中 `forcing` 不能是 `const`。Stage10-C 当前只输出 DIDA70，不包含 Fuxi85 `tcw`，所以它足够作为单步 DIDA70 correctness oracle，但未来多步 rollout 生产路径必须额外保留或计算 `Fuxi85::tcw`。
+- 目标机保留的 `dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin` 后续应作为只读 oracle 使用，生产测试默认不得覆盖 `dump/stage10_c` 下的该基准文件。
+
+### 修正生产架构文档中的 forcing、oracle 与 Phase 1 拆分设计
+
+更新 `docs/09_production_architecture_plan.md`：
+
+- `FuxiNovaModel::run_one_step()` 示例接口改为接收 `ForcingState& forcing`。
+- 补充 forcing rollout 语义：`sst` 默认不随模型输出更新，`tcw` 会被每一步输出覆盖并传递到下一步。
+- 补充 Stage10-C DIDA70 输出的边界：单步 correctness 足够，但多步 production 需要额外处理 `Fuxi85::tcw`。
+- 补充目标机 Stage10-C dump 文件作为只读 oracle 的约定，避免后续生产对拍误覆盖基准 dump。
+- 将 Phase 1 拆成 Phase 1-A 和 Phase 1-B：1-A 建立生产接口和 smoke target；1-B 再把 Stage10-C 热路径按 stage 函数迁入 `src/model`。
+
+### 新增 Stage10-C 后的阶段总结与生产架构设计文档
+
+新增 `docs/09_production_architecture_plan.md`，用于在 Stage10-C DIDA-direct 全流程 correctness 闭环之后，整理 FuxiNova 相比 FuxiCpp 的实现亮点，并规划从 bench 实现提取规范生产代码的路线。
+
+文档主要结论：
+
+- FuxiNova 当前最重要的价值是全局数据流重构：以 `HiddenWindowMajor [128,625,1536]` 作为 block 内 canonical layout，去掉 FuxiCpp 中由 oneDNN/module 边界引入的大量隐式 reorder/copy。
+- Stage10-C 已经验证 DIDA-direct full flow：不再物化 Fuxi85 输入/输出大张量，直接从 DIDA70/forcing 进入 patch embed，并从 selected deconv channels 直接生成 DIDA70 输出。
+- Stage10-C 目标机结果 `stage10c_dida_direct_full_wall=41675.039ms`，最终 DIDA70 输出 `rmse/ref_std=0.013389%`，无 NaN/Inf。该结果已超过 FuxiCpp Stage1 的 `45.137s`，但仍慢于 FuxiCpp Stage17A/B 的约 `38.1s/38.3s`。
+- 当前差距主要不在 attention。Nova attention 约 `700ms/block`，与 FuxiCpp Stage17 接近；Nova FFN 约 `567~593ms/block`，明显慢于 FuxiCpp Stage17 1p MLP 的约 `254~255ms/block`。后续优化应优先看 FFN、HBM workspace、packing 和 memory traffic。
+- 生产实现建议分层为 runtime、model、weights、kernels、app，不再把全部逻辑堆在单个 bench 文件里；Stage10-C bench 应保留为 regression oracle。
+- MPI 应作为 runtime 层能力接入，参考 FuxiCpp `scripts-shy/run-bf16.sh` 的 rankfile 和 `src/main.cpp` 的 barrier/NUMA detection。生产版应支持 `FUXI_NOVA_ENABLE_MPI=OFF/ON`，并保持非 MPI 1p 路径可用。
+- HBM 设计采用 static slot + lifetime alias 起步，预留 `PrefetchEngine`。KUPL `kupl_memcpy_async`/queue/event 只作为后续 backend；在 microbench 证明 SDMA async copy/compute overlap 之前，不把动态 HBM 预取作为默认优化。
+
+设计意义：
+
+- 该文档把“实现已经闭环”之后的工作重心从继续扩展 bench，转到生产代码提取、MPI/HBM runtime 设计和真实瓶颈优化。
+- 明确短期路线是 correctness-preserving extraction，长期路线是基于 1p/16p production profiler 做 FFN/HBM/packing/producer-consumer fusion，而不是继续孤立优化 attention microbench。
+
 ## 2026-05-18
 
 ### 实现 Stage 10-C：移除 Fuxi85 输入/输出大张量的 DIDA-direct full flow
@@ -95,6 +392,48 @@ tp      zeroid -> 0，保留 log/exp 规则作为原始语义兼容
 - 本地 `SME=OFF` 构建通过：`cmake --build build-stage10-local --target decoder_full_flow_bench -j 8`。
 - 本地强制 `FUXI_NOVA_ENABLE_SME=1` 语法编译通过，用于覆盖本机无法真正运行的 SME 分支。
 - 本地 `SME=OFF` smoke 通过：`./build-stage10-local/decoder_full_flow_bench stage10c` 能进入 Stage10-C mode 并在 SME disabled 边界正常退出。
+
+### 分析 Stage 10-C v1：DIDA-direct 全流程正确性闭环
+
+已读取 `logs_nova/stage10-c/v1.log`。Stage10-C 在目标机上完成 DIDA-direct full flow：
+
+```text
+stage10c_patch_direct_embed_total   1310.426 ms
+stage10c_const_embed_total            42.431 ms
+stage10c_timestep_embed_total          3.745 ms
+stage10c_block_adaln_modulation_total 21.554 ms
+stage10c_30block_chain_wall        39806.204 ms
+stage10c_final_adaln_residual_total   25.233 ms
+stage10c_deconv_dida_total           447.858 ms
+stage10c_dida_direct_full_wall     41675.039 ms
+nonfinite h_start/final_h/dida_output = 0/0/0
+```
+
+正确性：
+
+```text
+stage10c_dynamic_embed_vs_py  rmse/ref_std=0.000049%
+stage10c_h0_vs_py             rmse/ref_std=0.323119%
+stage10c_h_start_vs_py        rmse/ref_std=0.350523%
+stage10c_final_h_vs_py        rmse/ref_std=2.099361%
+stage10c_dida_output_vs_py    rmse/ref_std=0.013389%
+```
+
+结论：
+
+- Stage10-C 判定健康。最终 DIDA70 输出没有 NaN/Inf，`rmse/ref_std=0.013389%`，说明去掉显式 Fuxi85 输入/输出大张量后，端到端输出仍与 PyTorch reference 对齐。
+- Stage10-C full wall `41.675s`，略快于 Stage10-A decoder core `42.115s`。主要收益来自输出侧只算 DIDA70 所需 deconv 通道，deconv 从 Stage10-A 的 `478.206ms` 降到 Stage10-C 的 `447.858ms`，同时 Stage10-B 的 `709.519ms` outer wrapper 不再作为独立大张量 glue 出现。
+- 与 FuxiCpp 当前较好 1p 结果相比，Stage10-C 仍慢于 Stage17A/B 的约 `38.1s/38.3s`，但已经明显优于 FuxiCpp Stage1 的 `45.137s`，并接近 Stage14v3c 的 `39.771s`。差距主要在 SwinBlock 内部：Nova 的 attention 约 `700ms/block` 与 FuxiCpp 接近，但 Nova FFN 约 `567-593ms/block`，明显慢于 FuxiCpp HBM/fast路径的约 `253-260ms/block`。
+
+代码补充：
+
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - Stage10-C 新增可选最终 DIDA70 dump。命令行第 20 个参数为 dump path，`none/off/0` 表示关闭。
+  - dump 格式为 `float32 DidaNCHW [1,70,1801,3600]`，同时写出 `.meta.json`；dump 写文件不计入 hot wall。
+- `scripts/run_stage10c.sh`：
+  - 新增 `FUXI_NOVA_DUMP_DIDA_OUTPUT`，默认 `none`。可设置为 `.bin` 路径用于画热力图。
+- `docs/08_benchmark_guide.md`：
+  - 补充 Stage10-C DIDA output dump 用法和文件格式。
 
 ### 调整 Stage 10-A：timestep embed 进入工程路径
 

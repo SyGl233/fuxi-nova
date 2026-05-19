@@ -1,5 +1,8 @@
 #include "fuxi_nova/activation.h"
+#include "fuxi_nova/channel_mapping.h"
+#include "fuxi_nova/patch_embed.h"
 #include "fuxi_nova/static_config.h"
+#include "fuxi_nova/thread_team.h"
 
 #ifndef FUXI_NOVA_ENABLE_SVE
 #define FUXI_NOVA_ENABLE_SVE 0
@@ -15,6 +18,7 @@
 
 #if FUXI_NOVA_ENABLE_SME
 #include "fuxi_nova/kernels/sme_kernel.h"
+#include "fuxi_nova/model_sme.h"
 #endif
 
 #include <algorithm>
@@ -299,117 +303,7 @@ struct VariantConfig {
     bool odd_last_row_mask = false;
 };
 
-class ThreadTeam {
-public:
-    explicit ThreadTeam(int threads)
-        : threads_(std::max(1, threads)) {
-        if (threads_ == 1) {
-            return;
-        }
-
-        workers_.reserve(static_cast<std::size_t>(threads_));
-        for (int tid = 0; tid < threads_; ++tid) {
-            workers_.emplace_back([this, tid]() {
-                worker_loop(tid);
-            });
-        }
-    }
-
-    ThreadTeam(const ThreadTeam&) = delete;
-    ThreadTeam& operator=(const ThreadTeam&) = delete;
-
-    ~ThreadTeam() {
-        if (threads_ == 1) {
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-            ++generation_;
-        }
-        cv_start_.notify_all();
-        for (std::thread& worker : workers_) {
-            worker.join();
-        }
-    }
-
-    int size() const {
-        return threads_;
-    }
-
-    void run(int work_items, const std::function<void(int, int)>& fn) {
-        run_indexed(work_items, [&](int, int begin, int end) {
-            fn(begin, end);
-        });
-    }
-
-    void run_indexed(int work_items, const std::function<void(int, int, int)>& fn) {
-        if (threads_ == 1) {
-            fn(0, 0, work_items);
-            return;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            work_items_ = work_items;
-            task_ = fn;
-            finished_ = 0;
-            ++generation_;
-        }
-        cv_start_.notify_all();
-
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_done_.wait(lock, [this]() {
-            return finished_ == threads_;
-        });
-    }
-
-private:
-    void worker_loop(int tid) {
-        int seen_generation = 0;
-        while (true) {
-            std::function<void(int, int, int)> task;
-            int begin = 0;
-            int end = 0;
-            int current_generation = 0;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_start_.wait(lock, [this, seen_generation]() {
-                    return stop_ || generation_ != seen_generation;
-                });
-                if (stop_) {
-                    return;
-                }
-                current_generation = generation_;
-                task = task_;
-                begin = (work_items_ * tid) / threads_;
-                end = (work_items_ * (tid + 1)) / threads_;
-            }
-
-            task(tid, begin, end);
-
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                ++finished_;
-                if (finished_ == threads_) {
-                    cv_done_.notify_one();
-                }
-            }
-            seen_generation = current_generation;
-        }
-    }
-
-    int threads_ = 1;
-    std::vector<std::thread> workers_;
-    std::mutex mutex_;
-    std::condition_variable cv_start_;
-    std::condition_variable cv_done_;
-    std::function<void(int, int, int)> task_;
-    int work_items_ = 0;
-    int generation_ = 0;
-    int finished_ = 0;
-    bool stop_ = false;
-};
+using ThreadTeam = fuxi_nova::ThreadTeam;
 
 std::uint16_t f32_to_bf16(float value) {
     std::uint32_t bits = 0;
@@ -534,6 +428,21 @@ std::vector<T> read_binary_exact(const std::filesystem::path& path, std::size_t 
         throw std::runtime_error("failed to read " + path.string());
     }
     return out;
+}
+
+template <typename T>
+void write_binary_exact(const std::filesystem::path& path, const T* data, std::size_t count) {
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path());
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        throw std::runtime_error("failed to open output file " + path.string());
+    }
+    out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(T)));
+    if (!out) {
+        throw std::runtime_error("failed to write output file " + path.string());
+    }
 }
 
 std::filesystem::path normalize_dump_root(std::filesystem::path root) {
@@ -2861,7 +2770,7 @@ void run_stage10_sme_gemm(
 #if FUXI_NOVA_ENABLE_SME
     const int m_blocks = m / m_block;
     team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
-        fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_range(
+        fuxi_nova::model::sme::gemm_4za_scratch_packed_b_range(
             block_begin * m_block,
             block_end * m_block,
             m_block,
@@ -2890,37 +2799,6 @@ void run_stage10_sme_gemm(
 #endif
 }
 
-double build_patch_im2col_bf16(
-    const float* src,
-    int channels,
-    int k_padded,
-    std::vector<std::uint16_t>& im2col,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int k_raw = channels * kPatch * kPatch;
-    team.run(kTokens, [&](int token_begin, int token_end) {
-        for (int token = token_begin; token < token_end; ++token) {
-            const int oh = token / kGridW;
-            const int ow = token % kGridW;
-            std::uint16_t* row = im2col.data() + static_cast<std::size_t>(token) * k_padded;
-            for (int ic = 0; ic < channels; ++ic) {
-                for (int kh = 0; kh < kPatch; ++kh) {
-                    const int ih = oh * kPatch + kh;
-                    for (int kw = 0; kw < kPatch; ++kw) {
-                        const int iw = ow * kPatch + kw;
-                        const int k = (ic * kPatch + kh) * kPatch + kw;
-                        row[k] = f32_to_bf16(src[(static_cast<std::size_t>(ic) * kImageH + ih) * kImageW + iw]);
-                    }
-                }
-            }
-            for (int k = k_raw; k < k_padded; ++k) {
-                row[k] = f32_to_bf16(0.0f);
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
 double add_bias_bf16(
     const std::vector<std::uint16_t>& gemm,
     const std::vector<std::uint16_t>& bias,
@@ -2930,13 +2808,14 @@ double add_bias_bf16(
     ThreadTeam& team) {
     const auto begin = Clock::now();
     team.run(rows, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const std::uint16_t* src = gemm.data() + static_cast<std::size_t>(row) * cols;
-            std::uint16_t* dst = middle.data() + static_cast<std::size_t>(row) * cols;
-            for (int col = 0; col < cols; ++col) {
-                dst[col] = f32_to_bf16(bf16_to_f32(src[col]) + bf16_to_f32(bias[static_cast<std::size_t>(col)]));
-            }
-        }
+        fuxi_nova::add_bias_bf16_range(
+            gemm.data(),
+            bias.data(),
+            rows,
+            cols,
+            row_begin,
+            row_end,
+            middle.data());
     });
     return elapsed_ms(begin, Clock::now());
 }
@@ -2950,26 +2829,14 @@ double layernorm_bf16(
     ThreadTeam& team) {
     const auto begin = Clock::now();
     team.run(rows, [&](int row_begin, int row_end) {
-        for (int row = row_begin; row < row_end; ++row) {
-            const std::uint16_t* in = input.data() + static_cast<std::size_t>(row) * cols;
-            std::uint16_t* out = output.data() + static_cast<std::size_t>(row) * cols;
-            double sum = 0.0;
-            for (int col = 0; col < cols; ++col) {
-                sum += bf16_to_f32(in[col]);
-            }
-            const double mean = sum / static_cast<double>(cols);
-            double var_sum = 0.0;
-            for (int col = 0; col < cols; ++col) {
-                const double diff = static_cast<double>(bf16_to_f32(in[col])) - mean;
-                var_sum += diff * diff;
-            }
-            const double var = var_sum / static_cast<double>(cols - 1);
-            const float inv_std = 1.0f / std::sqrt(static_cast<float>(var) + 1.0e-6f);
-            for (int col = 0; col < cols; ++col) {
-                const float norm = static_cast<float>(static_cast<double>(bf16_to_f32(in[col])) - mean) * inv_std;
-                out[col] = f32_to_bf16(norm * weight[static_cast<std::size_t>(col)]);
-            }
-        }
+        fuxi_nova::layernorm_bf16_range(
+            input.data(),
+            weight.data(),
+            rows,
+            cols,
+            row_begin,
+            row_end,
+            output.data());
     });
     return elapsed_ms(begin, Clock::now());
 }
@@ -3009,13 +2876,36 @@ Stage10ConvTimings run_stage10_conv_embed(
     int m_block,
     ThreadTeam& team,
     ProjectionScratch& scratch) {
+#if FUXI_NOVA_ENABLE_SME
+    fuxi_nova::model::sme::ConvEmbedSmeArgs args;
+    args.input = fuxi_nova::ConstF32NchwView{
+        src,
+        channels,
+        kImageH,
+        kImageW,
+    };
+    args.im2col_shape = fuxi_nova::PatchIm2ColShape{k_padded};
+    args.weight_packed = weight_packed.data();
+    args.bias = bias.data();
+    args.norm_weight = norm_weight.data();
+    args.im2col = im2col.data();
+    args.gemm = gemm.data();
+    args.middle = middle.data();
+    args.output = out.data();
+    args.m_block = m_block;
+    args.hidden = kHidden;
+
+    const fuxi_nova::model::sme::ConvEmbedSmeTimings production_timings =
+        fuxi_nova::model::sme::run_conv_embed_from_nchw(
+            args,
+            team,
+            scratch.ptrs.data());
+
     Stage10ConvTimings timings;
-    timings.im2col_ms = build_patch_im2col_bf16(src, channels, k_padded, im2col, team);
-    const auto gemm_begin = Clock::now();
-    run_stage10_sme_gemm(kTokens, kHidden, k_padded, m_block, im2col.data(), k_padded, weight_packed.data(), gemm.data(), kHidden, team, scratch);
-    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
-    timings.bias_ms = add_bias_bf16(gemm, bias, middle, kTokens, kHidden, team);
-    timings.layernorm_ms = layernorm_bf16(middle, norm_weight, out, kTokens, kHidden, team);
+    timings.im2col_ms = production_timings.im2col_ms;
+    timings.gemm_ms = production_timings.gemm_ms;
+    timings.bias_ms = production_timings.bias_ms;
+    timings.layernorm_ms = production_timings.layernorm_ms;
 
     std::cout << "  " << label << "_im2col              " << std::fixed << std::setprecision(6) << timings.im2col_ms << " ms\n";
     std::cout << "  " << label << "_gemm                " << timings.gemm_ms << " ms\n";
@@ -3023,6 +2913,23 @@ Stage10ConvTimings run_stage10_conv_embed(
     std::cout << "  " << label << "_layernorm           " << timings.layernorm_ms << " ms\n";
     std::cout << "  " << label << "_total               " << timings.total_ms() << " ms\n";
     return timings;
+#else
+    (void)label;
+    (void)src;
+    (void)channels;
+    (void)k_padded;
+    (void)weight_packed;
+    (void)bias;
+    (void)norm_weight;
+    (void)im2col;
+    (void)gemm;
+    (void)middle;
+    (void)out;
+    (void)m_block;
+    (void)team;
+    (void)scratch;
+    throw std::runtime_error("SME is disabled");
+#endif
 }
 
 double scatter_deconv_head(
@@ -3089,49 +2996,32 @@ Stage10DeconvTimings run_stage10_deconv_head(
 }
 
 constexpr int kStage10BForcingChannels = 2;
-constexpr int kStage10BSstChannel = 68;
-constexpr int kStage10BWs10mChannel = 69;
-constexpr int kStage10BU10mChannel = 71;
-constexpr int kStage10BV10mChannel = 72;
-constexpr int kStage10BLogTpChannel = 84;
+constexpr int kStage10BSstChannel = fuxi_nova::ChannelMapping::kFuxiSst;
+constexpr int kStage10BTcwChannel = fuxi_nova::ChannelMapping::kFuxiTcw;
+constexpr int kStage10BWs10mChannel = fuxi_nova::ChannelMapping::kFuxiWs10m;
+constexpr int kStage10BU10mChannel = fuxi_nova::ChannelMapping::kFuxiU10m;
+constexpr int kStage10BV10mChannel = fuxi_nova::ChannelMapping::kFuxiV10m;
+constexpr int kStage10BLogTpChannel = fuxi_nova::ChannelMapping::kFuxiTp;
 
 // Fuxi_channel index -> DIDA_channel index. -1 means the channel is produced by forcing,
 // derived locally, or intentionally left zero before reset_input().
-constexpr std::array<int, kInputChannels> kStage10BFuxiToDida = {
-    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-    57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-    44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
-    18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-    3, 2, 4, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1,
-    -1, -1, -1, -1, -1, -1,
-};
+constexpr auto kStage10BFuxiToDida = fuxi_nova::ChannelMapping::kFuxiToDida;
 
 // DIDA_channel index -> Fuxi_channel index for degenerate_output().
-constexpr std::array<int, kDidaChannels> kStage10BDidaToFuxi = {
-    71, 72, 66, 65, 67,
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
-    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
-    13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-};
+constexpr auto kStage10BDidaToFuxi = fuxi_nova::ChannelMapping::kDidaToFuxi;
 
-constexpr std::array<int, 12> kStage10BZeroChannels = {
-    70, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 84,
-};
+constexpr auto kStage10BZeroChannels = fuxi_nova::ChannelMapping::kZeroFuxiChannels;
 
 bool stage10b_is_q_fuxi_channel(int channel) {
-    return channel >= 52 && channel <= 64;
+    return fuxi_nova::is_fuxi_q_channel(channel);
 }
 
 bool stage10b_is_q_dida_channel(int channel) {
-    return channel >= 18 && channel <= 30;
+    return fuxi_nova::is_dida_q_channel(channel);
 }
 
 bool stage10b_is_zero_channel(int channel) {
-    return std::find(kStage10BZeroChannels.begin(), kStage10BZeroChannels.end(), channel) !=
-           kStage10BZeroChannels.end();
+    return fuxi_nova::is_fuxi_zero_channel(channel);
 }
 
 std::filesystem::path stage10b_model_buffer_path(
@@ -3174,7 +3064,7 @@ double stage10b_generate_input_70_to_85(
 
     team.run(kStage10BForcingChannels, [&](int forcing_begin, int forcing_end) {
         for (int f = forcing_begin; f < forcing_end; ++f) {
-            const int fc = (f == 0) ? kStage10BSstChannel : 83;
+            const int fc = (f == 0) ? kStage10BSstChannel : kStage10BTcwChannel;
             const float* src = forcing.data() + static_cast<std::size_t>(f) * plane;
             float* dst = fuxi_input.data() + static_cast<std::size_t>(fc) * plane;
             std::copy(src, src + plane, dst);
@@ -3319,89 +3209,6 @@ double stage10b_degenerate_output_85_to_70(
     return elapsed_ms(begin, Clock::now());
 }
 
-float stage10c_normalized_reset_input_value(
-    int fuxi_channel,
-    std::size_t pixel,
-    const std::vector<float>& dida_input,
-    const std::vector<float>& forcing,
-    const std::vector<float>& mean,
-    const std::vector<float>& stddev,
-    const std::vector<std::uint8_t>& channel_mask) {
-    if (stage10b_is_zero_channel(fuxi_channel)) {
-        return 0.0f;
-    }
-
-    const std::size_t plane = static_cast<std::size_t>(kImageH) * kImageW;
-    float value = 0.0f;
-    const int dida_channel = kStage10BFuxiToDida[static_cast<std::size_t>(fuxi_channel)];
-    if (dida_channel >= 0) {
-        value = dida_input[static_cast<std::size_t>(dida_channel) * plane + pixel];
-        if (stage10b_is_q_fuxi_channel(fuxi_channel)) {
-            value *= 1000.0f;
-        }
-    } else if (fuxi_channel == kStage10BSstChannel) {
-        value = forcing[pixel];
-    } else if (fuxi_channel == 83) {
-        value = forcing[plane + pixel];
-    } else if (fuxi_channel == kStage10BWs10mChannel) {
-        const float u10m = dida_input[pixel];
-        const float v10m = dida_input[plane + pixel];
-        value = std::sqrt(u10m * u10m + v10m * v10m);
-    }
-
-    if (fuxi_channel == kStage10BLogTpChannel) {
-        value = std::max(value, 0.0f);
-        value = std::log1p(value);
-        value = std::max(0.0f, std::min(7.0f, value));
-    }
-    value = (value - mean[static_cast<std::size_t>(fuxi_channel)]) /
-            stddev[static_cast<std::size_t>(fuxi_channel)];
-    const std::uint8_t mask = channel_mask[static_cast<std::size_t>(fuxi_channel) * plane + pixel];
-    return mask == 0 ? 0.0f : value;
-}
-
-double build_patch_im2col_from_dida_direct_bf16(
-    const std::vector<float>& dida_input,
-    const std::vector<float>& forcing,
-    const std::vector<float>& mean,
-    const std::vector<float>& stddev,
-    const std::vector<std::uint8_t>& channel_mask,
-    int k_padded,
-    std::vector<std::uint16_t>& im2col,
-    ThreadTeam& team) {
-    const auto begin = Clock::now();
-    const int k_raw = kInputChannels * kPatch * kPatch;
-    team.run(kTokens, [&](int token_begin, int token_end) {
-        for (int token = token_begin; token < token_end; ++token) {
-            const int oh = token / kGridW;
-            const int ow = token % kGridW;
-            std::uint16_t* row = im2col.data() + static_cast<std::size_t>(token) * k_padded;
-            for (int fc = 0; fc < kInputChannels; ++fc) {
-                for (int kh = 0; kh < kPatch; ++kh) {
-                    const int ih = oh * kPatch + kh;
-                    for (int kw = 0; kw < kPatch; ++kw) {
-                        const int iw = ow * kPatch + kw;
-                        const int k = (fc * kPatch + kh) * kPatch + kw;
-                        const std::size_t pixel = static_cast<std::size_t>(ih) * kImageW + iw;
-                        row[k] = f32_to_bf16(stage10c_normalized_reset_input_value(
-                            fc,
-                            pixel,
-                            dida_input,
-                            forcing,
-                            mean,
-                            stddev,
-                            channel_mask));
-                    }
-                }
-            }
-            for (int k = k_raw; k < k_padded; ++k) {
-                row[k] = f32_to_bf16(0.0f);
-            }
-        }
-    });
-    return elapsed_ms(begin, Clock::now());
-}
-
 Stage10ConvTimings run_stage10c_direct_patch_embed(
     const std::vector<float>& dida_input,
     const std::vector<float>& forcing,
@@ -3419,21 +3226,52 @@ Stage10ConvTimings run_stage10c_direct_patch_embed(
     int m_block,
     ThreadTeam& team,
     ProjectionScratch& scratch) {
+#if FUXI_NOVA_ENABLE_SME
+    fuxi_nova::ConstF32NchwView dida_view{
+        dida_input.data(),
+        kDidaChannels,
+        kImageH,
+        kImageW,
+    };
+    fuxi_nova::ForcingState forcing_view{
+        fuxi_nova::F32NchwView{
+            const_cast<float*>(forcing.data()),
+            kStage10BForcingChannels,
+            kImageH,
+            kImageW,
+        },
+    };
+    fuxi_nova::ModelBufferViews buffers{
+        mean.data(),
+        stddev.data(),
+        channel_mask.data(),
+    };
+    fuxi_nova::model::sme::PatchEmbedSmeArgs args;
+    args.dida_input = dida_view;
+    args.forcing = &forcing_view;
+    args.buffers = buffers;
+    args.im2col_shape = fuxi_nova::PatchIm2ColShape{k_padded};
+    args.weight_packed = weight_packed.data();
+    args.bias = bias.data();
+    args.norm_weight = norm_weight.data();
+    args.im2col = im2col.data();
+    args.gemm = gemm.data();
+    args.middle = middle.data();
+    args.output = out.data();
+    args.m_block = m_block;
+    args.hidden = kHidden;
+
+    const fuxi_nova::model::sme::PatchEmbedSmeTimings production_timings =
+        fuxi_nova::model::sme::run_patch_embed_from_dida_direct(
+            args,
+            team,
+            scratch.ptrs.data());
+
     Stage10ConvTimings timings;
-    timings.im2col_ms = build_patch_im2col_from_dida_direct_bf16(
-        dida_input,
-        forcing,
-        mean,
-        stddev,
-        channel_mask,
-        k_padded,
-        im2col,
-        team);
-    const auto gemm_begin = Clock::now();
-    run_stage10_sme_gemm(kTokens, kHidden, k_padded, m_block, im2col.data(), k_padded, weight_packed.data(), gemm.data(), kHidden, team, scratch);
-    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
-    timings.bias_ms = add_bias_bf16(gemm, bias, middle, kTokens, kHidden, team);
-    timings.layernorm_ms = layernorm_bf16(middle, norm_weight, out, kTokens, kHidden, team);
+    timings.im2col_ms = production_timings.im2col_ms;
+    timings.gemm_ms = production_timings.gemm_ms;
+    timings.bias_ms = production_timings.bias_ms;
+    timings.layernorm_ms = production_timings.layernorm_ms;
 
     std::cout << "  stage10c_patch_direct_im2col     " << std::fixed << std::setprecision(6) << timings.im2col_ms << " ms\n";
     std::cout << "  stage10c_patch_direct_gemm       " << timings.gemm_ms << " ms\n";
@@ -3441,6 +3279,25 @@ Stage10ConvTimings run_stage10c_direct_patch_embed(
     std::cout << "  stage10c_patch_direct_layernorm  " << timings.layernorm_ms << " ms\n";
     std::cout << "  stage10c_patch_direct_total      " << timings.total_ms() << " ms\n";
     return timings;
+#else
+    (void)dida_input;
+    (void)forcing;
+    (void)mean;
+    (void)stddev;
+    (void)channel_mask;
+    (void)k_padded;
+    (void)weight_packed;
+    (void)bias;
+    (void)norm_weight;
+    (void)im2col;
+    (void)gemm;
+    (void)middle;
+    (void)out;
+    (void)m_block;
+    (void)team;
+    (void)scratch;
+    throw std::runtime_error("SME is disabled");
+#endif
 }
 
 std::vector<std::uint16_t> pack_deconv_weight_subset_for_sme(
@@ -3609,6 +3466,38 @@ Stage10DeconvTimings run_stage10c_deconv_subset_to_dida(
     std::cout << "  " << label << "_scatter_unnorm_dida " << timings.scatter_ms << " ms\n";
     std::cout << "  " << label << "_total               " << timings.total_ms() << " ms\n";
     return timings;
+}
+
+bool stage10c_dump_path_enabled(const std::filesystem::path& path) {
+    const std::string value = path.string();
+    return !value.empty() && value != "none" && value != "off" && value != "0";
+}
+
+double write_stage10c_dida_output_dump(
+    const std::filesystem::path& path,
+    const std::vector<float>& dida_output) {
+    const auto begin = Clock::now();
+    write_binary_exact(path, dida_output.data(), dida_output.size());
+
+    const std::filesystem::path meta_path = path.string() + ".meta.json";
+    if (meta_path.has_parent_path()) {
+        std::filesystem::create_directories(meta_path.parent_path());
+    }
+    std::ofstream meta(meta_path);
+    if (!meta) {
+        throw std::runtime_error("failed to open output meta file " + meta_path.string());
+    }
+    meta << "{\n";
+    meta << "  \"dtype\": \"float32\",\n";
+    meta << "  \"layout\": \"DidaNCHW\",\n";
+    meta << "  \"shape\": [1, " << kDidaChannels << ", " << kImageH << ", " << kImageW << "],\n";
+    meta << "  \"source\": \"FuxiNova Stage10-C DIDA-direct full flow\",\n";
+    meta << "  \"binary\": \"" << path.filename().string() << "\"\n";
+    meta << "}\n";
+    if (!meta) {
+        throw std::runtime_error("failed to write output meta file " + meta_path.string());
+    }
+    return elapsed_ms(begin, Clock::now());
 }
 
 void add_unique_index(std::vector<int>& indices, int value, int extent) {
@@ -7251,6 +7140,11 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
     if (argc > 18) {
         timestep_step = std::atof(argv[18]);
     }
+    std::filesystem::path dida_output_dump_path;
+    if (argc > 19) {
+        dida_output_dump_path = argv[19];
+    }
+    const bool dump_dida_output = stage10c_dump_path_enabled(dida_output_dump_path);
 
     const int patch_k_raw = kInputChannels * kPatch * kPatch;
     const int patch_k = (patch_k_raw + 1) & ~1;
@@ -7283,6 +7177,7 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
               << " hour=" << timestep_hour
               << " doy=" << timestep_doy
               << " step=" << timestep_step
+              << " dump_dida_output=" << (dump_dida_output ? dida_output_dump_path.string() : "none")
               << " silu_impl=" << fuxi_nova::silu_selected_name()
               << "\n";
     std::cout << "build: SVE=" << (FUXI_NOVA_ENABLE_SVE ? "ON" : "OFF")
@@ -7817,6 +7712,14 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
         print_float_check_line("stage10c_dida_output_vs_py", compare_f32_to_f32(dida_output.data(), dida_ref.data(), dida_count));
     } else {
         std::cout << "\nStage10-C correctness skipped: perf_only mode\n";
+    }
+
+    if (dump_dida_output) {
+        const double dump_ms = write_stage10c_dida_output_dump(dida_output_dump_path, dida_output);
+        std::cout << "\nStage10-C DIDA output dump:\n";
+        std::cout << "  stage10c_dida_output_dump_path=" << dida_output_dump_path << "\n";
+        std::cout << "  stage10c_dida_output_dump_meta=" << std::filesystem::path(dida_output_dump_path.string() + ".meta.json") << "\n";
+        std::cout << "  stage10c_dida_output_dump_ms  " << std::fixed << std::setprecision(6) << dump_ms << " ms (not counted in hot wall)\n";
     }
 
     g_benchmark_sink += sparse_checksum_bf16(h_start.data(), h_start.size());

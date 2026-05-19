@@ -2703,7 +2703,7 @@ numactl --physcpubind=0-35 --localalloc \
   dump/stage10_b/py_ref/latest \
   dump/stage8_d/py_ref/latest \
   . 1 0 36 64 scalar check \
-  0.0 0.7013698630136986 0.0
+  0.0 0.7013698630136986 0.0 none
 ```
 
 资产入口：
@@ -2732,6 +2732,24 @@ stage10c_deconv_lower_dida_total
 stage10c_deconv_dida_total
 stage10c_dida_direct_full_wall
 ```
+
+若需要把最终 DIDA70 输出用于热力图，设置：
+
+```bash
+FUXI_NOVA_DUMP_DIDA_OUTPUT=dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin \
+scripts/run_stage10c.sh
+```
+
+输出文件格式：
+
+```text
+dtype  = float32
+layout = DidaNCHW
+shape  = [1,70,1801,3600]
+order  = channel-major contiguous: (((n * 70 + c) * 1801 + h) * 3600 + w)
+```
+
+同时会写出同名 `.meta.json`。dump 写文件不计入 `stage10c_dida_direct_full_wall`；文件约 1.69GiB，建议只在需要画图时打开。
 
 正确性：
 

@@ -75,8 +75,13 @@ endif()
 
 add_library(fuxi_nova_core
     src/debug_dump.cpp
+    src/model/channel_mapping.cpp
+    src/model/dida_io.cpp
+    src/model/fuxi_nova_model.cpp
+    src/model/patch_embed.cpp
     src/memory_plan.cpp
     src/runtime_allocator.cpp
+    src/thread_team.cpp
     src/weight_store.cpp
 )
 
@@ -86,6 +91,7 @@ target_include_directories(fuxi_nova_core
 )
 
 target_compile_features(fuxi_nova_core PUBLIC cxx_std_17)
+target_link_libraries(fuxi_nova_core PUBLIC Threads::Threads)
 
 target_compile_options(fuxi_nova_core PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
@@ -125,6 +131,24 @@ if(FUXI_NOVA_ENABLE_SME)
     else()
         target_compile_definitions(fuxi_nova_sme_kernels PRIVATE FUXI_NOVA_SME_USE_OPENMP=0)
     endif()
+
+    add_library(fuxi_nova_model_sme STATIC
+        src/model/sme_model.cpp
+    )
+    target_include_directories(fuxi_nova_model_sme
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_features(fuxi_nova_model_sme PUBLIC cxx_std_17)
+    target_compile_options(fuxi_nova_model_sme PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    )
+    target_link_libraries(fuxi_nova_model_sme
+        PUBLIC
+            fuxi_nova_core
+        PRIVATE
+            fuxi_nova_sme_kernels
+    )
 endif()
 
 if(FUXI_NOVA_BUILD_SMOKE)
@@ -133,6 +157,9 @@ if(FUXI_NOVA_BUILD_SMOKE)
 
     add_executable(fuxi_nova_weight_smoke src/weight_smoke.cpp)
     target_link_libraries(fuxi_nova_weight_smoke PRIVATE fuxi_nova_core)
+
+    add_executable(fuxi_nova_phase1_smoke src/app/fuxi_nova_phase1_smoke.cpp)
+    target_link_libraries(fuxi_nova_phase1_smoke PRIVATE fuxi_nova_core)
 endif()
 
 function(configure_fuxi_nova_bench target_name)
@@ -157,7 +184,7 @@ function(configure_fuxi_nova_bench target_name)
 
     if(FUXI_NOVA_ENABLE_SME)
         target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=1)
-        target_link_libraries(${target_name} PRIVATE fuxi_nova_sme_kernels)
+        target_link_libraries(${target_name} PRIVATE fuxi_nova_model_sme fuxi_nova_sme_kernels)
         if(FUXI_NOVA_ENABLE_SME_OPENMP_KERNELS AND OpenMP_CXX_FOUND)
             target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_USE_OPENMP=1)
         else()

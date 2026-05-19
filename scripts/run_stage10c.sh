@@ -33,6 +33,7 @@ Environment overrides:
   FUXI_NOVA_HOUR             default: 0.0
   FUXI_NOVA_DOY              default: 256/365 for 2024-09-12
   FUXI_NOVA_STEP             default: 0.0
+  FUXI_NOVA_DUMP_DIDA_OUTPUT default: none; set to a .bin path to dump final f32 DIDA tensor
   FUXI_NOVA_CPU_BIND         default: 0-35
   FUXI_NOVA_USE_NUMACTL=0    run without numactl binding
   FUXI_NOVA_LOG_DIR          default: <repo>/../logs_nova/stage10-c
@@ -69,6 +70,7 @@ CHECK="${FUXI_NOVA_CHECK:-check}"
 HOUR="${FUXI_NOVA_HOUR:-0.0}"
 DOY="${FUXI_NOVA_DOY:-0.7013698630136986}"
 STEP="${FUXI_NOVA_STEP:-0.0}"
+DUMP_DIDA_OUTPUT="${FUXI_NOVA_DUMP_DIDA_OUTPUT:-none}"
 CPU_BIND="${FUXI_NOVA_CPU_BIND:-0-35}"
 USE_NUMACTL="${FUXI_NOVA_USE_NUMACTL:-1}"
 LOG_PATH="${FUXI_NOVA_LOG_DIR}/${FUXI_NOVA_LOG_NAME}"
@@ -91,6 +93,7 @@ run_stage10c() {
     echo "weight_root=${WEIGHT_ROOT}"
     echo "repeat=${REPEAT} warmup=${WARMUP} threads=${THREADS} m_block=${M_BLOCK} post=${POST} check=${CHECK}"
     echo "hour=${HOUR} doy=${DOY} step=${STEP}"
+    echo "dump_dida_output=${DUMP_DIDA_OUTPUT}"
     echo "cpu_bind=${CPU_BIND} use_numactl=${USE_NUMACTL}"
     echo "log_path=${LOG_PATH}"
     date
@@ -135,6 +138,7 @@ run_stage10c() {
         "${HOUR}"
         "${DOY}"
         "${STEP}"
+        "${DUMP_DIDA_OUTPUT}"
     )
 
     echo "${prefix_text}${binary} ${args[*]}"

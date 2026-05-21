@@ -1,0 +1,9 @@
+slot,mib,purpose,note
+slot_L0,1536.000,patch_im2col -> fused_qkv/O_packed -> upper_deconv_gemm,最大复用槽；覆盖 patch、attention、deconv 三段互斥生命周期
+slot_L1,768.000,packed Q/K/V -> Phase2A FFN tile -> lower_deconv_gemm,attention 与 FFN 不重叠；QKV 需要 720 MiB，FFN tile512 需要 288 MiB
+slot_H0,256.000,patch_gemm/const_gemm/norm1/wo_input/norm2/final_token,hidden 临时槽 1
+slot_H1,256.000,patch_middle/h_start/shifted/attention_branch/ffn_output,hidden 临时槽 2
+slot_H2,256.000,after_attention/final_h,hidden 临时槽 3
+slot_STATE,256.000,block_hidden,30 block 主状态 HBM 常驻
+slot_SCRATCH,192.000,ProjectionScratch + RopeScratch + AttentionScratch,当前约 136 MiB，留出余量
+guard,576.000,allocator/page/调试余量,不主动分配，避免逼近 4 GiB

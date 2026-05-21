@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+export FUXI_NOVA_BUILD_DIR="${FUXI_NOVA_BUILD_DIR:-build-one-step}"
+export FUXI_NOVA_LOG_DIR="${FUXI_NOVA_LOG_DIR:-${PROJECT_DIR}/../logs_nova/one-step}"
+export FUXI_NOVA_LOG_NAME="${FUXI_NOVA_LOG_NAME:-v1.log}"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  scripts/run_one_step.sh
+
+Environment overrides:
+  FUXI_NOVA_SKIP_BUILD=1       skip scripts/compile.sh
+  FUXI_NOVA_DIDA_INPUT         default: data/fp32_input.bin
+  FUXI_NOVA_FORCING            default: data/fp32_forcing.bin
+  FUXI_NOVA_BUFFER_ROOT        default: model_buffers
+  FUXI_NOVA_WEIGHT_ROOT        default: .
+  FUXI_NOVA_OUTPUT             default: none; set to .bin path to dump DIDA70 output
+  FUXI_NOVA_REFERENCE_OUTPUT   default: dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin
+  FUXI_NOVA_CHECK              default: 1; final DIDA70 check against Stage10-C dump
+  FUXI_NOVA_CHECK_ALL_RANKS    default: 0
+  FUXI_NOVA_PROGRESS           default: 1
+  FUXI_NOVA_BLOCK_SUMMARY      default: 0
+  FUXI_NOVA_BLOCK_DETAIL       default: 0
+  FUXI_NOVA_PRINT_AFFINITY     default: 1
+  FUXI_NOVA_PIN_WORKERS        default: 1; pin persistent worker threads inside current CPU affinity
+  FUXI_NOVA_PIN_CPU_OFFSET     default: 0; offset inside current affinity, e.g. 1 with 35 threads skips first CPU
+  FUXI_NOVA_THREAD_TIMING      default: 0; print ThreadTeam per-thread aggregate diagnostics
+  FUXI_NOVA_REPEAT             default: 1
+  FUXI_NOVA_WARMUP             default: 0
+  FUXI_NOVA_THREADS            default: 36
+  FUXI_NOVA_M_BLOCK            default: 64
+  FUXI_NOVA_FFN_TILED          default: 1; Phase2A tiled FFN
+  FUXI_NOVA_FFN_TILE_ROWS      default: 512
+  FUXI_NOVA_HBM_WORKSPACE      default: 0; Phase2B HBM workspace slots
+  FUXI_NOVA_HBM_NODE           default: -1; auto from current CPU affinity
+  FUXI_NOVA_HBM_NODE_BASE      default: 16
+  FUXI_NOVA_HBM_NODE_MAP       default: empty; cpu_numa:hbm_node overrides, e.g. 0:17,1:16
+  FUXI_NOVA_CPU_STRIDE         default: 38
+  FUXI_NOVA_MEMORY_REPORT      default: 1; print RSS and workspace accounting
+  FUXI_NOVA_MEMORY_DETAIL      default: 0; print every workspace buffer
+  FUXI_NOVA_HOUR               default: 0.0
+  FUXI_NOVA_DOY                default: 0.7013698630136986
+  FUXI_NOVA_STEP               default: 0.0
+  FUXI_NOVA_CPU_BIND           default: 0-35
+  FUXI_NOVA_USE_NUMACTL=0      run without numactl binding
+  FUXI_NOVA_LOG_DIR            default: <repo>/../logs_nova/one-step
+  FUXI_NOVA_LOG_NAME           default: v1.log
+
+This script runs the new production entrypoint fuxi_nova_one_step.
+It does not use the long decoder_full_flow_bench source file.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+DIDA_INPUT="${FUXI_NOVA_DIDA_INPUT:-data/fp32_input.bin}"
+FORCING="${FUXI_NOVA_FORCING:-data/fp32_forcing.bin}"
+BUFFER_ROOT="${FUXI_NOVA_BUFFER_ROOT:-model_buffers}"
+WEIGHT_ROOT="${FUXI_NOVA_WEIGHT_ROOT:-.}"
+OUTPUT="${FUXI_NOVA_OUTPUT:-none}"
+REFERENCE_OUTPUT="${FUXI_NOVA_REFERENCE_OUTPUT:-dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin}"
+CHECK="${FUXI_NOVA_CHECK:-1}"
+CHECK_ALL_RANKS="${FUXI_NOVA_CHECK_ALL_RANKS:-0}"
+PROGRESS="${FUXI_NOVA_PROGRESS:-1}"
+BLOCK_SUMMARY="${FUXI_NOVA_BLOCK_SUMMARY:-0}"
+BLOCK_DETAIL="${FUXI_NOVA_BLOCK_DETAIL:-0}"
+PRINT_AFFINITY="${FUXI_NOVA_PRINT_AFFINITY:-1}"
+PIN_WORKERS="${FUXI_NOVA_PIN_WORKERS:-1}"
+PIN_CPU_OFFSET="${FUXI_NOVA_PIN_CPU_OFFSET:-0}"
+THREAD_TIMING="${FUXI_NOVA_THREAD_TIMING:-0}"
+REPEAT="${FUXI_NOVA_REPEAT:-1}"
+WARMUP="${FUXI_NOVA_WARMUP:-0}"
+THREADS="${FUXI_NOVA_THREADS:-36}"
+M_BLOCK="${FUXI_NOVA_M_BLOCK:-64}"
+FFN_TILED="${FUXI_NOVA_FFN_TILED:-1}"
+FFN_TILE_ROWS="${FUXI_NOVA_FFN_TILE_ROWS:-512}"
+HBM_WORKSPACE="${FUXI_NOVA_HBM_WORKSPACE:-0}"
+HBM_NODE="${FUXI_NOVA_HBM_NODE:--1}"
+HBM_NODE_BASE="${FUXI_NOVA_HBM_NODE_BASE:-16}"
+HBM_NODE_MAP="${FUXI_NOVA_HBM_NODE_MAP:-}"
+CPU_STRIDE="${FUXI_NOVA_CPU_STRIDE:-38}"
+MEMORY_REPORT="${FUXI_NOVA_MEMORY_REPORT:-1}"
+MEMORY_DETAIL="${FUXI_NOVA_MEMORY_DETAIL:-0}"
+HOUR="${FUXI_NOVA_HOUR:-0.0}"
+DOY="${FUXI_NOVA_DOY:-0.7013698630136986}"
+STEP="${FUXI_NOVA_STEP:-0.0}"
+CPU_BIND="${FUXI_NOVA_CPU_BIND:-0-35}"
+USE_NUMACTL="${FUXI_NOVA_USE_NUMACTL:-1}"
+LOG_PATH="${FUXI_NOVA_LOG_DIR}/${FUXI_NOVA_LOG_NAME}"
+
+normalize_flag() {
+    case "$1" in
+        1|ON|on|true|TRUE|yes|YES) echo 1 ;;
+        0|OFF|off|false|FALSE|no|NO) echo 0 ;;
+        *) echo "$1" ;;
+    esac
+}
+
+HBM_WORKSPACE="$(normalize_flag "${HBM_WORKSPACE}")"
+MEMORY_REPORT="$(normalize_flag "${MEMORY_REPORT}")"
+MEMORY_DETAIL="$(normalize_flag "${MEMORY_DETAIL}")"
+
+mkdir -p "${FUXI_NOVA_LOG_DIR}"
+
+run_one_step() {
+    cd "${PROJECT_DIR}"
+
+    echo "FuxiNova one-step run"
+    echo "project_dir=${PROJECT_DIR}"
+    echo "build_dir=${FUXI_NOVA_BUILD_DIR}"
+    echo "dida_input=${DIDA_INPUT}"
+    echo "forcing=${FORCING}"
+    echo "buffer_root=${BUFFER_ROOT}"
+    echo "weight_root=${WEIGHT_ROOT}"
+    echo "output=${OUTPUT}"
+    echo "reference_output=${REFERENCE_OUTPUT} check=${CHECK} check_all_ranks=${CHECK_ALL_RANKS} progress=${PROGRESS}"
+    echo "block_summary=${BLOCK_SUMMARY} block_detail=${BLOCK_DETAIL} print_affinity=${PRINT_AFFINITY} pin_workers=${PIN_WORKERS} pin_cpu_offset=${PIN_CPU_OFFSET} thread_timing=${THREAD_TIMING}"
+    echo "repeat=${REPEAT} warmup=${WARMUP} threads=${THREADS} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS}"
+    echo "hbm_workspace=${HBM_WORKSPACE} hbm_node=${HBM_NODE} hbm_node_base=${HBM_NODE_BASE} hbm_node_map=${HBM_NODE_MAP:-<none>} cpu_stride=${CPU_STRIDE} memory_report=${MEMORY_REPORT} memory_detail=${MEMORY_DETAIL}"
+    echo "hour=${HOUR} doy=${DOY} step=${STEP}"
+    echo "cpu_bind=${CPU_BIND} use_numactl=${USE_NUMACTL}"
+    echo "log_path=${LOG_PATH}"
+    date
+
+    if [[ "${FUXI_NOVA_SKIP_BUILD:-0}" != "1" ]]; then
+        local enable_numa_for_build="${FUXI_NOVA_ENABLE_NUMA:-OFF}"
+        case "${HBM_WORKSPACE}" in
+            1|ON|on|true|TRUE|yes|YES) enable_numa_for_build="ON" ;;
+        esac
+        FUXI_NOVA_BUILD_APP=ON \
+        FUXI_NOVA_BUILD_BENCH=OFF \
+        FUXI_NOVA_ENABLE_MPI=OFF \
+        FUXI_NOVA_ENABLE_NUMA="${enable_numa_for_build}" \
+            "${PROJECT_DIR}/scripts/compile.sh" fuxi_nova_one_step
+    fi
+
+    local binary="${PROJECT_DIR}/${FUXI_NOVA_BUILD_DIR}/fuxi_nova_one_step"
+    if [[ ! -x "${binary}" ]]; then
+        echo "missing executable: ${binary}" >&2
+        return 1
+    fi
+
+    local -a run_prefix
+    if [[ "${USE_NUMACTL}" != "0" ]] && command -v numactl >/dev/null 2>&1; then
+        run_prefix=(numactl "--physcpubind=${CPU_BIND}" --localalloc)
+    else
+        run_prefix=()
+    fi
+
+    local -a args=(
+        --dida-input "${DIDA_INPUT}"
+        --forcing "${FORCING}"
+        --buffer-root "${BUFFER_ROOT}"
+        --weight-root "${WEIGHT_ROOT}"
+        --output "${OUTPUT}"
+        --reference-output "${REFERENCE_OUTPUT}"
+        --check-reference "${CHECK}"
+        --check-all-ranks "${CHECK_ALL_RANKS}"
+        --progress "${PROGRESS}"
+        --block-summary "${BLOCK_SUMMARY}"
+        --block-detail "${BLOCK_DETAIL}"
+        --print-affinity "${PRINT_AFFINITY}"
+        --repeat "${REPEAT}"
+        --warmup "${WARMUP}"
+        --threads "${THREADS}"
+        --m-block "${M_BLOCK}"
+        --ffn-tiled "${FFN_TILED}"
+        --ffn-tile-rows "${FFN_TILE_ROWS}"
+        --hbm-workspace "${HBM_WORKSPACE}"
+        --hbm-node "${HBM_NODE}"
+        --hbm-node-base "${HBM_NODE_BASE}"
+        --hbm-node-map "${HBM_NODE_MAP}"
+        --cpu-stride "${CPU_STRIDE}"
+        --memory-report "${MEMORY_REPORT}"
+        --memory-detail "${MEMORY_DETAIL}"
+        --hour "${HOUR}"
+        --doy "${DOY}"
+        --step "${STEP}"
+    )
+
+    echo "${run_prefix[*]:-} ${binary} ${args[*]}"
+    export FUXI_NOVA_PIN_WORKERS="${PIN_WORKERS}"
+    export FUXI_NOVA_PIN_CPU_OFFSET="${PIN_CPU_OFFSET}"
+    export FUXI_NOVA_THREAD_TIMING="${THREAD_TIMING}"
+    if ((${#run_prefix[@]} > 0)); then
+        "${run_prefix[@]}" "${binary}" "${args[@]}"
+    else
+        "${binary}" "${args[@]}"
+    fi
+}
+
+set +e
+run_one_step 2>&1 | tee "${LOG_PATH}"
+status=${PIPESTATUS[0]}
+set -e
+exit "${status}"

@@ -7,4 +7,5 @@ model_buffers/
 packed_weights/
 weights/
 weights_f32/
+scripts/rankfile-nova
 **/.DS_Store

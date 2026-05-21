@@ -7331,11 +7331,15 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
     }
     std::vector<std::uint16_t> final_block_token_major(hidden_count);
     std::vector<std::uint16_t> final_h(hidden_count);
-    std::vector<float> final_modulation;
+    std::vector<float> final_modulation(static_cast<std::size_t>(2) * kHidden);
+    std::vector<float> final_silu_workspace(kHidden);
     std::vector<std::uint16_t> upper_gemm(static_cast<std::size_t>(kTokens) * upper_selected.size() * kDeconvKernel * kDeconvKernel);
     std::vector<std::uint16_t> lower_gemm(static_cast<std::size_t>(kTokens) * lower_selected.size() * kDeconvKernel * kDeconvKernel);
     std::vector<float> dida_output(dida_count, 0.0f);
     std::vector<float> embed(kHidden, 0.0f);
+    std::vector<float> timestep_hidden0(kHidden);
+    std::vector<float> timestep_activated(kHidden);
+    std::vector<float> timestep_layer_out(kHidden);
     ProjectionScratch projection_scratch(threads, m_block, std::max(patch_k, kFfnHidden));
     std::vector<PostprocessScratch> post_scratch(static_cast<std::size_t>(threads));
     std::vector<AttentionScratch> attention_scratch(static_cast<std::size_t>(threads));
@@ -7363,6 +7367,121 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
                 },
             };
     }
+
+    std::array<fuxi_nova::model::sme::SwinBlockSmeTimings, kSwinBlocks> production_block_timings{};
+    fuxi_nova::model::sme::DecoderOneStepSmeWeights production_weights;
+    production_weights.model_buffers =
+        fuxi_nova::ModelBufferViews{mean.data(), stddev.data(), channel_mask.data()};
+    production_weights.const_input =
+        fuxi_nova::ConstF32NchwView{const_input.data(), kConstChannels, kImageH, kImageW};
+    production_weights.timestep =
+        fuxi_nova::TimestepEmbedWeights{
+            step_embed_weights.view(),
+            hour_embed_weights.view(),
+            doy_embed_weights.view(),
+        };
+    production_weights.patch_im2col_shape = fuxi_nova::PatchIm2ColShape{patch_k};
+    production_weights.patch_weight_packed = patch_weight_packed.data();
+    production_weights.patch_bias = patch_b.data();
+    production_weights.patch_norm_weight = patch_norm.data();
+    production_weights.const_im2col_shape = fuxi_nova::PatchIm2ColShape{const_k};
+    production_weights.const_weight_packed = const_weight_packed.data();
+    production_weights.const_bias = const_b.data();
+    production_weights.const_norm_weight = const_norm.data();
+    production_weights.block_adaln_weights = adaln_weight_ptrs.data();
+    production_weights.block_adaln_biases = adaln_bias_ptrs.data();
+    production_weights.block_adaln_modulations = adaln_modulation_ptrs.data();
+    production_weights.blocks = block_parameter_views.data();
+    production_weights.block_count = kSwinBlocks;
+    production_weights.cos_values = cos_values.data();
+    production_weights.sin_values = sin_values.data();
+    production_weights.shifted_last_row_mask = shifted_last_row_mask.data();
+    production_weights.final_adaln_weight = final_adaln_weight.data();
+    production_weights.final_adaln_bias = final_adaln_bias.data();
+    production_weights.upper_deconv_weight_packed = upper_weight_packed.data();
+    production_weights.upper_deconv_bias = upper_b.data();
+    production_weights.upper_selected_local_channels = upper_selected.data();
+    production_weights.upper_dida_channels = upper_dida.data();
+    production_weights.upper_selected_count = static_cast<int>(upper_selected.size());
+    production_weights.upper_fuxi_channel_offset = 0;
+    production_weights.lower_deconv_weight_packed = lower_weight_packed.data();
+    production_weights.lower_deconv_bias = lower_b.data();
+    production_weights.lower_selected_local_channels = lower_selected.data();
+    production_weights.lower_dida_channels = lower_dida.data();
+    production_weights.lower_selected_count = static_cast<int>(lower_selected.size());
+    production_weights.lower_fuxi_channel_offset = kUpperChannels;
+
+    fuxi_nova::model::sme::DecoderOneStepSmeRuntime production_runtime;
+    production_runtime.weights = &production_weights;
+    production_runtime.workspace =
+        fuxi_nova::model::sme::DecoderOneStepSmeWorkspace{
+            fuxi_nova::TimestepEmbedWorkspace{
+                timestep_hidden0.data(),
+                timestep_activated.data(),
+                timestep_layer_out.data(),
+            },
+            embed.data(),
+            adaln_silu_workspace.data(),
+            patch_im2col.data(),
+            const_im2col.data(),
+            patch_gemm.data(),
+            const_gemm.data(),
+            patch_middle.data(),
+            const_middle.data(),
+            h0.data(),
+            const_embed.data(),
+            h_start.data(),
+            block_hidden.data(),
+            fuxi_nova::model::sme::SwinBlockWorkspaceView{
+                norm1_out.data(),
+                shifted_attn_input.data(),
+                fused.data(),
+                fuxi_nova::PackedQkvView{
+                    packed.q.data(),
+                    packed.k.data(),
+                    packed.v.data(),
+                    kWindowsTotal,
+                },
+                attn_packed_output.data(),
+                wo_input.data(),
+                attn_windows_output.data(),
+                attn_canonical_output.data(),
+                after_attn.data(),
+                norm2_out.data(),
+                w1_gate.data(),
+                w3_out.data(),
+                ffn_output.data(),
+            },
+            production_block_timings.data(),
+            final_block_token_major.data(),
+            final_h.data(),
+            final_modulation.data(),
+            final_silu_workspace.data(),
+            upper_gemm.data(),
+            lower_gemm.data(),
+            projection_scratch.ptrs.data(),
+            attention_pipeline_scratch.data(),
+        };
+    production_runtime.team = &team;
+    production_runtime.m_block = m_block;
+    production_runtime.measure_projection_pack_only = true;
+    production_runtime.can_update_forcing = false;
+    production_runtime.progress_callback = print_swin_block_chain_progress;
+    production_runtime.progress_user = "stage10c";
+
+    fuxi_nova::RunOptions production_options;
+    production_options.threads = threads;
+    production_options.m_block = m_block;
+    production_options.postprocess = postprocess_kernel_name(post_kernel);
+    production_options.validate_only = false;
+    production_options.update_forcing_after_run = false;
+    fuxi_nova::FuxiNovaModel production_model;
+    production_model.init(
+        fuxi_nova::ModelAssets{weight_root, buffer_root},
+        production_options);
+    fuxi_nova::model::sme::bind_decoder_one_step_sme_runtime(
+        production_model,
+        production_runtime);
 
     auto run_one_block = [&](int block,
                              const std::vector<std::uint16_t>& input,
@@ -7427,6 +7546,124 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
         const bool measured = iter >= warmup;
         std::cout << (measured ? "Measured" : "Warmup") << " iteration " << iter << "\n";
         const auto iter_begin = Clock::now();
+        if (post_kernel == PostprocessKernel::Scalar) {
+            fuxi_nova::ForcingState forcing_view{
+                fuxi_nova::F32NchwView{
+                    forcing.data(),
+                    kStage10BForcingChannels,
+                    kImageH,
+                    kImageW,
+                },
+            };
+            const fuxi_nova::RunSummary summary = production_model.run_one_step(
+                fuxi_nova::ConstF32NchwView{
+                    dida_input.data(),
+                    kDidaChannels,
+                    kImageH,
+                    kImageW,
+                },
+                forcing_view,
+                fuxi_nova::Timestamp{
+                    static_cast<float>(timestep_hour),
+                    static_cast<float>(timestep_doy),
+                    static_cast<float>(timestep_step),
+                },
+                fuxi_nova::F32NchwView{
+                    dida_output.data(),
+                    kDidaChannels,
+                    kImageH,
+                    kImageW,
+                });
+            (void)iter_begin;
+
+            const fuxi_nova::model::sme::DecoderOneStepSmeTimings& one_step_t =
+                production_runtime.last_timings;
+            Stage10ConvTimings patch_t;
+            patch_t.im2col_ms = one_step_t.patch.im2col_ms;
+            patch_t.gemm_ms = one_step_t.patch.gemm_ms;
+            patch_t.bias_ms = one_step_t.patch.bias_ms;
+            patch_t.layernorm_ms = one_step_t.patch.layernorm_ms;
+            Stage10ConvTimings const_t;
+            const_t.im2col_ms = one_step_t.const_embed.im2col_ms;
+            const_t.gemm_ms = one_step_t.const_embed.gemm_ms;
+            const_t.bias_ms = one_step_t.const_embed.bias_ms;
+            const_t.layernorm_ms = one_step_t.const_embed.layernorm_ms;
+            Stage10DeconvTimings upper_t;
+            upper_t.gemm_ms = one_step_t.upper_deconv.gemm_ms;
+            upper_t.scatter_ms = one_step_t.upper_deconv.scatter_ms;
+            Stage10DeconvTimings lower_t;
+            lower_t.gemm_ms = one_step_t.lower_deconv.gemm_ms;
+            lower_t.scatter_ms = one_step_t.lower_deconv.scatter_ms;
+
+            std::array<BlockTimings, kSwinBlocks> iter_block_timings{};
+            for (int block = 0; block < kSwinBlocks; ++block) {
+                iter_block_timings[static_cast<std::size_t>(block)] =
+                    to_bench_block_timings(production_block_timings[static_cast<std::size_t>(block)]);
+            }
+
+            std::cout << "  stage10c_timestep_embed          " << one_step_t.timestep_embed_ms << " ms\n";
+            std::cout << "  stage10c_block_adaln_modulation  " << one_step_t.block_adaln_modulation_ms << " ms\n";
+            std::cout << "  stage10c_patch_direct_im2col     " << std::fixed << std::setprecision(6) << patch_t.im2col_ms << " ms\n";
+            std::cout << "  stage10c_patch_direct_gemm       " << patch_t.gemm_ms << " ms\n";
+            std::cout << "  stage10c_patch_direct_bias_bf16  " << patch_t.bias_ms << " ms\n";
+            std::cout << "  stage10c_patch_direct_layernorm  " << patch_t.layernorm_ms << " ms\n";
+            std::cout << "  stage10c_patch_direct_total      " << patch_t.total_ms() << " ms\n";
+            std::cout << "  stage10c_const_im2col              " << const_t.im2col_ms << " ms\n";
+            std::cout << "  stage10c_const_gemm                " << const_t.gemm_ms << " ms\n";
+            std::cout << "  stage10c_const_bias_bf16           " << const_t.bias_ms << " ms\n";
+            std::cout << "  stage10c_const_layernorm           " << const_t.layernorm_ms << " ms\n";
+            std::cout << "  stage10c_const_total               " << const_t.total_ms() << " ms\n";
+            std::cout << "  stage10c_h0_plus_const          " << one_step_t.h0_plus_const_ms << " ms\n";
+            std::cout << "  stage10c_initial_token_to_window " << one_step_t.token_to_window_ms << " ms\n";
+            std::cout << "  stage10c_final_window_to_token   " << one_step_t.window_to_token_ms << " ms\n";
+            print_timing_line("stage10c_final_silu_embed", one_step_t.final_adaln.silu_ms);
+            print_timing_line("stage10c_final_modulation", one_step_t.final_adaln.modulation_ms);
+            print_timing_line(
+                "stage10c_final_layernorm_affine_residual",
+                one_step_t.final_adaln.layernorm_affine_residual_ms);
+            print_timing_line("stage10c_final_adaln_residual_total", one_step_t.final_adaln.total_ms);
+            std::cout << "  stage10c_deconv_upper_dida_gemm                " << upper_t.gemm_ms << " ms\n";
+            std::cout << "  stage10c_deconv_upper_dida_scatter_unnorm_dida " << upper_t.scatter_ms << " ms\n";
+            std::cout << "  stage10c_deconv_upper_dida_total               " << upper_t.total_ms() << " ms\n";
+            std::cout << "  stage10c_deconv_lower_dida_gemm                " << lower_t.gemm_ms << " ms\n";
+            std::cout << "  stage10c_deconv_lower_dida_scatter_unnorm_dida " << lower_t.scatter_ms << " ms\n";
+            std::cout << "  stage10c_deconv_lower_dida_total               " << lower_t.total_ms() << " ms\n";
+            std::cout << "  stage10c_iter_full_wall          " << summary.wall_ms << " ms\n";
+
+            if (measured) {
+                timestep_embed_total += one_step_t.timestep_embed_ms;
+                block_adaln_modulation_total += one_step_t.block_adaln_modulation_ms;
+                patch_total.im2col_ms += patch_t.im2col_ms;
+                patch_total.gemm_ms += patch_t.gemm_ms;
+                patch_total.bias_ms += patch_t.bias_ms;
+                patch_total.layernorm_ms += patch_t.layernorm_ms;
+                const_total.im2col_ms += const_t.im2col_ms;
+                const_total.gemm_ms += const_t.gemm_ms;
+                const_total.bias_ms += const_t.bias_ms;
+                const_total.layernorm_ms += const_t.layernorm_ms;
+                h_add_total += one_step_t.h0_plus_const_ms;
+                initial_token_to_window_total += one_step_t.token_to_window_ms;
+                chain_wall_total += one_step_t.block_chain.total_ms;
+                final_window_to_token_total += one_step_t.window_to_token_ms;
+                final_total.silu_ms += one_step_t.final_adaln.silu_ms;
+                final_total.modulation_ms += one_step_t.final_adaln.modulation_ms;
+                final_total.layernorm_affine_residual_ms +=
+                    one_step_t.final_adaln.layernorm_affine_residual_ms;
+                final_total.total_ms += one_step_t.final_adaln.total_ms;
+                upper_deconv_total.gemm_ms += upper_t.gemm_ms;
+                upper_deconv_total.scatter_ms += upper_t.scatter_ms;
+                lower_deconv_total.gemm_ms += lower_t.gemm_ms;
+                lower_deconv_total.scatter_ms += lower_t.scatter_ms;
+                full_wall_total += summary.wall_ms;
+                for (int block = 0; block < kSwinBlocks; ++block) {
+                    accumulate_block_timing(
+                        block_totals[static_cast<std::size_t>(block)],
+                        iter_block_timings[static_cast<std::size_t>(block)]);
+                }
+            }
+            continue;
+        }
+
         const double timestep_embed_ms = generate_timestep_embed(
             timestep_hour,
             timestep_doy,

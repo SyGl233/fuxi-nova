@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1780" height="1380" viewBox="0 0 1780 1380">
+<defs>
+  <style>
+    text { font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+    .title { font-size: 34px; font-weight: 800; }
+    .subtitle { font-size: 16px; fill: #475569; }
+    .section { font-size: 23px; font-weight: 800; }
+    .body { font-size: 14px; fill: #334155; }
+    .small { font-size: 12px; fill: #64748b; }
+    .slot-name { font-size: 15px; font-weight: 800; }
+    .slot-text { font-size: 13px; fill: #334155; }
+    .phase { font-size: 15px; font-weight: 800; fill: #0f172a; }
+    .phase-note { font-size: 13px; fill: #475569; }
+    .arrow { stroke: #64748b; stroke-width: 2.2; marker-end: url(#arrowhead); fill: none; }
+  </style>
+  <marker id="arrowhead" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+    <path d="M0,0 L10,4 L0,8 Z" fill="#64748b"/>
+  </marker>
+</defs>
+<rect width="1780" height="1380" fill="#ffffff"/>
+<text x="40.0" y="52.0" class="title" text-anchor="start">Phase2A HBM Workspace 分配方案</text>
+<text x="40.0" y="84.0" class="subtitle" text-anchor="start">设计目标：单 NUMA 4 GiB HBM 内，通过静态 arena + 生命周期 alias，覆盖 patch / attention / FFN / deconv 的热点中间张量。</text>
+<text x="40.0" y="112.0" class="subtitle" text-anchor="start">注意：这不是把当前每个 std::vector 独立搬到 HBM；当前逻辑 workspace 仍约 8.76 GiB，必须做 slot 复用。</text>
+<text x="40.0" y="165.0" class="section" text-anchor="start">HBM 静态槽位</text>
+<text x="60.0" y="216.0" class="slot-name" text-anchor="start">slot_L0</text>
+<rect x="195.0" y="195.0" width="367.5" height="30.0" rx="7" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="205.0" y="216.0" class="slot-text" text-anchor="start">1536 MiB</text>
+<text x="582.5" y="215.0" class="slot-text" text-anchor="start">patch_im2col -&gt; fused_qkv/O_packed -&gt; upper_deconv_gemm</text>
+<text x="582.5" y="235.0" class="small" text-anchor="start">最大复用槽；覆盖 patch、attention、deconv 三段互斥生命周期</text>
+<text x="60.0" y="278.0" class="slot-name" text-anchor="start">slot_L1</text>
+<rect x="195.0" y="257.0" width="183.8" height="30.0" rx="7" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="205.0" y="278.0" class="slot-text" text-anchor="start">768 MiB</text>
+<text x="398.8" y="277.0" class="slot-text" text-anchor="start">packed Q/K/V -&gt; Phase2A FFN tile -&gt; lower_deconv_gemm</text>
+<text x="398.8" y="297.0" class="small" text-anchor="start">attention 与 FFN 不重叠；QKV 需要 720 MiB，FFN tile512 需要 288 MiB</text>
+<text x="60.0" y="340.0" class="slot-name" text-anchor="start">slot_H0</text>
+<rect x="195.0" y="319.0" width="61.2" height="30.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="205.0" y="340.0" class="slot-text" text-anchor="start">256 MiB</text>
+<text x="285.0" y="339.0" class="slot-text" text-anchor="start">patch_gemm/const_gemm/norm1/wo_input/norm2/final_token</text>
+<text x="285.0" y="359.0" class="small" text-anchor="start">hidden 临时槽 1</text>
+<text x="60.0" y="402.0" class="slot-name" text-anchor="start">slot_H1</text>
+<rect x="195.0" y="381.0" width="61.2" height="30.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="205.0" y="402.0" class="slot-text" text-anchor="start">256 MiB</text>
+<text x="285.0" y="401.0" class="slot-text" text-anchor="start">patch_middle/h_start/shifted/attention_branch/ffn_output</text>
+<text x="285.0" y="421.0" class="small" text-anchor="start">hidden 临时槽 2</text>
+<text x="60.0" y="464.0" class="slot-name" text-anchor="start">slot_H2</text>
+<rect x="195.0" y="443.0" width="61.2" height="30.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="205.0" y="464.0" class="slot-text" text-anchor="start">256 MiB</text>
+<text x="285.0" y="463.0" class="slot-text" text-anchor="start">after_attention/final_h</text>
+<text x="285.0" y="483.0" class="small" text-anchor="start">hidden 临时槽 3</text>
+<text x="60.0" y="526.0" class="slot-name" text-anchor="start">slot_STATE</text>
+<rect x="195.0" y="505.0" width="61.2" height="30.0" rx="7" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+<text x="205.0" y="526.0" class="slot-text" text-anchor="start">256 MiB</text>
+<text x="285.0" y="525.0" class="slot-text" text-anchor="start">block_hidden</text>
+<text x="285.0" y="545.0" class="small" text-anchor="start">30 block 主状态 HBM 常驻</text>
+<text x="60.0" y="588.0" class="slot-name" text-anchor="start">slot_SCRATCH</text>
+<rect x="195.0" y="567.0" width="45.9" height="30.0" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="205.0" y="588.0" class="slot-text" text-anchor="start">192 MiB</text>
+<text x="285.0" y="587.0" class="slot-text" text-anchor="start">ProjectionScratch + RopeScratch + AttentionScratch</text>
+<text x="285.0" y="607.0" class="small" text-anchor="start">当前约 136 MiB，留出余量</text>
+<text x="60.0" y="650.0" class="slot-name" text-anchor="start">guard</text>
+<rect x="195.0" y="629.0" width="137.8" height="30.0" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4"/>
+<text x="205.0" y="650.0" class="slot-text" text-anchor="start">576 MiB</text>
+<text x="352.8" y="649.0" class="slot-text" text-anchor="start">allocator/page/调试余量</text>
+<text x="352.8" y="669.0" class="small" text-anchor="start">不主动分配，避免逼近 4 GiB</text>
+<rect x="40.0" y="735.0" width="1660.0" height="88.0" rx="18" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+<text x="65.0" y="770.0" class="section" text-anchor="start">主动 HBM 分配合计 3520 MiB / 3.44 GiB，保留 576 MiB guard。</text>
+<text x="65.0" y="800.0" class="body" text-anchor="start">这个 guard 用来吸收 arena 对齐、页粒度、临时诊断 buffer 和未来 HBM allocator metadata，避免逼近 4 GiB 后出现不可控失败。</text>
+<text x="40.0" y="875.0" class="section" text-anchor="start">生命周期复用流程</text>
+<rect x="60.0" y="910.0" width="380.0" height="145.0" rx="18" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="82.0" y="946.0" class="phase" text-anchor="start">Patch/Const</text>
+<text x="82.0" y="980.0" class="phase-note" text-anchor="start">L0=patch_im2col</text>
+<text x="82.0" y="1004.0" class="phase-note" text-anchor="start">H0/H1=patch/const hidden 临时</text>
+<text x="82.0" y="1028.0" class="phase-note" text-anchor="start">STATE=block_hidden</text>
+<path d="M450 982 L478 982" class="arrow"/>
+<rect x="480.0" y="910.0" width="380.0" height="145.0" rx="18" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="502.0" y="946.0" class="phase" text-anchor="start">30x Attention</text>
+<text x="502.0" y="980.0" class="phase-note" text-anchor="start">L0=fused_qkv 后复用为 O_packed</text>
+<text x="502.0" y="1004.0" class="phase-note" text-anchor="start">L1=packed Q/K/V</text>
+<text x="502.0" y="1028.0" class="phase-note" text-anchor="start">H0/H1/H2=hidden 临时</text>
+<path d="M870 982 L898 982" class="arrow"/>
+<rect x="900.0" y="910.0" width="380.0" height="145.0" rx="18" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="922.0" y="946.0" class="phase" text-anchor="start">30x FFN</text>
+<text x="922.0" y="980.0" class="phase-note" text-anchor="start">L1=Phase2A w1/w3 tile</text>
+<text x="922.0" y="1004.0" class="phase-note" text-anchor="start">H0=norm2_out</text>
+<text x="922.0" y="1028.0" class="phase-note" text-anchor="start">H1=ffn_output</text>
+<text x="922.0" y="1052.0" class="phase-note" text-anchor="start">STATE 写回</text>
+<path d="M1290 982 L1318 982" class="arrow"/>
+<rect x="1320.0" y="910.0" width="380.0" height="145.0" rx="18" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="1342.0" y="946.0" class="phase" text-anchor="start">Final/Deconv</text>
+<text x="1342.0" y="980.0" class="phase-note" text-anchor="start">H0=final token</text>
+<text x="1342.0" y="1004.0" class="phase-note" text-anchor="start">H2=final_h</text>
+<text x="1342.0" y="1028.0" class="phase-note" text-anchor="start">L0=upper_deconv_gemm</text>
+<text x="1342.0" y="1052.0" class="phase-note" text-anchor="start">L1=lower_deconv_gemm</text>
+<rect x="40.0" y="1100.0" width="1660.0" height="210.0" rx="18" fill="#fff7ed" stroke="#fb923c" stroke-width="1.4"/>
+<text x="65.0" y="1138.0" class="section" text-anchor="start">实现建议</text>
+<text x="75.0" y="1172.0" class="body" text-anchor="start">1. 新增 WorkspaceArena：按 HBM/DDR tier 建立少量大 slot，按阶段绑定到现有 WorkspaceView 指针。</text>
+<text x="75.0" y="1200.0" class="body" text-anchor="start">2. 先做 HBM arena，不立即改算子语义；只要保证被 alias 的 tensor 生命周期不重叠，正确性风险可控。</text>
+<text x="75.0" y="1228.0" class="body" text-anchor="start">3. 第一版不要把 h0、weights、dida_input/dida_output 放 HBM；它们容量大或访问频度低，会挤占热点 workspace。</text>
+<text x="75.0" y="1256.0" class="body" text-anchor="start">4. 若不做 arena alias，而只是把现有 vector 按 tag 放 HBM，Phase2A 后仍有约 8.76 GiB workspace，无法塞进 4 GiB HBM。</text>
+<text x="75.0" y="1284.0" class="body" text-anchor="start">5. 后续再做 deconv tiled 后，slot_L0 可以从 1536 MiB 降到约 1024 MiB，给更多 hidden 常驻或权重预取留空间。</text>
+</svg>

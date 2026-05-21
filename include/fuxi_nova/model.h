@@ -95,6 +95,14 @@ struct RunSummary {
     double wall_ms = 0.0;
 };
 
+using RunOneStepExecutor = RunSummary (*)(
+    void* runtime,
+    const RunOptions& options,
+    ConstF32NchwView dida_input,
+    ForcingState& forcing,
+    Timestamp timestamp,
+    F32NchwView dida_output);
+
 enum class FullFlowStage {
     TimestepEmbed,
     BlockAdalnModulation,
@@ -121,6 +129,7 @@ public:
     FuxiNovaModel() = default;
 
     void init(ModelAssets assets, RunOptions options = {});
+    void bind_runtime(void* runtime, RunOneStepExecutor executor);
 
     // forcing 使用非常量引用：生产语义需要允许 run_one_step 在输出阶段
     // 更新 rollout forcing，例如 tcw。dida_input 可以只读，dida_output 由
@@ -138,6 +147,8 @@ public:
 private:
     ModelAssets assets_;
     RunOptions options_;
+    void* runtime_ = nullptr;
+    RunOneStepExecutor executor_ = nullptr;
     bool initialized_ = false;
 };
 

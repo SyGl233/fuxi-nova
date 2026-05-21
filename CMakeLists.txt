@@ -6,10 +6,12 @@ find_package(Threads REQUIRED)
 
 option(FUXI_NOVA_BUILD_SMOKE "Build the FuxiNova infrastructure smoke executable" ON)
 option(FUXI_NOVA_BUILD_BENCH "Build FuxiNova benchmark executables" OFF)
+option(FUXI_NOVA_BUILD_APP "Build FuxiNova production runner executables" ON)
 option(FUXI_NOVA_ENABLE_SME "Enable Arm SME benchmark kernels; requires target compiler and CPU support" OFF)
 option(FUXI_NOVA_ENABLE_SVE "Enable Arm SVE benchmark kernels; requires target compiler and CPU support" OFF)
 option(FUXI_NOVA_ENABLE_KBLAS "Enable KBLAS benchmark paths; requires target KML installation" OFF)
 option(FUXI_NOVA_ENABLE_NUMA "Enable libnuma-backed DDR/HBM runtime allocation hooks" OFF)
+option(FUXI_NOVA_ENABLE_MPI "Enable MPI entrypoints for production runner executables" OFF)
 option(FUXI_NOVA_ENABLE_FAST_SILU "Use fast polynomial-exp SiLU approximation in FuxiNova elementwise paths" OFF)
 option(FUXI_NOVA_ENABLE_OPENMP_BENCH "Deprecated compatibility option; FuxiNova benchmark kernels use internal persistent workers by default" OFF)
 option(FUXI_NOVA_ENABLE_SME_OPENMP_KERNELS "Experimental: build SME kernel wrappers with OpenMP worker scheduling; may perturb non-OpenMP benchmark timing" OFF)
@@ -23,6 +25,10 @@ if(CMAKE_BUILD_TYPE)
     set(FUXI_NOVA_BUILD_TYPE_LABEL "${CMAKE_BUILD_TYPE}")
 else()
     set(FUXI_NOVA_BUILD_TYPE_LABEL "unset")
+endif()
+
+if(FUXI_NOVA_ENABLE_MPI)
+    find_package(MPI REQUIRED COMPONENTS CXX)
 endif()
 
 if((FUXI_NOVA_ENABLE_SME AND FUXI_NOVA_ENABLE_SME_OPENMP_KERNELS) OR FUXI_NOVA_ENABLE_KBLAS)
@@ -253,6 +259,38 @@ function(configure_fuxi_nova_portable_bench target_name)
     )
 endfunction()
 
+function(configure_fuxi_nova_app target_name)
+    target_link_libraries(${target_name} PRIVATE fuxi_nova_core Threads::Threads)
+    target_compile_definitions(${target_name} PRIVATE
+        FUXI_NOVA_CMAKE_BUILD_TYPE="${FUXI_NOVA_BUILD_TYPE_LABEL}"
+        FUXI_NOVA_CXX_COMPILER_ID="${CMAKE_CXX_COMPILER_ID}"
+        FUXI_NOVA_CXX_COMPILER_VERSION="${CMAKE_CXX_COMPILER_VERSION}"
+    )
+    target_compile_options(${target_name} PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O3>
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    )
+
+    if(FUXI_NOVA_ENABLE_SME)
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=1)
+        target_link_libraries(${target_name} PRIVATE fuxi_nova_model_sme fuxi_nova_sme_kernels)
+        if(FUXI_NOVA_ENABLE_SME_OPENMP_KERNELS AND OpenMP_CXX_FOUND)
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_USE_OPENMP=1)
+        else()
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_USE_OPENMP=0)
+        endif()
+    else()
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=0 FUXI_NOVA_USE_OPENMP=0)
+    endif()
+
+    if(FUXI_NOVA_ENABLE_MPI)
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_MPI=1)
+        target_link_libraries(${target_name} PRIVATE MPI::MPI_CXX)
+    else()
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_MPI=0)
+    endif()
+endfunction()
+
 function(configure_fuxi_nova_qkv_projection_layout_isolation_bench target_name)
     target_link_libraries(${target_name} PRIVATE fuxi_nova_core Threads::Threads)
     target_compile_definitions(${target_name} PRIVATE
@@ -276,6 +314,11 @@ function(configure_fuxi_nova_qkv_projection_layout_isolation_bench target_name)
         target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=0)
     endif()
 endfunction()
+
+if(FUXI_NOVA_BUILD_APP)
+    add_executable(fuxi_nova_one_step src/app/fuxi_nova_one_step.cpp)
+    configure_fuxi_nova_app(fuxi_nova_one_step)
+endif()
 
 if(FUXI_NOVA_BUILD_BENCH)
     add_executable(memory_bandwidth_bench bench/memory_bandwidth_bench.cpp)

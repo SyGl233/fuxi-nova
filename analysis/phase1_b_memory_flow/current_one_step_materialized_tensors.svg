@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2700" viewBox="0 0 1800 2700">
+<defs>
+  <style>
+    text { font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+    .title { font-size: 34px; font-weight: 800; }
+    .subtitle { font-size: 17px; fill: #475569; }
+    .section { font-size: 24px; font-weight: 800; }
+    .body { font-size: 15px; fill: #334155; }
+    .small { font-size: 13px; fill: #64748b; }
+    .card-title { font-size: 19px; font-weight: 800; }
+    .card-line { font-size: 14px; fill: #334155; }
+    .tensor-name { font-size: 15px; font-weight: 700; }
+    .tensor-size { font-size: 13px; font-weight: 800; fill: #0f172a; }
+    .tensor-shape { font-size: 13px; fill: #475569; }
+    .tensor-note { font-size: 13px; fill: #475569; }
+    .legend { font-size: 13px; fill: #334155; }
+    .arrow { stroke: #64748b; stroke-width: 2.5; marker-end: url(#arrowhead); fill: none; }
+    .dash { stroke-dasharray: 8 6; }
+  </style>
+  <marker id="arrowhead" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+    <path d="M0,0 L10,4 L0,8 Z" fill="#64748b"/>
+  </marker>
+</defs>
+<rect width="1800" height="2140" fill="#ffffff"/>
+<text x="40.0" y="52.0" class="title" text-anchor="start">FuxiNova Phase1-B 当前 one-step 物化张量数据流</text>
+<text x="40.0" y="84.0" class="subtitle" text-anchor="start">目标：在做 HBM ablation 前，先看清当前生产路径到底物化了哪些大 buffer，以及哪些 buffer 不适合常驻 HBM。</text>
+<text x="40.0" y="114.0" class="subtitle" text-anchor="start">静态尺寸：tokens=80000, hidden=1536, ffn_hidden=4096, windows=128, padded_window_tokens=640, threads=36, m_block=64。OneStepWorkspace 合计约 9930.9 MiB / 9.70 GiB。</text>
+<rect x="42.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="68.0" y="156.0" class="legend" text-anchor="start">Embedding/Conv</text>
+<rect x="227.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+<text x="253.0" y="156.0" class="legend" text-anchor="start">Block state</text>
+<rect x="412.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="438.0" y="156.0" class="legend" text-anchor="start">Attention</text>
+<rect x="597.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="623.0" y="156.0" class="legend" text-anchor="start">FFN</text>
+<rect x="782.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="808.0" y="156.0" class="legend" text-anchor="start">Final/Deconv</text>
+<rect x="967.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="993.0" y="156.0" class="legend" text-anchor="start">Scratch</text>
+<rect x="1152.0" y="142.0" width="18.0" height="18.0" rx="4" fill="#f8fafc" stroke="#64748b" stroke-width="1.4"/>
+<text x="1178.0" y="156.0" class="legend" text-anchor="start">External/Asset</text>
+<rect x="40.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#f8fafc" stroke="#64748b" stroke-width="1.4"/>
+<text x="58.0" y="224.0" class="card-title" text-anchor="start">外部 I/O</text>
+<text x="58.0" y="254.0" class="card-line" text-anchor="start">dida_input f32: 1.69 GiB</text>
+<text x="58.0" y="278.0" class="card-line" text-anchor="start">dida_output f32: 1.69 GiB</text>
+<text x="58.0" y="302.0" class="card-line" text-anchor="start">forcing f32: 49.5 MiB</text>
+<text x="58.0" y="326.0" class="card-line" text-anchor="start">不计入 OneStepWorkspace</text>
+<rect x="330.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="348.0" y="224.0" class="card-title" text-anchor="start">Patch/Const Embed</text>
+<text x="348.0" y="254.0" class="card-line" text-anchor="start">workspace: 2999.9 MiB / 2.93 GiB</text>
+<text x="348.0" y="278.0" class="card-line" text-anchor="start">patch_im2col: 1050.7 MiB / 1.03 GiB</text>
+<text x="348.0" y="302.0" class="card-line" text-anchor="start">h0 需要保留到 final AdaLN</text>
+<text x="348.0" y="326.0" class="card-line" text-anchor="start">im2col 是首个大内存候选</text>
+<rect x="620.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.4"/>
+<text x="638.0" y="224.0" class="card-title" text-anchor="start">30x Swin Block</text>
+<text x="638.0" y="254.0" class="card-line" text-anchor="start">block workspace: 4788.1 MiB / 4.68 GiB</text>
+<text x="638.0" y="278.0" class="card-line" text-anchor="start">Attention: 3069.4 MiB / 3.00 GiB + hidden 临时</text>
+<text x="638.0" y="302.0" class="card-line" text-anchor="start">FFN: 1718.8 MiB / 1.68 GiB</text>
+<text x="638.0" y="326.0" class="card-line" text-anchor="start">同一套 buffer 被 30 层复用</text>
+<rect x="910.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="928.0" y="224.0" class="card-title" text-anchor="start">Final/Deconv</text>
+<text x="928.0" y="254.0" class="card-line" text-anchor="start">workspace: 2006.8 MiB / 1.96 GiB</text>
+<text x="928.0" y="278.0" class="card-line" text-anchor="start">upper_deconv_gemm: 1428.2 MiB / 1.39 GiB</text>
+<text x="928.0" y="302.0" class="card-line" text-anchor="start">当前完整物化 GEMM 输出</text>
+<text x="928.0" y="326.0" class="card-line" text-anchor="start">适合做 tiled scatter</text>
+<rect x="1200.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="1218.0" y="224.0" class="card-title" text-anchor="start">Thread Scratch</text>
+<text x="1218.0" y="254.0" class="card-line" text-anchor="start">total: 136.1 MiB</text>
+<text x="1218.0" y="278.0" class="card-line" text-anchor="start">Attention S/P 是 per-thread tile</text>
+<text x="1218.0" y="302.0" class="card-line" text-anchor="start">不是主要常驻内存瓶颈</text>
+<text x="1218.0" y="326.0" class="card-line" text-anchor="start">可放 HBM，但优先级较低</text>
+<rect x="1490.0" y="190.0" width="260.0" height="150.0" rx="18" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
+<text x="1508.0" y="224.0" class="card-title" text-anchor="start">HBM 判断</text>
+<text x="1508.0" y="254.0" class="card-line" text-anchor="start">单 NUMA HBM: 4 GiB</text>
+<text x="1508.0" y="278.0" class="card-line" text-anchor="start">当前 workspace: 9.70 GiB</text>
+<text x="1508.0" y="302.0" class="card-line" text-anchor="start">不能整体搬迁</text>
+<text x="1508.0" y="326.0" class="card-line" text-anchor="start">必须先做复用/分块</text>
+<path d="M300 265 L326 265" class="arrow"/>
+<path d="M590 265 L616 265" class="arrow"/>
+<path d="M880 265 L906 265" class="arrow"/>
+<path d="M1170 265 L1196 265" class="arrow"/>
+<path d="M1460 265 L1486 265" class="arrow"/>
+<rect x="40.0" y="385.0" width="1720.0" height="100.0" rx="18" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+<text x="65.0" y="419.0" class="section" text-anchor="start">当前内存结论</text>
+<text x="65.0" y="449.0" class="body" text-anchor="start">OneStepWorkspace 目前是“按逻辑 tensor 常驻分配”，不是 lifetime alias 的静态内存池；这会让 HBM 选择变得困难，因为很多不同时期使用的 buffer 同时占用地址空间。</text>
+<text x="65.0" y="473.0" class="body" text-anchor="start">因此在 HBM 前先做 Attention/FFN/deconv 中间内存优化是合理的，目标不是只省容量，也是在减少 DDR/HBM 带宽压力和页迁移风险。</text>
+<text x="40.0" y="535.0" class="section" text-anchor="start">物化张量明细：按当前 OneStepWorkspace 成员分组</text>
+<text x="245.0" y="573.0" class="small" text-anchor="start">内存条长度按 1536 MiB 归一化；红/橙色的大条是优先优化对象。</text>
+<text x="40.0" y="606.0" class="section" text-anchor="start">Embedding / 入口阶段</text>
+<text x="65.0" y="650.0" class="tensor-name" text-anchor="start">patch_im2col</text>
+<rect x="270.0" y="630.0" width="355.7" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="650.0" class="tensor-size" text-anchor="start">1050.7 MiB</text>
+<text x="810.0" y="650.0" class="tensor-shape" text-anchor="start">[80000,6886]</text>
+<text x="1105.0" y="650.0" class="tensor-note" text-anchor="start">DIDA85 patch im2col，当前完整物化</text>
+<text x="65.0" y="688.0" class="tensor-name" text-anchor="start">const_im2col</text>
+<rect x="270.0" y="668.0" width="28.0" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="688.0" class="tensor-size" text-anchor="start">74.2 MiB</text>
+<text x="810.0" y="688.0" class="tensor-shape" text-anchor="start">[80000,486]</text>
+<text x="1105.0" y="688.0" class="tensor-note" text-anchor="start">const patch im2col，当前完整物化</text>
+<text x="65.0" y="726.0" class="tensor-name" text-anchor="start">patch_gemm</text>
+<rect x="270.0" y="706.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="726.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="726.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="726.0" class="tensor-note" text-anchor="start">patch projection GEMM 输出</text>
+<text x="65.0" y="764.0" class="tensor-name" text-anchor="start">patch_middle</text>
+<rect x="270.0" y="744.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="764.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="764.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="764.0" class="tensor-note" text-anchor="start">patch bias/LN 中间</text>
+<text x="65.0" y="802.0" class="tensor-name" text-anchor="start">h0</text>
+<rect x="270.0" y="782.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="802.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="802.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="802.0" class="tensor-note" text-anchor="start">最终 AdaLN 残差需要保留到末尾</text>
+<text x="65.0" y="840.0" class="tensor-name" text-anchor="start">const_gemm</text>
+<rect x="270.0" y="820.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="840.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="840.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="840.0" class="tensor-note" text-anchor="start">const projection GEMM 输出</text>
+<text x="65.0" y="878.0" class="tensor-name" text-anchor="start">const_middle</text>
+<rect x="270.0" y="858.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="878.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="878.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="878.0" class="tensor-note" text-anchor="start">const bias/LN 中间</text>
+<text x="65.0" y="916.0" class="tensor-name" text-anchor="start">const_embed</text>
+<rect x="270.0" y="896.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="916.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="916.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="916.0" class="tensor-note" text-anchor="start">加到 h0 后死亡</text>
+<text x="65.0" y="954.0" class="tensor-name" text-anchor="start">h_start</text>
+<rect x="270.0" y="934.0" width="79.4" height="28.0" rx="7" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.4"/>
+<text x="280.0" y="954.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="954.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="954.0" class="tensor-note" text-anchor="start">TokenMajor -&gt; WindowMajor 前临时</text>
+<text x="65.0" y="992.0" class="tensor-name" text-anchor="start">block_hidden</text>
+<rect x="270.0" y="972.0" width="79.4" height="28.0" rx="7" fill="#dcfce7" stroke="#16a34a" stroke-width="1.4"/>
+<text x="280.0" y="992.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="992.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="992.0" class="tensor-note" text-anchor="start">30 block 原地更新的主状态</text>
+<text x="40.0" y="1040.0" class="section" text-anchor="start">Attention 每层复用 workspace</text>
+<text x="65.0" y="1084.0" class="tensor-name" text-anchor="start">norm1_out</text>
+<rect x="270.0" y="1064.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1084.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1084.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1084.0" class="tensor-note" text-anchor="start">Attention 输入归一化输出</text>
+<text x="65.0" y="1122.0" class="tensor-name" text-anchor="start">shifted_attn_input</text>
+<rect x="270.0" y="1102.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1122.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1122.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1122.0" class="tensor-note" text-anchor="start">奇数 block shift 后输入</text>
+<text x="65.0" y="1160.0" class="tensor-name" text-anchor="start">fused_qkv</text>
+<rect x="270.0" y="1140.0" width="238.0" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1160.0" class="tensor-size" text-anchor="start">703.1 MiB</text>
+<text x="810.0" y="1160.0" class="tensor-shape" text-anchor="start">[80000,4608]</text>
+<text x="1105.0" y="1160.0" class="tensor-note" text-anchor="start">QKV projection 全量输出，优化优先级高</text>
+<text x="65.0" y="1198.0" class="tensor-name" text-anchor="start">packed_q</text>
+<rect x="270.0" y="1178.0" width="81.2" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1198.0" class="tensor-size" text-anchor="start">240.0 MiB</text>
+<text x="810.0" y="1198.0" class="tensor-shape" text-anchor="start">[128,24,640,64]</text>
+<text x="1105.0" y="1198.0" class="tensor-note" text-anchor="start">RoPE 后 packed Q</text>
+<text x="65.0" y="1236.0" class="tensor-name" text-anchor="start">packed_k</text>
+<rect x="270.0" y="1216.0" width="81.2" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1236.0" class="tensor-size" text-anchor="start">240.0 MiB</text>
+<text x="810.0" y="1236.0" class="tensor-shape" text-anchor="start">[128,24,640,64]</text>
+<text x="1105.0" y="1236.0" class="tensor-note" text-anchor="start">RoPE 后 packed K</text>
+<text x="65.0" y="1274.0" class="tensor-name" text-anchor="start">packed_v</text>
+<rect x="270.0" y="1254.0" width="81.2" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1274.0" class="tensor-size" text-anchor="start">240.0 MiB</text>
+<text x="810.0" y="1274.0" class="tensor-shape" text-anchor="start">[128,24,640,64]</text>
+<text x="1105.0" y="1274.0" class="tensor-note" text-anchor="start">packed V</text>
+<text x="65.0" y="1312.0" class="tensor-name" text-anchor="start">attn_packed_output</text>
+<rect x="270.0" y="1292.0" width="81.2" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1312.0" class="tensor-size" text-anchor="start">240.0 MiB</text>
+<text x="810.0" y="1312.0" class="tensor-shape" text-anchor="start">[128,24,640,64]</text>
+<text x="1105.0" y="1312.0" class="tensor-note" text-anchor="start">PV 输出，之后 layout 到 wo_input</text>
+<text x="65.0" y="1350.0" class="tensor-name" text-anchor="start">wo_input</text>
+<rect x="270.0" y="1330.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1350.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1350.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1350.0" class="tensor-note" text-anchor="start">O layout 后的 WO 输入</text>
+<text x="65.0" y="1388.0" class="tensor-name" text-anchor="start">attn_windows_output</text>
+<rect x="270.0" y="1368.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1388.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1388.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1388.0" class="tensor-note" text-anchor="start">WO projection 输出</text>
+<text x="65.0" y="1426.0" class="tensor-name" text-anchor="start">attn_canonical_output</text>
+<rect x="270.0" y="1406.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1426.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1426.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1426.0" class="tensor-note" text-anchor="start">奇数 block unshift 后输出</text>
+<text x="65.0" y="1464.0" class="tensor-name" text-anchor="start">after_attn</text>
+<rect x="270.0" y="1444.0" width="79.4" height="28.0" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+<text x="280.0" y="1464.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1464.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1464.0" class="tensor-note" text-anchor="start">Attention 残差后状态</text>
+<text x="40.0" y="1512.0" class="section" text-anchor="start">FFN 每层复用 workspace</text>
+<text x="65.0" y="1556.0" class="tensor-name" text-anchor="start">norm2_out</text>
+<rect x="270.0" y="1536.0" width="79.4" height="28.0" rx="7" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="280.0" y="1556.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1556.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1556.0" class="tensor-note" text-anchor="start">FFN 输入归一化输出</text>
+<text x="65.0" y="1594.0" class="tensor-name" text-anchor="start">w1_gate</text>
+<rect x="270.0" y="1574.0" width="211.6" height="28.0" rx="7" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="280.0" y="1594.0" class="tensor-size" text-anchor="start">625.0 MiB</text>
+<text x="810.0" y="1594.0" class="tensor-shape" text-anchor="start">[80000,4096]</text>
+<text x="1105.0" y="1594.0" class="tensor-note" text-anchor="start">W1 输出，SiLU gate 原位写回</text>
+<text x="65.0" y="1632.0" class="tensor-name" text-anchor="start">w3_out</text>
+<rect x="270.0" y="1612.0" width="211.6" height="28.0" rx="7" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="280.0" y="1632.0" class="tensor-size" text-anchor="start">625.0 MiB</text>
+<text x="810.0" y="1632.0" class="tensor-shape" text-anchor="start">[80000,4096]</text>
+<text x="1105.0" y="1632.0" class="tensor-note" text-anchor="start">W3 输出，与 w1_gate 同时常驻</text>
+<text x="65.0" y="1670.0" class="tensor-name" text-anchor="start">ffn_output</text>
+<rect x="270.0" y="1650.0" width="79.4" height="28.0" rx="7" fill="#ffedd5" stroke="#ea580c" stroke-width="1.4"/>
+<text x="280.0" y="1670.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1670.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1670.0" class="tensor-note" text-anchor="start">W2 输出，残差后写回 block_hidden</text>
+<text x="40.0" y="1718.0" class="section" text-anchor="start">Final / Deconv</text>
+<text x="65.0" y="1762.0" class="tensor-name" text-anchor="start">final_block_token_major</text>
+<rect x="270.0" y="1742.0" width="79.4" height="28.0" rx="7" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="280.0" y="1762.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1762.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1762.0" class="tensor-note" text-anchor="start">WindowMajor -&gt; TokenMajor 后临时</text>
+<text x="65.0" y="1800.0" class="tensor-name" text-anchor="start">final_h</text>
+<rect x="270.0" y="1780.0" width="79.4" height="28.0" rx="7" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="280.0" y="1800.0" class="tensor-size" text-anchor="start">234.4 MiB</text>
+<text x="810.0" y="1800.0" class="tensor-shape" text-anchor="start">[80000,1536]</text>
+<text x="1105.0" y="1800.0" class="tensor-note" text-anchor="start">final AdaLN + h0 残差输出</text>
+<text x="65.0" y="1838.0" class="tensor-name" text-anchor="start">upper_deconv_gemm</text>
+<rect x="270.0" y="1818.0" width="483.5" height="28.0" rx="7" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="280.0" y="1838.0" class="tensor-size" text-anchor="start">1428.2 MiB</text>
+<text x="810.0" y="1838.0" class="tensor-shape" text-anchor="start">[80000,65*144]</text>
+<text x="1105.0" y="1838.0" class="tensor-note" text-anchor="start">upper deconv GEMM 全量输出，优化优先级高</text>
+<text x="65.0" y="1876.0" class="tensor-name" text-anchor="start">lower_deconv_gemm</text>
+<rect x="270.0" y="1856.0" width="37.2" height="28.0" rx="7" fill="#fee2e2" stroke="#dc2626" stroke-width="1.4"/>
+<text x="280.0" y="1876.0" class="tensor-size" text-anchor="start">109.9 MiB</text>
+<text x="810.0" y="1876.0" class="tensor-shape" text-anchor="start">[80000,5*144]</text>
+<text x="1105.0" y="1876.0" class="tensor-note" text-anchor="start">lower selected deconv GEMM 输出</text>
+<text x="40.0" y="1924.0" class="section" text-anchor="start">Per-thread Scratch</text>
+<text x="65.0" y="1968.0" class="tensor-name" text-anchor="start">ProjectionScratch</text>
+<rect x="270.0" y="1948.0" width="28.0" height="28.0" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="280.0" y="1968.0" class="tensor-size" text-anchor="start">30.3 MiB</text>
+<text x="810.0" y="1968.0" class="tensor-shape" text-anchor="start">[36,64,6886]</text>
+<text x="1105.0" y="1968.0" class="tensor-note" text-anchor="start">SME A packing scratch</text>
+<text x="65.0" y="2006.0" class="tensor-name" text-anchor="start">RopeScratch</text>
+<rect x="270.0" y="1986.0" width="28.0" height="28.0" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="280.0" y="2006.0" class="tensor-size" text-anchor="start">10.1 MiB</text>
+<text x="810.0" y="2006.0" class="tensor-shape" text-anchor="start">[36,24,32,64]*3</text>
+<text x="1105.0" y="2006.0" class="tensor-note" text-anchor="start">RoPE pack tile scratch</text>
+<text x="65.0" y="2044.0" class="tensor-name" text-anchor="start">AttentionScratch</text>
+<rect x="270.0" y="2024.0" width="32.4" height="28.0" rx="7" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+<text x="280.0" y="2044.0" class="tensor-size" text-anchor="start">95.7 MiB</text>
+<text x="810.0" y="2044.0" class="tensor-shape" text-anchor="start">[36]*(Q/K/V/S/P tile)</text>
+<text x="1105.0" y="2044.0" class="tensor-note" text-anchor="start">每线程 S/P/Ppack 等 attention tile scratch</text>
+<rect x="40.0" y="2091.0" width="1720.0" height="370.0" rx="18" fill="#fff7ed" stroke="#fb923c" stroke-width="1.4"/>
+<text x="65.0" y="2129.0" class="section" text-anchor="start">建议的中间内存优化优先级</text>
+<text x="75.0" y="2163.0" class="body" text-anchor="start">P0 FFN 分块/融合：避免同时完整物化 w1_gate 与 w3_out 两个 [80000,4096]，把 W1/W3/gate/W2 改成按 token block 或</text>
+<text x="75.0" y="2188.0" class="body" text-anchor="start">channel block 流式执行。直接节省约 1.25 GiB 常驻 workspace，并减少 FFN DDR 带宽。</text>
+<text x="75.0" y="2222.0" class="body" text-anchor="start">P1 Attention QKV 直出 packed layout：避免 fused_qkv [80000,4608] 全量常驻，Q/K/V projection 后按</text>
+<text x="75.0" y="2247.0" class="body" text-anchor="start">window/head/tile 直接 RoPE+pack；进一步合并 O layout 与 WO 的 A packing，减少 packed O/wo_input 的中间搬运。</text>
+<text x="75.0" y="2281.0" class="body" text-anchor="start">P2 Deconv tiled GEMM + scatter：upper_deconv_gemm 当前约 1.39 GiB，是 full-flow 尾部最大单 buffer。按</text>
+<text x="75.0" y="2306.0" class="body" text-anchor="start">token row block 或 channel block 做 GEMM 后立即 scatter，可以把该 buffer 降到几十 MiB 量级。</text>
+<text x="75.0" y="2340.0" class="body" text-anchor="start">P3 Lifetime-based static workspace pool：patch_im2col、Attention workspace、FFN</text>
+<text x="75.0" y="2365.0" class="body" text-anchor="start">workspace、deconv_gemm 生命周期不重叠，不应各自常驻独立 vector；HBM 版本应在静态 memory plan 中 alias 这些 slot。</text>
+<text x="75.0" y="2399.0" class="body" text-anchor="start">P4 HBM ablation 顺序：先在 DDR 中完成 P0/P2 或静态复用，再把 block_hidden、Attention/FFN hot tiles、deconv</text>
+<text x="75.0" y="2424.0" class="body" text-anchor="start">tile buffer 放入 HBM；避免把 9.70 GiB 逻辑 workspace 直接映射到 4 GiB HBM。</text>
+<rect x="40.0" y="2511.0" width="1720.0" height="96.0" rx="18" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+<text x="65.0" y="2545.0" class="section" text-anchor="start">对应代码路径</text>
+<text x="65.0" y="2575.0" class="body" text-anchor="start">src/app/fuxi_nova_one_step.cpp: OneStepWorkspace 分配；src/model/sme_model.cpp: run_decoder_one_step_dida_direct 与 run_swin_block_window_major 执行流。</text>
+<text x="65.0" y="2599.0" class="body" text-anchor="start">v33 baseline 参考：1p one_step_wall≈45.66s；12p rank_avg≈76.42s, rank_max≈101.81s，慢 rank 主要在后段 Attention 长尾。</text>
+</svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="180">
+<rect width="100%" height="100%" fill="white"/>
+<text x="30" y="45" font-size="24" font-family="monospace" fill="#1f2937">v30-1239abdef.log</text>
+<text x="30" y="85" font-size="16" font-family="monospace" fill="#9b1c1c">empty log: no timeline can be generated</text>
+</svg>

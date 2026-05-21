@@ -1,5 +1,6 @@
 #include "fuxi_nova/model_sme.h"
 
+#include "fuxi_nova/activation.h"
 #include "fuxi_nova/block_ops.h"
 #include "fuxi_nova/dtype.h"
 #include "fuxi_nova/kernels/sme_kernel.h"
@@ -33,8 +34,26 @@ struct AttentionWorkerTimings {
     SoftmaxDiagStats softmax_diag{};
 };
 
+struct FfnWorkerTimings {
+    double w1_ms = 0.0;
+    double w3_ms = 0.0;
+    double gate_ms = 0.0;
+    double w2_ms = 0.0;
+};
+
 double elapsed_ms(Clock::time_point begin, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+void silu_gate_tile_inplace_bf16(
+    std::uint16_t* w1_gate,
+    const std::uint16_t* w3,
+    std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const float lhs = bf16_to_f32(w1_gate[i]);
+        const float rhs = bf16_to_f32(w3[i]);
+        w1_gate[i] = f32_to_bf16(silu_selected(lhs) * rhs);
+    }
 }
 
 void pack_a_2way(const std::uint16_t* a, std::uint16_t* out, int m, int k) {
@@ -217,9 +236,11 @@ void validate_deconv_dida_args(const DeconvDidaSmeArgs& args) {
 void validate_ffn_args(const FfnSmeArgs& args) {
     if (args.input == nullptr || args.w1_packed == nullptr ||
         args.w3_packed == nullptr || args.w2_packed == nullptr ||
-        args.w1_gate == nullptr || args.w3_out == nullptr ||
         args.output == nullptr) {
         throw std::invalid_argument("FfnSmeArgs contains null buffer");
+    }
+    if (!args.tiled && (args.w1_gate == nullptr || args.w3_out == nullptr)) {
+        throw std::invalid_argument("FfnSmeArgs full path contains null intermediate buffer");
     }
     if (args.rows <= 0 || args.m_block <= 0 || (args.rows % args.m_block) != 0) {
         throw std::invalid_argument("FfnSmeArgs rows must be positive and divisible by m_block");
@@ -227,6 +248,32 @@ void validate_ffn_args(const FfnSmeArgs& args) {
     if (args.hidden != StaticConfig::kHidden ||
         args.ffn_hidden != StaticConfig::kFfnHidden) {
         throw std::invalid_argument("FfnSmeArgs shape must match StaticConfig");
+    }
+    if (args.tiled) {
+        const int tile_rows = args.tile_rows > 0 ? args.tile_rows : args.m_block;
+        if (tile_rows < args.m_block ||
+            tile_rows > args.rows ||
+            (tile_rows % args.m_block) != 0) {
+            throw std::invalid_argument("FfnSmeArgs tile_rows must be an m_block-aligned row count");
+        }
+        if (args.tile_scratch_by_thread == nullptr) {
+            throw std::invalid_argument("FfnSmeArgs tiled path missing thread scratch table");
+        }
+    }
+}
+
+void validate_ffn_tile_scratch_table(ThreadTeam& team, const FfnSmeArgs& args) {
+    if (!args.tiled) {
+        return;
+    }
+    if (args.tile_scratch_by_thread == nullptr) {
+        throw std::invalid_argument("FFN tile scratch pointer table is null");
+    }
+    for (int tid = 0; tid < team.size(); ++tid) {
+        const FfnTileScratchView& scratch = args.tile_scratch_by_thread[tid];
+        if (scratch.w1_gate == nullptr || scratch.w3_out == nullptr) {
+            throw std::invalid_argument("FFN tile scratch contains null thread buffer");
+        }
     }
 }
 
@@ -374,6 +421,101 @@ void validate_swin_block_chain_args(const SwinBlockChainSmeArgs& args) {
             throw std::invalid_argument("SwinBlockParameterView contains null buffer");
         }
     }
+}
+
+void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) {
+    if (runtime.weights == nullptr || runtime.team == nullptr) {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime contains null weights or team");
+    }
+    if (runtime.m_block <= 0 || (StaticConfig::kTokens % runtime.m_block) != 0) {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime m_block must divide token count");
+    }
+    if (runtime.workspace.gemm_scratch_by_thread == nullptr ||
+        runtime.workspace.attention_scratch_by_thread == nullptr) {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime contains null thread scratch table");
+    }
+    if (runtime.use_tiled_ffn && runtime.workspace.ffn_tile_scratch_by_thread == nullptr) {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN missing scratch table");
+    }
+    if (runtime.use_tiled_ffn) {
+        const int tile_rows = runtime.ffn_tile_rows > 0 ? runtime.ffn_tile_rows : runtime.m_block;
+        if (tile_rows < runtime.m_block ||
+            tile_rows > StaticConfig::kTokens ||
+            (tile_rows % runtime.m_block) != 0) {
+            throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN tile_rows is invalid");
+        }
+    }
+
+    const DecoderOneStepSmeWeights& weights = *runtime.weights;
+    validate_model_buffers(weights.model_buffers);
+    if (!weights.const_input.matches(StaticConfig::kConstChannels)) {
+        throw std::invalid_argument("DecoderOneStepSmeWeights const input shape is invalid");
+    }
+    if (weights.patch_weight_packed == nullptr || weights.patch_bias == nullptr ||
+        weights.patch_norm_weight == nullptr || weights.const_weight_packed == nullptr ||
+        weights.const_bias == nullptr || weights.const_norm_weight == nullptr ||
+        weights.block_adaln_weights == nullptr || weights.block_adaln_biases == nullptr ||
+        weights.block_adaln_modulations == nullptr || weights.blocks == nullptr ||
+        weights.cos_values == nullptr || weights.sin_values == nullptr ||
+        weights.shifted_last_row_mask == nullptr || weights.final_adaln_weight == nullptr ||
+        weights.final_adaln_bias == nullptr ||
+        weights.upper_deconv_weight_packed == nullptr ||
+        weights.upper_deconv_bias == nullptr ||
+        weights.upper_selected_local_channels == nullptr ||
+        weights.upper_dida_channels == nullptr ||
+        weights.lower_deconv_weight_packed == nullptr ||
+        weights.lower_deconv_bias == nullptr ||
+        weights.lower_selected_local_channels == nullptr ||
+        weights.lower_dida_channels == nullptr) {
+        throw std::invalid_argument("DecoderOneStepSmeWeights contains null model buffer");
+    }
+    if (weights.block_count <= 0 || weights.block_count > StaticConfig::kBlocks ||
+        weights.upper_selected_count <= 0 || weights.lower_selected_count <= 0) {
+        throw std::invalid_argument("DecoderOneStepSmeWeights shape is invalid");
+    }
+    validate_patch_im2col_shape_for_channels(StaticConfig::kInputChannels, weights.patch_im2col_shape);
+    validate_patch_im2col_shape_for_channels(StaticConfig::kConstChannels, weights.const_im2col_shape);
+
+    const DecoderOneStepSmeWorkspace& workspace = runtime.workspace;
+    if (workspace.timestep.hidden0 == nullptr || workspace.timestep.activated == nullptr ||
+        workspace.timestep.layer_out == nullptr || workspace.embed == nullptr ||
+        workspace.block_adaln_silu == nullptr || workspace.patch_im2col == nullptr ||
+        workspace.const_im2col == nullptr || workspace.patch_gemm == nullptr ||
+        workspace.const_gemm == nullptr || workspace.patch_middle == nullptr ||
+        workspace.const_middle == nullptr || workspace.h0 == nullptr ||
+        workspace.const_embed == nullptr || workspace.h_start == nullptr ||
+        workspace.block_hidden == nullptr || workspace.final_block_token_major == nullptr ||
+        workspace.final_h == nullptr || workspace.final_modulation == nullptr ||
+        workspace.final_silu == nullptr || workspace.upper_deconv_gemm == nullptr ||
+        workspace.lower_deconv_gemm == nullptr) {
+        throw std::invalid_argument("DecoderOneStepSmeWorkspace contains null model buffer");
+    }
+}
+
+double add_hidden_bf16(
+    const std::uint16_t* a,
+    const std::uint16_t* b,
+    std::uint16_t* out,
+    ThreadTeam& team) {
+    if (a == nullptr || b == nullptr || out == nullptr) {
+        throw std::invalid_argument("add_hidden_bf16 received null buffer");
+    }
+    const auto begin = Clock::now();
+    const std::size_t count =
+        static_cast<std::size_t>(StaticConfig::kTokens) * StaticConfig::kHidden;
+    const int chunks = std::max(1, team.size() * 16);
+    team.run(chunks, [&](int chunk_begin, int chunk_end) {
+        for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+            const std::size_t start =
+                (count * static_cast<std::size_t>(chunk)) / static_cast<std::size_t>(chunks);
+            const std::size_t finish =
+                (count * static_cast<std::size_t>(chunk + 1)) / static_cast<std::size_t>(chunks);
+            for (std::size_t i = start; i < finish; ++i) {
+                out[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
 }
 
 void softmax_valid_bf16_nomask(
@@ -920,10 +1062,93 @@ FfnSmeTimings run_ffn_token_flow(
     std::uint16_t* const* scratch_by_thread) {
     validate_ffn_args(args);
     validate_scratch_table(team, scratch_by_thread);
+    validate_ffn_tile_scratch_table(team, args);
 
     FfnSmeTimings timings;
     const int m_blocks = args.rows / args.m_block;
     const auto total_begin = Clock::now();
+
+    if (args.tiled) {
+        const int tile_rows = args.tile_rows > 0 ? args.tile_rows : args.m_block;
+        const int tile_blocks = tile_rows / args.m_block;
+        std::vector<FfnWorkerTimings> worker_timings(static_cast<std::size_t>(team.size()));
+
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            FfnWorkerTimings local;
+            FfnTileScratchView scratch = args.tile_scratch_by_thread[tid];
+            for (int block = block_begin; block < block_end; block += tile_blocks) {
+                const int current_blocks = std::min(tile_blocks, block_end - block);
+                const int current_rows = current_blocks * args.m_block;
+                const int row_begin = block * args.m_block;
+                const std::uint16_t* input_tile =
+                    args.input + static_cast<std::size_t>(row_begin) * args.hidden;
+                std::uint16_t* output_tile =
+                    args.output + static_cast<std::size_t>(row_begin) * args.hidden;
+
+                const auto w1_begin = Clock::now();
+                gemm_4za_scratch_packed_b_range(
+                    0,
+                    current_rows,
+                    args.m_block,
+                    args.ffn_hidden,
+                    args.hidden,
+                    input_tile,
+                    args.hidden,
+                    args.w1_packed,
+                    scratch.w1_gate,
+                    args.ffn_hidden,
+                    scratch_by_thread[tid]);
+                local.w1_ms += elapsed_ms(w1_begin, Clock::now());
+
+                const auto w3_begin = Clock::now();
+                gemm_4za_scratch_packed_b_range(
+                    0,
+                    current_rows,
+                    args.m_block,
+                    args.ffn_hidden,
+                    args.hidden,
+                    input_tile,
+                    args.hidden,
+                    args.w3_packed,
+                    scratch.w3_out,
+                    args.ffn_hidden,
+                    scratch_by_thread[tid]);
+                local.w3_ms += elapsed_ms(w3_begin, Clock::now());
+
+                const auto gate_begin = Clock::now();
+                silu_gate_tile_inplace_bf16(
+                    scratch.w1_gate,
+                    scratch.w3_out,
+                    static_cast<std::size_t>(current_rows) * args.ffn_hidden);
+                local.gate_ms += elapsed_ms(gate_begin, Clock::now());
+
+                const auto w2_begin = Clock::now();
+                gemm_4za_scratch_packed_b_range(
+                    0,
+                    current_rows,
+                    args.m_block,
+                    args.hidden,
+                    args.ffn_hidden,
+                    scratch.w1_gate,
+                    args.ffn_hidden,
+                    args.w2_packed,
+                    output_tile,
+                    args.hidden,
+                    scratch_by_thread[tid]);
+                local.w2_ms += elapsed_ms(w2_begin, Clock::now());
+            }
+            worker_timings[static_cast<std::size_t>(tid)] = local;
+        });
+
+        for (const FfnWorkerTimings& local : worker_timings) {
+            timings.w1_ms = std::max(timings.w1_ms, local.w1_ms);
+            timings.w3_ms = std::max(timings.w3_ms, local.w3_ms);
+            timings.gate_ms = std::max(timings.gate_ms, local.gate_ms);
+            timings.w2_ms = std::max(timings.w2_ms, local.w2_ms);
+        }
+        timings.total_ms = elapsed_ms(total_begin, Clock::now());
+        return timings;
+    }
 
     const auto w1_begin = Clock::now();
     team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
@@ -1263,6 +1488,9 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.m_block,
             StaticConfig::kHidden,
             StaticConfig::kFfnHidden,
+            args.ffn_tiled,
+            args.ffn_tile_rows,
+            args.ffn_tile_scratch_by_thread,
         },
         team,
         gemm_scratch_by_thread);
@@ -1312,6 +1540,9 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
             args.windows,
             args.m_block,
             args.measure_projection_pack_only,
+            args.ffn_tiled,
+            args.ffn_tile_rows,
+            args.ffn_tile_scratch_by_thread,
         });
     validate_scratch_table(team, gemm_scratch_by_thread);
     validate_attention_pipeline_scratch_table(team, attention_scratch_by_thread);
@@ -1350,6 +1581,9 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
                 args.windows,
                 args.m_block,
                 args.measure_projection_pack_only,
+                args.ffn_tiled,
+                args.ffn_tile_rows,
+                args.ffn_tile_scratch_by_thread,
             },
             team,
             gemm_scratch_by_thread,
@@ -1364,6 +1598,250 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
     }
     timings.total_ms = elapsed_ms(total_begin, Clock::now());
     return timings;
+}
+
+DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
+    DecoderOneStepSmeRuntime& runtime,
+    ConstF32NchwView dida_input,
+    ForcingState& forcing,
+    Timestamp timestamp,
+    F32NchwView dida_output,
+    const RunOptions& options) {
+    validate_dida_input(dida_input);
+    validate_forcing_state(forcing);
+    validate_dida_output(dida_output);
+    validate_decoder_one_step_runtime(runtime);
+    if (options.postprocess != "scalar") {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime currently supports scalar postprocess only");
+    }
+    if (options.m_block != runtime.m_block) {
+        throw std::invalid_argument("RunOptions::m_block must match DecoderOneStepSmeRuntime::m_block");
+    }
+
+    const DecoderOneStepSmeWeights& weights = *runtime.weights;
+    DecoderOneStepSmeWorkspace& workspace = runtime.workspace;
+    ThreadTeam& team = *runtime.team;
+
+    DecoderOneStepSmeTimings timings;
+    const auto total_begin = Clock::now();
+
+    auto report_progress = [&](const char* stage, double stage_ms) {
+        if (runtime.decoder_progress_callback != nullptr) {
+            runtime.decoder_progress_callback(stage, stage_ms, runtime.progress_user);
+        }
+    };
+
+    report_progress("timestep_begin", -1.0);
+    timings.timestep_embed_ms = generate_timestep_embed(
+        timestamp,
+        weights.timestep,
+        workspace.timestep,
+        workspace.embed,
+        team);
+    report_progress("timestep_done", timings.timestep_embed_ms);
+
+    report_progress("block_adaln_begin", -1.0);
+    timings.block_adaln_modulation_ms = generate_block_adaln_modulations_bf16(
+        BlockAdalnModulationArgs{
+            workspace.embed,
+            weights.block_adaln_weights,
+            weights.block_adaln_biases,
+            weights.block_adaln_modulations,
+            weights.block_count,
+            workspace.block_adaln_silu,
+        },
+        team);
+    report_progress("block_adaln_done", timings.block_adaln_modulation_ms);
+
+    report_progress("patch_embed_begin", -1.0);
+    timings.patch = run_patch_embed_from_dida_direct(
+        PatchEmbedSmeArgs{
+            dida_input,
+            &forcing,
+            weights.model_buffers,
+            weights.patch_im2col_shape,
+            weights.patch_weight_packed,
+            weights.patch_bias,
+            weights.patch_norm_weight,
+            workspace.patch_im2col,
+            workspace.patch_gemm,
+            workspace.patch_middle,
+            workspace.h0,
+            runtime.m_block,
+            StaticConfig::kHidden,
+        },
+        team,
+        workspace.gemm_scratch_by_thread);
+    report_progress("patch_embed_done", timings.patch.total_ms());
+
+    report_progress("const_embed_begin", -1.0);
+    timings.const_embed = run_conv_embed_from_nchw(
+        ConvEmbedSmeArgs{
+            weights.const_input,
+            weights.const_im2col_shape,
+            weights.const_weight_packed,
+            weights.const_bias,
+            weights.const_norm_weight,
+            workspace.const_im2col,
+            workspace.const_gemm,
+            workspace.const_middle,
+            workspace.const_embed,
+            runtime.m_block,
+            StaticConfig::kHidden,
+        },
+        team,
+        workspace.gemm_scratch_by_thread);
+    report_progress("const_embed_done", timings.const_embed.total_ms());
+
+    report_progress("h0_plus_const_begin", -1.0);
+    timings.h0_plus_const_ms = add_hidden_bf16(
+        workspace.h0,
+        workspace.const_embed,
+        workspace.h_start,
+        team);
+    report_progress("h0_plus_const_done", timings.h0_plus_const_ms);
+
+    report_progress("token_to_window_begin", -1.0);
+    timings.token_to_window_ms = hidden_token_major_to_window_major_bf16(
+        workspace.h_start,
+        workspace.block_hidden,
+        team);
+    report_progress("token_to_window_done", timings.token_to_window_ms);
+
+    report_progress("block_chain_begin", -1.0);
+    timings.block_chain = run_swin_block_chain_window_major(
+        SwinBlockChainSmeArgs{
+            workspace.block_hidden,
+            weights.blocks,
+            weights.block_count,
+            weights.cos_values,
+            weights.sin_values,
+            weights.shifted_last_row_mask,
+            workspace.block,
+            workspace.block_timings,
+            StaticConfig::kTokens,
+            StaticConfig::kWindows,
+            runtime.m_block,
+            runtime.measure_projection_pack_only,
+            runtime.progress_callback,
+            runtime.progress_user,
+            runtime.use_tiled_ffn,
+            runtime.ffn_tile_rows,
+            workspace.ffn_tile_scratch_by_thread,
+        },
+        team,
+        workspace.gemm_scratch_by_thread,
+        workspace.attention_scratch_by_thread);
+    report_progress("block_chain_done", timings.block_chain.total_ms);
+
+    report_progress("window_to_token_begin", -1.0);
+    timings.window_to_token_ms = hidden_window_major_to_token_major_bf16(
+        workspace.block_hidden,
+        workspace.final_block_token_major,
+        team);
+    report_progress("window_to_token_done", timings.window_to_token_ms);
+
+    report_progress("final_adaln_begin", -1.0);
+    timings.final_adaln = run_final_adaln_residual_bf16(
+        FinalAdalnResidualArgs{
+            workspace.embed,
+            workspace.final_block_token_major,
+            workspace.h0,
+            weights.final_adaln_weight,
+            weights.final_adaln_bias,
+            workspace.final_h,
+            workspace.final_modulation,
+            workspace.final_silu,
+        },
+        team);
+    report_progress("final_adaln_done", timings.final_adaln.total_ms);
+
+    report_progress("upper_deconv_begin", -1.0);
+    timings.upper_deconv = run_deconv_subset_to_dida(
+        DeconvDidaSmeArgs{
+            workspace.final_h,
+            weights.upper_deconv_weight_packed,
+            weights.upper_deconv_bias,
+            workspace.upper_deconv_gemm,
+            dida_output.data,
+            weights.upper_selected_local_channels,
+            weights.upper_dida_channels,
+            weights.upper_selected_count,
+            weights.upper_fuxi_channel_offset,
+            weights.model_buffers.mean85,
+            weights.model_buffers.std85,
+            runtime.m_block,
+            StaticConfig::kHidden,
+        },
+        team,
+        workspace.gemm_scratch_by_thread);
+    report_progress("upper_deconv_done", timings.upper_deconv.total_ms());
+
+    report_progress("lower_deconv_begin", -1.0);
+    timings.lower_deconv = run_deconv_subset_to_dida(
+        DeconvDidaSmeArgs{
+            workspace.final_h,
+            weights.lower_deconv_weight_packed,
+            weights.lower_deconv_bias,
+            workspace.lower_deconv_gemm,
+            dida_output.data,
+            weights.lower_selected_local_channels,
+            weights.lower_dida_channels,
+            weights.lower_selected_count,
+            weights.lower_fuxi_channel_offset,
+            weights.model_buffers.mean85,
+            weights.model_buffers.std85,
+            runtime.m_block,
+            StaticConfig::kHidden,
+        },
+        team,
+        workspace.gemm_scratch_by_thread);
+    report_progress("lower_deconv_done", timings.lower_deconv.total_ms());
+
+    timings.total_ms = elapsed_ms(total_begin, Clock::now());
+    report_progress("decoder_done", timings.total_ms);
+    runtime.last_timings = timings;
+    return timings;
+}
+
+RunSummary decoder_one_step_sme_executor(
+    void* runtime_ptr,
+    const RunOptions& options,
+    ConstF32NchwView dida_input,
+    ForcingState& forcing,
+    Timestamp timestamp,
+    F32NchwView dida_output) {
+    if (runtime_ptr == nullptr) {
+        throw std::invalid_argument("decoder one-step SME executor received null runtime");
+    }
+    DecoderOneStepSmeRuntime& runtime =
+        *static_cast<DecoderOneStepSmeRuntime*>(runtime_ptr);
+    if (options.update_forcing_after_run && !runtime.can_update_forcing) {
+        throw std::logic_error(
+            "DIDA-direct one-step runtime cannot update forcing from DIDA70 output yet. "
+            "Disable RunOptions::update_forcing_after_run for single-step bench, or use a "
+            "future Fuxi85-output runtime for multi-step rollout.");
+    }
+
+    const DecoderOneStepSmeTimings timings = run_decoder_one_step_dida_direct(
+        runtime,
+        dida_input,
+        forcing,
+        timestamp,
+        dida_output,
+        options);
+
+    RunSummary summary;
+    summary.executed_model = true;
+    summary.forcing_updated = false;
+    summary.wall_ms = timings.total_ms;
+    return summary;
+}
+
+void bind_decoder_one_step_sme_runtime(
+    FuxiNovaModel& model,
+    DecoderOneStepSmeRuntime& runtime) {
+    model.bind_runtime(&runtime, decoder_one_step_sme_executor);
 }
 
 }  // namespace fuxi_nova::model::sme

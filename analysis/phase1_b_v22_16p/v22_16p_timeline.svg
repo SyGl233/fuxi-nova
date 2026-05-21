@@ -1,0 +1,1025 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520">
+<style>text{font-family:Menlo,Consolas,monospace;font-size:12px}.small{font-size:10px}.title{font-size:16px;font-weight:bold}</style>
+<text x="20" y="24" class="title">v22-16p block completion timeline (x=elapsed, y=rank)</text>
+<line x1="70.0" y1="40" x2="70.0" y2="465" stroke="#eee"/>
+<text x="70.0" y="500" text-anchor="middle" class="small">0s</text>
+<line x1="121.7" y1="40" x2="121.7" y2="465" stroke="#eee"/>
+<text x="121.7" y="500" text-anchor="middle" class="small">10s</text>
+<line x1="173.4" y1="40" x2="173.4" y2="465" stroke="#eee"/>
+<text x="173.4" y="500" text-anchor="middle" class="small">20s</text>
+<line x1="225.1" y1="40" x2="225.1" y2="465" stroke="#eee"/>
+<text x="225.1" y="500" text-anchor="middle" class="small">30s</text>
+<line x1="276.8" y1="40" x2="276.8" y2="465" stroke="#eee"/>
+<text x="276.8" y="500" text-anchor="middle" class="small">40s</text>
+<line x1="328.5" y1="40" x2="328.5" y2="465" stroke="#eee"/>
+<text x="328.5" y="500" text-anchor="middle" class="small">50s</text>
+<line x1="380.2" y1="40" x2="380.2" y2="465" stroke="#eee"/>
+<text x="380.2" y="500" text-anchor="middle" class="small">60s</text>
+<line x1="431.9" y1="40" x2="431.9" y2="465" stroke="#eee"/>
+<text x="431.9" y="500" text-anchor="middle" class="small">70s</text>
+<line x1="483.6" y1="40" x2="483.6" y2="465" stroke="#eee"/>
+<text x="483.6" y="500" text-anchor="middle" class="small">80s</text>
+<line x1="535.4" y1="40" x2="535.4" y2="465" stroke="#eee"/>
+<text x="535.4" y="500" text-anchor="middle" class="small">90s</text>
+<line x1="587.1" y1="40" x2="587.1" y2="465" stroke="#eee"/>
+<text x="587.1" y="500" text-anchor="middle" class="small">100s</text>
+<line x1="638.8" y1="40" x2="638.8" y2="465" stroke="#eee"/>
+<text x="638.8" y="500" text-anchor="middle" class="small">110s</text>
+<line x1="690.5" y1="40" x2="690.5" y2="465" stroke="#eee"/>
+<text x="690.5" y="500" text-anchor="middle" class="small">120s</text>
+<line x1="742.2" y1="40" x2="742.2" y2="465" stroke="#eee"/>
+<text x="742.2" y="500" text-anchor="middle" class="small">130s</text>
+<line x1="793.9" y1="40" x2="793.9" y2="465" stroke="#eee"/>
+<text x="793.9" y="500" text-anchor="middle" class="small">140s</text>
+<line x1="845.6" y1="40" x2="845.6" y2="465" stroke="#eee"/>
+<text x="845.6" y="500" text-anchor="middle" class="small">150s</text>
+<line x1="897.3" y1="40" x2="897.3" y2="465" stroke="#eee"/>
+<text x="897.3" y="500" text-anchor="middle" class="small">160s</text>
+<line x1="949.0" y1="40" x2="949.0" y2="465" stroke="#eee"/>
+<text x="949.0" y="500" text-anchor="middle" class="small">170s</text>
+<line x1="1000.7" y1="40" x2="1000.7" y2="465" stroke="#eee"/>
+<text x="1000.7" y="500" text-anchor="middle" class="small">180s</text>
+<line x1="1052.4" y1="40" x2="1052.4" y2="465" stroke="#eee"/>
+<text x="1052.4" y="500" text-anchor="middle" class="small">190s</text>
+<line x1="1104.1" y1="40" x2="1104.1" y2="465" stroke="#eee"/>
+<text x="1104.1" y="500" text-anchor="middle" class="small">200s</text>
+<line x1="1155.8" y1="40" x2="1155.8" y2="465" stroke="#eee"/>
+<text x="1155.8" y="500" text-anchor="middle" class="small">210s</text>
+<line x1="1207.5" y1="40" x2="1207.5" y2="465" stroke="#eee"/>
+<text x="1207.5" y="500" text-anchor="middle" class="small">220s</text>
+<line x1="70" y1="40.0" x2="1170" y2="40.0" stroke="#f2f2f2"/>
+<text x="12" y="44.0" class="small">rank 00</text>
+<line x1="70" y1="68.3" x2="1170" y2="68.3" stroke="#f2f2f2"/>
+<text x="12" y="72.3" class="small">rank 01</text>
+<line x1="70" y1="96.7" x2="1170" y2="96.7" stroke="#f2f2f2"/>
+<text x="12" y="100.7" class="small">rank 02</text>
+<line x1="70" y1="125.0" x2="1170" y2="125.0" stroke="#f2f2f2"/>
+<text x="12" y="129.0" class="small">rank 03</text>
+<line x1="70" y1="153.3" x2="1170" y2="153.3" stroke="#f2f2f2"/>
+<text x="12" y="157.3" class="small">rank 04</text>
+<line x1="70" y1="181.7" x2="1170" y2="181.7" stroke="#f2f2f2"/>
+<text x="12" y="185.7" class="small">rank 05</text>
+<line x1="70" y1="210.0" x2="1170" y2="210.0" stroke="#f2f2f2"/>
+<text x="12" y="214.0" class="small">rank 06</text>
+<line x1="70" y1="238.3" x2="1170" y2="238.3" stroke="#f2f2f2"/>
+<text x="12" y="242.3" class="small">rank 07</text>
+<line x1="70" y1="266.7" x2="1170" y2="266.7" stroke="#f2f2f2"/>
+<text x="12" y="270.7" class="small">rank 08</text>
+<line x1="70" y1="295.0" x2="1170" y2="295.0" stroke="#f2f2f2"/>
+<text x="12" y="299.0" class="small">rank 09</text>
+<line x1="70" y1="323.3" x2="1170" y2="323.3" stroke="#f2f2f2"/>
+<text x="12" y="327.3" class="small">rank 10</text>
+<line x1="70" y1="351.7" x2="1170" y2="351.7" stroke="#f2f2f2"/>
+<text x="12" y="355.7" class="small">rank 11</text>
+<line x1="70" y1="380.0" x2="1170" y2="380.0" stroke="#f2f2f2"/>
+<text x="12" y="384.0" class="small">rank 12</text>
+<line x1="70" y1="408.3" x2="1170" y2="408.3" stroke="#f2f2f2"/>
+<text x="12" y="412.3" class="small">rank 13</text>
+<line x1="70" y1="436.7" x2="1170" y2="436.7" stroke="#f2f2f2"/>
+<text x="12" y="440.7" class="small">rank 14</text>
+<line x1="70" y1="465.0" x2="1170" y2="465.0" stroke="#f2f2f2"/>
+<text x="12" y="469.0" class="small">rank 15</text>
+<circle cx="139.5" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 0 elapsed=13.4s block=2.4s</title></circle>
+<line x1="139.5" y1="40.0" x2="151.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="151.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 1 elapsed=15.8s block=2.3s</title></circle>
+<line x1="151.6" y1="40.0" x2="163.0" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="163.0" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 2 elapsed=18.0s block=2.2s</title></circle>
+<line x1="163.0" y1="40.0" x2="177.3" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="177.3" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 3 elapsed=20.8s block=2.8s</title></circle>
+<line x1="177.3" y1="40.0" x2="191.2" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="191.2" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 4 elapsed=23.4s block=2.7s</title></circle>
+<line x1="191.2" y1="40.0" x2="204.0" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="204.0" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 5 elapsed=25.9s block=2.5s</title></circle>
+<line x1="204.0" y1="40.0" x2="217.8" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="217.8" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 6 elapsed=28.6s block=2.7s</title></circle>
+<line x1="217.8" y1="40.0" x2="231.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="231.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 7 elapsed=31.3s block=2.7s</title></circle>
+<line x1="231.6" y1="40.0" x2="243.1" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="243.1" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 8 elapsed=33.5s block=2.2s</title></circle>
+<line x1="243.1" y1="40.0" x2="255.3" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="255.3" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 9 elapsed=35.8s block=2.4s</title></circle>
+<line x1="255.3" y1="40.0" x2="267.5" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="267.5" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 10 elapsed=38.2s block=2.4s</title></circle>
+<line x1="267.5" y1="40.0" x2="279.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="279.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 11 elapsed=40.5s block=2.3s</title></circle>
+<line x1="279.6" y1="40.0" x2="295.3" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="295.3" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 12 elapsed=43.6s block=3.0s</title></circle>
+<line x1="295.3" y1="40.0" x2="308.7" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="308.7" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 13 elapsed=46.2s block=2.6s</title></circle>
+<line x1="308.7" y1="40.0" x2="321.1" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.1" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 14 elapsed=48.6s block=2.4s</title></circle>
+<line x1="321.1" y1="40.0" x2="334.2" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="334.2" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 15 elapsed=51.1s block=2.5s</title></circle>
+<line x1="334.2" y1="40.0" x2="345.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="345.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 16 elapsed=53.3s block=2.2s</title></circle>
+<line x1="345.6" y1="40.0" x2="357.5" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="357.5" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 17 elapsed=55.6s block=2.3s</title></circle>
+<line x1="357.5" y1="40.0" x2="369.8" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="369.8" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 18 elapsed=58.0s block=2.4s</title></circle>
+<line x1="369.8" y1="40.0" x2="383.4" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="383.4" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 19 elapsed=60.6s block=2.6s</title></circle>
+<line x1="383.4" y1="40.0" x2="400.8" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="400.8" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 20 elapsed=64.0s block=3.4s</title></circle>
+<line x1="400.8" y1="40.0" x2="413.2" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="413.2" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 21 elapsed=66.4s block=2.4s</title></circle>
+<line x1="413.2" y1="40.0" x2="425.0" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="425.0" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 22 elapsed=68.7s block=2.3s</title></circle>
+<line x1="425.0" y1="40.0" x2="436.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="436.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 23 elapsed=70.9s block=2.2s</title></circle>
+<line x1="436.6" y1="40.0" x2="453.1" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="453.1" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 24 elapsed=74.1s block=3.2s</title></circle>
+<line x1="453.1" y1="40.0" x2="465.6" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="465.6" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 25 elapsed=76.5s block=2.4s</title></circle>
+<line x1="465.6" y1="40.0" x2="476.3" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="476.3" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 26 elapsed=78.6s block=2.1s</title></circle>
+<line x1="476.3" y1="40.0" x2="485.4" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="485.4" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 27 elapsed=80.3s block=1.8s</title></circle>
+<line x1="485.4" y1="40.0" x2="493.1" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="493.1" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 28 elapsed=81.8s block=1.5s</title></circle>
+<line x1="493.1" y1="40.0" x2="501.2" y2="40.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="501.2" cy="40.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 0 block 29 elapsed=83.4s block=1.6s</title></circle>
+<text x="506.2" y="36.0" class="small" fill="#3769a8">30/30</text>
+<circle cx="139.0" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 0 elapsed=13.3s block=2.4s</title></circle>
+<line x1="139.0" y1="68.3" x2="151.3" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="151.3" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 1 elapsed=15.7s block=2.4s</title></circle>
+<line x1="151.3" y1="68.3" x2="163.1" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="163.1" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 2 elapsed=18.0s block=2.3s</title></circle>
+<line x1="163.1" y1="68.3" x2="174.1" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="174.1" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 3 elapsed=20.1s block=2.1s</title></circle>
+<line x1="174.1" y1="68.3" x2="185.7" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="185.7" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 4 elapsed=22.4s block=2.2s</title></circle>
+<line x1="185.7" y1="68.3" x2="197.2" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="197.2" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 5 elapsed=24.6s block=2.2s</title></circle>
+<line x1="197.2" y1="68.3" x2="207.6" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="207.6" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 6 elapsed=26.6s block=2.0s</title></circle>
+<line x1="207.6" y1="68.3" x2="219.2" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="219.2" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 7 elapsed=28.9s block=2.2s</title></circle>
+<line x1="219.2" y1="68.3" x2="231.4" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="231.4" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 8 elapsed=31.2s block=2.4s</title></circle>
+<line x1="231.4" y1="68.3" x2="243.8" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="243.8" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 9 elapsed=33.6s block=2.4s</title></circle>
+<line x1="243.8" y1="68.3" x2="254.7" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="254.7" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 10 elapsed=35.7s block=2.1s</title></circle>
+<line x1="254.7" y1="68.3" x2="266.2" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="266.2" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 11 elapsed=37.9s block=2.2s</title></circle>
+<line x1="266.2" y1="68.3" x2="277.8" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="277.8" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 12 elapsed=40.2s block=2.3s</title></circle>
+<line x1="277.8" y1="68.3" x2="289.9" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="289.9" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 13 elapsed=42.5s block=2.3s</title></circle>
+<line x1="289.9" y1="68.3" x2="300.5" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="300.5" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 14 elapsed=44.6s block=2.0s</title></circle>
+<line x1="300.5" y1="68.3" x2="311.4" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="311.4" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 15 elapsed=46.7s block=2.1s</title></circle>
+<line x1="311.4" y1="68.3" x2="323.0" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="323.0" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 16 elapsed=48.9s block=2.3s</title></circle>
+<line x1="323.0" y1="68.3" x2="334.9" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="334.9" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 17 elapsed=51.2s block=2.3s</title></circle>
+<line x1="334.9" y1="68.3" x2="345.8" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="345.8" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 18 elapsed=53.3s block=2.1s</title></circle>
+<line x1="345.8" y1="68.3" x2="357.8" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="357.8" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 19 elapsed=55.7s block=2.3s</title></circle>
+<line x1="357.8" y1="68.3" x2="369.9" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="369.9" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 20 elapsed=58.0s block=2.4s</title></circle>
+<line x1="369.9" y1="68.3" x2="381.4" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="381.4" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 21 elapsed=60.2s block=2.2s</title></circle>
+<line x1="381.4" y1="68.3" x2="394.6" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="394.6" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 22 elapsed=62.8s block=2.6s</title></circle>
+<line x1="394.6" y1="68.3" x2="406.1" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="406.1" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 23 elapsed=65.0s block=2.2s</title></circle>
+<line x1="406.1" y1="68.3" x2="418.3" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="418.3" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 24 elapsed=67.4s block=2.4s</title></circle>
+<line x1="418.3" y1="68.3" x2="430.6" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="430.6" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 25 elapsed=69.7s block=2.4s</title></circle>
+<line x1="430.6" y1="68.3" x2="441.4" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="441.4" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 26 elapsed=71.8s block=2.1s</title></circle>
+<line x1="441.4" y1="68.3" x2="452.2" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="452.2" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 27 elapsed=73.9s block=2.1s</title></circle>
+<line x1="452.2" y1="68.3" x2="463.7" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="463.7" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 28 elapsed=76.1s block=2.2s</title></circle>
+<line x1="463.7" y1="68.3" x2="474.6" y2="68.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="474.6" cy="68.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 1 block 29 elapsed=78.2s block=2.1s</title></circle>
+<text x="479.6" y="64.3" class="small" fill="#3769a8">30/30</text>
+<circle cx="138.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 0 elapsed=13.3s block=2.4s</title></circle>
+<line x1="138.9" y1="96.7" x2="150.7" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="150.7" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 1 elapsed=15.6s block=2.3s</title></circle>
+<line x1="150.7" y1="96.7" x2="162.2" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="162.2" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 2 elapsed=17.8s block=2.2s</title></circle>
+<line x1="162.2" y1="96.7" x2="173.3" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="173.3" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 3 elapsed=20.0s block=2.1s</title></circle>
+<line x1="173.3" y1="96.7" x2="184.7" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="184.7" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 4 elapsed=22.2s block=2.2s</title></circle>
+<line x1="184.7" y1="96.7" x2="195.9" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="195.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 5 elapsed=24.3s block=2.2s</title></circle>
+<line x1="195.9" y1="96.7" x2="205.9" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="205.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 6 elapsed=26.3s block=1.9s</title></circle>
+<line x1="205.9" y1="96.7" x2="218.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="218.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 7 elapsed=28.7s block=2.4s</title></circle>
+<line x1="218.5" y1="96.7" x2="230.2" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="230.2" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 8 elapsed=31.0s block=2.3s</title></circle>
+<line x1="230.2" y1="96.7" x2="243.2" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="243.2" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 9 elapsed=33.5s block=2.5s</title></circle>
+<line x1="243.2" y1="96.7" x2="253.0" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="253.0" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 10 elapsed=35.4s block=1.9s</title></circle>
+<line x1="253.0" y1="96.7" x2="264.9" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="264.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 11 elapsed=37.7s block=2.3s</title></circle>
+<line x1="264.9" y1="96.7" x2="277.0" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="277.0" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 12 elapsed=40.0s block=2.4s</title></circle>
+<line x1="277.0" y1="96.7" x2="288.6" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="288.6" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 13 elapsed=42.3s block=2.2s</title></circle>
+<line x1="288.6" y1="96.7" x2="298.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="298.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 14 elapsed=44.2s block=1.9s</title></circle>
+<line x1="298.5" y1="96.7" x2="309.6" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="309.6" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 15 elapsed=46.3s block=2.1s</title></circle>
+<line x1="309.6" y1="96.7" x2="321.4" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.4" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 16 elapsed=48.6s block=2.3s</title></circle>
+<line x1="321.4" y1="96.7" x2="333.8" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="333.8" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 17 elapsed=51.0s block=2.4s</title></circle>
+<line x1="333.8" y1="96.7" x2="344.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="344.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 18 elapsed=53.1s block=2.1s</title></circle>
+<line x1="344.5" y1="96.7" x2="356.3" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="356.3" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 19 elapsed=55.4s block=2.3s</title></circle>
+<line x1="356.3" y1="96.7" x2="368.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="368.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 20 elapsed=57.7s block=2.4s</title></circle>
+<line x1="368.5" y1="96.7" x2="379.6" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="379.6" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 21 elapsed=59.9s block=2.2s</title></circle>
+<line x1="379.6" y1="96.7" x2="389.8" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="389.8" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 22 elapsed=61.8s block=2.0s</title></circle>
+<line x1="389.8" y1="96.7" x2="400.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="400.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 23 elapsed=63.9s block=2.1s</title></circle>
+<line x1="400.5" y1="96.7" x2="412.8" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="412.8" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 24 elapsed=66.3s block=2.4s</title></circle>
+<line x1="412.8" y1="96.7" x2="424.7" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="424.7" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 25 elapsed=68.6s block=2.3s</title></circle>
+<line x1="424.7" y1="96.7" x2="434.9" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="434.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 26 elapsed=70.6s block=2.0s</title></circle>
+<line x1="434.9" y1="96.7" x2="445.9" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="445.9" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 27 elapsed=72.7s block=2.1s</title></circle>
+<line x1="445.9" y1="96.7" x2="457.5" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="457.5" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 28 elapsed=74.9s block=2.2s</title></circle>
+<line x1="457.5" y1="96.7" x2="468.2" y2="96.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="468.2" cy="96.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 2 block 29 elapsed=77.0s block=2.1s</title></circle>
+<text x="473.2" y="92.7" class="small" fill="#3769a8">30/30</text>
+<circle cx="139.1" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 0 elapsed=13.4s block=2.4s</title></circle>
+<line x1="139.1" y1="125.0" x2="150.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="150.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 1 elapsed=15.6s block=2.3s</title></circle>
+<line x1="150.9" y1="125.0" x2="162.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="162.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 2 elapsed=18.0s block=2.3s</title></circle>
+<line x1="162.9" y1="125.0" x2="174.1" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="174.1" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 3 elapsed=20.1s block=2.2s</title></circle>
+<line x1="174.1" y1="125.0" x2="185.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="185.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 4 elapsed=22.4s block=2.3s</title></circle>
+<line x1="185.9" y1="125.0" x2="197.6" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="197.6" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 5 elapsed=24.7s block=2.2s</title></circle>
+<line x1="197.6" y1="125.0" x2="208.0" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="208.0" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 6 elapsed=26.7s block=2.0s</title></circle>
+<line x1="208.0" y1="125.0" x2="219.5" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="219.5" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 7 elapsed=28.9s block=2.2s</title></circle>
+<line x1="219.5" y1="125.0" x2="231.7" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="231.7" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 8 elapsed=31.3s block=2.4s</title></circle>
+<line x1="231.7" y1="125.0" x2="244.0" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="244.0" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 9 elapsed=33.6s block=2.4s</title></circle>
+<line x1="244.0" y1="125.0" x2="254.7" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="254.7" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 10 elapsed=35.7s block=2.1s</title></circle>
+<line x1="254.7" y1="125.0" x2="266.3" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="266.3" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 11 elapsed=38.0s block=2.3s</title></circle>
+<line x1="266.3" y1="125.0" x2="277.7" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="277.7" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 12 elapsed=40.2s block=2.2s</title></circle>
+<line x1="277.7" y1="125.0" x2="289.7" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="289.7" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 13 elapsed=42.5s block=2.3s</title></circle>
+<line x1="289.7" y1="125.0" x2="300.8" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="300.8" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 14 elapsed=44.6s block=2.1s</title></circle>
+<line x1="300.8" y1="125.0" x2="311.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="311.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 15 elapsed=46.8s block=2.1s</title></circle>
+<line x1="311.9" y1="125.0" x2="323.4" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="323.4" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 16 elapsed=49.0s block=2.2s</title></circle>
+<line x1="323.4" y1="125.0" x2="335.4" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="335.4" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 17 elapsed=51.3s block=2.3s</title></circle>
+<line x1="335.4" y1="125.0" x2="346.0" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="346.0" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 18 elapsed=53.4s block=2.0s</title></circle>
+<line x1="346.0" y1="125.0" x2="357.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="357.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 19 elapsed=55.7s block=2.3s</title></circle>
+<line x1="357.9" y1="125.0" x2="370.0" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="370.0" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 20 elapsed=58.0s block=2.3s</title></circle>
+<line x1="370.0" y1="125.0" x2="380.9" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="380.9" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 21 elapsed=60.1s block=2.1s</title></circle>
+<line x1="380.9" y1="125.0" x2="390.5" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="390.5" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 22 elapsed=62.0s block=1.8s</title></circle>
+<line x1="390.5" y1="125.0" x2="401.2" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="401.2" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 23 elapsed=64.1s block=2.1s</title></circle>
+<line x1="401.2" y1="125.0" x2="413.2" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="413.2" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 24 elapsed=66.4s block=2.3s</title></circle>
+<line x1="413.2" y1="125.0" x2="425.2" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="425.2" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 25 elapsed=68.7s block=2.3s</title></circle>
+<line x1="425.2" y1="125.0" x2="435.7" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="435.7" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 26 elapsed=70.7s block=2.0s</title></circle>
+<line x1="435.7" y1="125.0" x2="446.2" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="446.2" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 27 elapsed=72.8s block=2.0s</title></circle>
+<line x1="446.2" y1="125.0" x2="457.8" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="457.8" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 28 elapsed=75.0s block=2.2s</title></circle>
+<line x1="457.8" y1="125.0" x2="468.8" y2="125.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="468.8" cy="125.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 3 block 29 elapsed=77.1s block=2.1s</title></circle>
+<text x="473.8" y="121.0" class="small" fill="#3769a8">30/30</text>
+<circle cx="144.0" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 0 elapsed=14.3s block=3.3s</title></circle>
+<line x1="144.0" y1="153.3" x2="156.8" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="156.8" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 1 elapsed=16.8s block=2.5s</title></circle>
+<line x1="156.8" y1="153.3" x2="184.9" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="184.9" cy="153.3" r="4.1" fill="#c00000" opacity="0.75"><title>rank 4 block 2 elapsed=22.2s block=5.4s</title></circle>
+<line x1="184.9" y1="153.3" x2="196.4" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="196.4" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 3 elapsed=24.4s block=2.2s</title></circle>
+<line x1="196.4" y1="153.3" x2="208.4" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="208.4" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 4 elapsed=26.8s block=2.3s</title></circle>
+<line x1="208.4" y1="153.3" x2="231.5" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="231.5" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 5 elapsed=31.2s block=4.5s</title></circle>
+<line x1="231.5" y1="153.3" x2="257.4" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="257.4" cy="153.3" r="4.0" fill="#c00000" opacity="0.75"><title>rank 4 block 6 elapsed=36.2s block=5.0s</title></circle>
+<line x1="257.4" y1="153.3" x2="287.1" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="287.1" cy="153.3" r="4.1" fill="#c00000" opacity="0.75"><title>rank 4 block 7 elapsed=42.0s block=5.7s</title></circle>
+<line x1="287.1" y1="153.3" x2="300.6" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="300.6" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 8 elapsed=44.6s block=2.6s</title></circle>
+<line x1="300.6" y1="153.3" x2="312.2" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="312.2" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 9 elapsed=46.8s block=2.2s</title></circle>
+<line x1="312.2" y1="153.3" x2="334.3" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="334.3" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 10 elapsed=51.1s block=4.3s</title></circle>
+<line x1="334.3" y1="153.3" x2="345.6" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="345.6" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 11 elapsed=53.3s block=2.2s</title></circle>
+<line x1="345.6" y1="153.3" x2="358.1" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="358.1" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 12 elapsed=55.7s block=2.4s</title></circle>
+<line x1="358.1" y1="153.3" x2="381.0" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="381.0" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 13 elapsed=60.1s block=4.4s</title></circle>
+<line x1="381.0" y1="153.3" x2="393.2" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="393.2" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 14 elapsed=62.5s block=2.4s</title></circle>
+<line x1="393.2" y1="153.3" x2="411.5" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="411.5" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 15 elapsed=66.1s block=3.5s</title></circle>
+<line x1="411.5" y1="153.3" x2="424.1" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="424.1" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 16 elapsed=68.5s block=2.4s</title></circle>
+<line x1="424.1" y1="153.3" x2="436.0" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="436.0" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 17 elapsed=70.8s block=2.3s</title></circle>
+<line x1="436.0" y1="153.3" x2="447.7" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="447.7" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 18 elapsed=73.0s block=2.3s</title></circle>
+<line x1="447.7" y1="153.3" x2="468.5" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="468.5" cy="153.3" r="3.0" fill="#c00000" opacity="0.75"><title>rank 4 block 19 elapsed=77.1s block=4.0s</title></circle>
+<line x1="468.5" y1="153.3" x2="1170.0" y2="153.3" stroke="#c00000" stroke-width="1" opacity="0.25"/>
+<circle cx="1170.0" cy="153.3" r="10.0" fill="#d62728" opacity="0.75"><title>rank 4 block 20 elapsed=212.7s block=135.7s</title></circle>
+<text x="1175.0" y="149.3" class="small" fill="#c00000">21/30</text>
+<circle cx="138.5" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 0 elapsed=13.2s block=2.2s</title></circle>
+<line x1="138.5" y1="181.7" x2="152.2" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="152.2" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 1 elapsed=15.9s block=2.7s</title></circle>
+<line x1="152.2" y1="181.7" x2="168.9" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="168.9" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 2 elapsed=19.1s block=3.2s</title></circle>
+<line x1="168.9" y1="181.7" x2="183.6" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="183.6" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 3 elapsed=22.0s block=2.8s</title></circle>
+<line x1="183.6" y1="181.7" x2="195.9" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="195.9" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 4 elapsed=24.4s block=2.4s</title></circle>
+<line x1="195.9" y1="181.7" x2="207.8" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="207.8" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 5 elapsed=26.7s block=2.3s</title></circle>
+<line x1="207.8" y1="181.7" x2="219.6" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="219.6" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 6 elapsed=28.9s block=2.3s</title></circle>
+<line x1="219.6" y1="181.7" x2="230.7" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="230.7" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 7 elapsed=31.1s block=2.2s</title></circle>
+<line x1="230.7" y1="181.7" x2="242.8" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="242.8" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 8 elapsed=33.4s block=2.3s</title></circle>
+<line x1="242.8" y1="181.7" x2="253.6" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="253.6" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 9 elapsed=35.5s block=2.1s</title></circle>
+<line x1="253.6" y1="181.7" x2="265.8" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="265.8" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 10 elapsed=37.9s block=2.4s</title></circle>
+<line x1="265.8" y1="181.7" x2="276.5" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="276.5" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 11 elapsed=39.9s block=2.1s</title></circle>
+<line x1="276.5" y1="181.7" x2="289.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="289.0" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 12 elapsed=42.4s block=2.4s</title></circle>
+<line x1="289.0" y1="181.7" x2="299.2" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="299.2" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 13 elapsed=44.3s block=2.0s</title></circle>
+<line x1="299.2" y1="181.7" x2="311.6" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="311.6" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 14 elapsed=46.7s block=2.4s</title></circle>
+<line x1="311.6" y1="181.7" x2="322.4" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="322.4" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 15 elapsed=48.8s block=2.1s</title></circle>
+<line x1="322.4" y1="181.7" x2="333.1" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="333.1" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 16 elapsed=50.9s block=2.1s</title></circle>
+<line x1="333.1" y1="181.7" x2="345.4" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="345.4" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 17 elapsed=53.3s block=2.4s</title></circle>
+<line x1="345.4" y1="181.7" x2="358.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="358.0" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 18 elapsed=55.7s block=2.4s</title></circle>
+<line x1="358.0" y1="181.7" x2="369.2" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="369.2" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 19 elapsed=57.9s block=2.2s</title></circle>
+<line x1="369.2" y1="181.7" x2="381.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="381.0" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 20 elapsed=60.1s block=2.3s</title></circle>
+<line x1="381.0" y1="181.7" x2="391.7" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="391.7" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 21 elapsed=62.2s block=2.1s</title></circle>
+<line x1="391.7" y1="181.7" x2="410.5" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="410.5" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 22 elapsed=65.9s block=3.6s</title></circle>
+<line x1="410.5" y1="181.7" x2="423.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="423.0" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 23 elapsed=68.3s block=2.4s</title></circle>
+<line x1="423.0" y1="181.7" x2="435.2" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="435.2" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 24 elapsed=70.6s block=2.3s</title></circle>
+<line x1="435.2" y1="181.7" x2="447.2" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="447.2" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 25 elapsed=72.9s block=2.3s</title></circle>
+<line x1="447.2" y1="181.7" x2="458.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="458.0" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 26 elapsed=75.0s block=2.1s</title></circle>
+<line x1="458.0" y1="181.7" x2="477.1" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="477.1" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 27 elapsed=78.7s block=3.7s</title></circle>
+<line x1="477.1" y1="181.7" x2="628.0" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="628.0" cy="181.7" r="8.8" fill="#d62728" opacity="0.75"><title>rank 5 block 28 elapsed=107.9s block=29.2s</title></circle>
+<line x1="628.0" y1="181.7" x2="649.7" y2="181.7" stroke="#b36b00" stroke-width="1" opacity="0.25"/>
+<circle cx="649.7" cy="181.7" r="3.0" fill="#b36b00" opacity="0.75"><title>rank 5 block 29 elapsed=112.1s block=4.2s</title></circle>
+<text x="654.7" y="177.7" class="small" fill="#b36b00">30/30</text>
+<circle cx="138.5" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 0 elapsed=13.3s block=2.3s</title></circle>
+<line x1="138.5" y1="210.0" x2="149.4" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="149.4" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 1 elapsed=15.4s block=2.1s</title></circle>
+<line x1="149.4" y1="210.0" x2="160.4" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="160.4" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 2 elapsed=17.5s block=2.1s</title></circle>
+<line x1="160.4" y1="210.0" x2="171.7" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="171.7" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 3 elapsed=19.7s block=2.2s</title></circle>
+<line x1="171.7" y1="210.0" x2="181.3" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="181.3" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 4 elapsed=21.5s block=1.8s</title></circle>
+<line x1="181.3" y1="210.0" x2="194.5" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="194.5" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 5 elapsed=24.1s block=2.5s</title></circle>
+<line x1="194.5" y1="210.0" x2="205.7" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="205.7" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 6 elapsed=26.2s block=2.2s</title></circle>
+<line x1="205.7" y1="210.0" x2="219.5" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="219.5" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 7 elapsed=28.9s block=2.7s</title></circle>
+<line x1="219.5" y1="210.0" x2="230.3" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="230.3" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 8 elapsed=31.0s block=2.1s</title></circle>
+<line x1="230.3" y1="210.0" x2="242.5" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="242.5" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 9 elapsed=33.4s block=2.4s</title></circle>
+<line x1="242.5" y1="210.0" x2="253.1" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="253.1" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 10 elapsed=35.4s block=2.0s</title></circle>
+<line x1="253.1" y1="210.0" x2="265.6" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="265.6" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 11 elapsed=37.8s block=2.4s</title></circle>
+<line x1="265.6" y1="210.0" x2="276.1" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="276.1" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 12 elapsed=39.9s block=2.0s</title></circle>
+<line x1="276.1" y1="210.0" x2="285.8" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="285.8" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 13 elapsed=41.7s block=1.9s</title></circle>
+<line x1="285.8" y1="210.0" x2="299.1" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="299.1" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 14 elapsed=44.3s block=2.6s</title></circle>
+<line x1="299.1" y1="210.0" x2="311.0" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="311.0" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 15 elapsed=46.6s block=2.3s</title></circle>
+<line x1="311.0" y1="210.0" x2="321.9" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.9" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 16 elapsed=48.7s block=2.1s</title></circle>
+<line x1="321.9" y1="210.0" x2="331.9" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="331.9" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 17 elapsed=50.6s block=1.9s</title></circle>
+<line x1="331.9" y1="210.0" x2="343.6" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="343.6" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 18 elapsed=52.9s block=2.3s</title></circle>
+<line x1="343.6" y1="210.0" x2="357.0" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="357.0" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 19 elapsed=55.5s block=2.6s</title></circle>
+<line x1="357.0" y1="210.0" x2="368.6" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="368.6" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 20 elapsed=57.8s block=2.2s</title></circle>
+<line x1="368.6" y1="210.0" x2="378.9" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="378.9" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 21 elapsed=59.7s block=2.0s</title></circle>
+<line x1="378.9" y1="210.0" x2="392.2" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="392.2" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 22 elapsed=62.3s block=2.6s</title></circle>
+<line x1="392.2" y1="210.0" x2="402.1" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="402.1" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 23 elapsed=64.2s block=1.9s</title></circle>
+<line x1="402.1" y1="210.0" x2="411.5" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="411.5" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 24 elapsed=66.0s block=1.8s</title></circle>
+<line x1="411.5" y1="210.0" x2="421.1" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="421.1" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 25 elapsed=67.9s block=1.9s</title></circle>
+<line x1="421.1" y1="210.0" x2="434.4" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="434.4" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 26 elapsed=70.5s block=2.6s</title></circle>
+<line x1="434.4" y1="210.0" x2="447.6" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="447.6" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 27 elapsed=73.0s block=2.5s</title></circle>
+<line x1="447.6" y1="210.0" x2="457.8" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="457.8" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 28 elapsed=75.0s block=2.0s</title></circle>
+<line x1="457.8" y1="210.0" x2="467.3" y2="210.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="467.3" cy="210.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 6 block 29 elapsed=76.8s block=1.8s</title></circle>
+<text x="472.3" y="206.0" class="small" fill="#3769a8">30/30</text>
+<circle cx="138.4" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 0 elapsed=13.2s block=2.2s</title></circle>
+<line x1="138.4" y1="238.3" x2="149.4" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="149.4" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 1 elapsed=15.4s block=2.1s</title></circle>
+<line x1="149.4" y1="238.3" x2="159.3" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="159.3" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 2 elapsed=17.3s block=1.9s</title></circle>
+<line x1="159.3" y1="238.3" x2="169.2" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="169.2" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 3 elapsed=19.2s block=1.9s</title></circle>
+<line x1="169.2" y1="238.3" x2="178.9" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="178.9" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 4 elapsed=21.1s block=1.9s</title></circle>
+<line x1="178.9" y1="238.3" x2="192.5" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="192.5" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 5 elapsed=23.7s block=2.6s</title></circle>
+<line x1="192.5" y1="238.3" x2="205.1" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="205.1" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 6 elapsed=26.1s block=2.4s</title></circle>
+<line x1="205.1" y1="238.3" x2="219.2" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="219.2" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 7 elapsed=28.9s block=2.7s</title></circle>
+<line x1="219.2" y1="238.3" x2="231.0" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="231.0" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 8 elapsed=31.1s block=2.3s</title></circle>
+<line x1="231.0" y1="238.3" x2="241.9" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="241.9" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 9 elapsed=33.3s block=2.1s</title></circle>
+<line x1="241.9" y1="238.3" x2="252.7" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="252.7" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 10 elapsed=35.3s block=2.1s</title></circle>
+<line x1="252.7" y1="238.3" x2="264.8" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="264.8" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 11 elapsed=37.7s block=2.4s</title></circle>
+<line x1="264.8" y1="238.3" x2="276.1" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="276.1" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 12 elapsed=39.9s block=2.2s</title></circle>
+<line x1="276.1" y1="238.3" x2="285.6" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="285.6" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 13 elapsed=41.7s block=1.8s</title></circle>
+<line x1="285.6" y1="238.3" x2="297.5" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="297.5" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 14 elapsed=44.0s block=2.3s</title></circle>
+<line x1="297.5" y1="238.3" x2="308.8" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="308.8" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 15 elapsed=46.2s block=2.2s</title></circle>
+<line x1="308.8" y1="238.3" x2="321.5" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.5" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 16 elapsed=48.6s block=2.5s</title></circle>
+<line x1="321.5" y1="238.3" x2="332.5" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="332.5" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 17 elapsed=50.8s block=2.1s</title></circle>
+<line x1="332.5" y1="238.3" x2="342.5" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="342.5" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 18 elapsed=52.7s block=1.9s</title></circle>
+<line x1="342.5" y1="238.3" x2="356.7" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="356.7" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 19 elapsed=55.4s block=2.7s</title></circle>
+<line x1="356.7" y1="238.3" x2="369.8" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="369.8" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 20 elapsed=58.0s block=2.5s</title></circle>
+<line x1="369.8" y1="238.3" x2="379.6" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="379.6" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 21 elapsed=59.9s block=1.9s</title></circle>
+<line x1="379.6" y1="238.3" x2="390.9" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="390.9" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 22 elapsed=62.1s block=2.2s</title></circle>
+<line x1="390.9" y1="238.3" x2="402.1" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="402.1" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 23 elapsed=64.2s block=2.2s</title></circle>
+<line x1="402.1" y1="238.3" x2="416.6" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="416.6" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 24 elapsed=67.0s block=2.8s</title></circle>
+<line x1="416.6" y1="238.3" x2="430.9" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="430.9" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 25 elapsed=69.8s block=2.8s</title></circle>
+<line x1="430.9" y1="238.3" x2="446.8" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="446.8" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 26 elapsed=72.9s block=3.1s</title></circle>
+<line x1="446.8" y1="238.3" x2="457.9" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="457.9" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 27 elapsed=75.0s block=2.1s</title></circle>
+<line x1="457.9" y1="238.3" x2="468.2" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="468.2" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 28 elapsed=77.0s block=2.0s</title></circle>
+<line x1="468.2" y1="238.3" x2="476.8" y2="238.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="476.8" cy="238.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 7 block 29 elapsed=78.7s block=1.7s</title></circle>
+<text x="481.8" y="234.3" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.6" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 0 elapsed=13.7s block=2.5s</title></circle>
+<line x1="140.6" y1="266.7" x2="152.3" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="152.3" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 1 elapsed=15.9s block=2.3s</title></circle>
+<line x1="152.3" y1="266.7" x2="165.1" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="165.1" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 2 elapsed=18.4s block=2.5s</title></circle>
+<line x1="165.1" y1="266.7" x2="178.3" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="178.3" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 3 elapsed=20.9s block=2.6s</title></circle>
+<line x1="178.3" y1="266.7" x2="190.8" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.8" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 4 elapsed=23.4s block=2.4s</title></circle>
+<line x1="190.8" y1="266.7" x2="203.5" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="203.5" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 5 elapsed=25.8s block=2.5s</title></circle>
+<line x1="203.5" y1="266.7" x2="215.7" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="215.7" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 6 elapsed=28.2s block=2.4s</title></circle>
+<line x1="215.7" y1="266.7" x2="227.3" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="227.3" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 7 elapsed=30.4s block=2.2s</title></circle>
+<line x1="227.3" y1="266.7" x2="239.2" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="239.2" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 8 elapsed=32.7s block=2.3s</title></circle>
+<line x1="239.2" y1="266.7" x2="251.6" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="251.6" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 9 elapsed=35.1s block=2.4s</title></circle>
+<line x1="251.6" y1="266.7" x2="264.6" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="264.6" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 10 elapsed=37.6s block=2.5s</title></circle>
+<line x1="264.6" y1="266.7" x2="275.4" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="275.4" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 11 elapsed=39.7s block=2.1s</title></circle>
+<line x1="275.4" y1="266.7" x2="288.7" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="288.7" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 12 elapsed=42.3s block=2.6s</title></circle>
+<line x1="288.7" y1="266.7" x2="301.6" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="301.6" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 13 elapsed=44.8s block=2.5s</title></circle>
+<line x1="301.6" y1="266.7" x2="314.3" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="314.3" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 14 elapsed=47.2s block=2.5s</title></circle>
+<line x1="314.3" y1="266.7" x2="325.0" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="325.0" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 15 elapsed=49.3s block=2.1s</title></circle>
+<line x1="325.0" y1="266.7" x2="336.7" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="336.7" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 16 elapsed=51.6s block=2.3s</title></circle>
+<line x1="336.7" y1="266.7" x2="349.4" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="349.4" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 17 elapsed=54.0s block=2.5s</title></circle>
+<line x1="349.4" y1="266.7" x2="362.0" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="362.0" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 18 elapsed=56.5s block=2.4s</title></circle>
+<line x1="362.0" y1="266.7" x2="374.5" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="374.5" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 19 elapsed=58.9s block=2.4s</title></circle>
+<line x1="374.5" y1="266.7" x2="386.5" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="386.5" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 20 elapsed=61.2s block=2.3s</title></circle>
+<line x1="386.5" y1="266.7" x2="398.0" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="398.0" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 21 elapsed=63.4s block=2.2s</title></circle>
+<line x1="398.0" y1="266.7" x2="410.3" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="410.3" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 22 elapsed=65.8s block=2.4s</title></circle>
+<line x1="410.3" y1="266.7" x2="422.0" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="422.0" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 23 elapsed=68.1s block=2.3s</title></circle>
+<line x1="422.0" y1="266.7" x2="434.7" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="434.7" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 24 elapsed=70.5s block=2.5s</title></circle>
+<line x1="434.7" y1="266.7" x2="447.6" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="447.6" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 25 elapsed=73.0s block=2.5s</title></circle>
+<line x1="447.6" y1="266.7" x2="460.8" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="460.8" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 26 elapsed=75.6s block=2.6s</title></circle>
+<line x1="460.8" y1="266.7" x2="472.1" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="472.1" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 27 elapsed=77.8s block=2.2s</title></circle>
+<line x1="472.1" y1="266.7" x2="484.0" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="484.0" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 28 elapsed=80.1s block=2.3s</title></circle>
+<line x1="484.0" y1="266.7" x2="495.8" y2="266.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="495.8" cy="266.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 8 block 29 elapsed=82.3s block=2.3s</title></circle>
+<text x="500.8" y="262.7" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.9" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 0 elapsed=13.7s block=2.6s</title></circle>
+<line x1="140.9" y1="295.0" x2="152.7" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="152.7" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 1 elapsed=16.0s block=2.3s</title></circle>
+<line x1="152.7" y1="295.0" x2="165.1" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="165.1" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 2 elapsed=18.4s block=2.4s</title></circle>
+<line x1="165.1" y1="295.0" x2="177.3" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="177.3" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 3 elapsed=20.8s block=2.4s</title></circle>
+<line x1="177.3" y1="295.0" x2="190.5" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.5" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 4 elapsed=23.3s block=2.5s</title></circle>
+<line x1="190.5" y1="295.0" x2="203.2" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="203.2" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 5 elapsed=25.8s block=2.5s</title></circle>
+<line x1="203.2" y1="295.0" x2="215.5" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="215.5" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 6 elapsed=28.1s block=2.4s</title></circle>
+<line x1="215.5" y1="295.0" x2="227.4" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="227.4" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 7 elapsed=30.4s block=2.3s</title></circle>
+<line x1="227.4" y1="295.0" x2="240.2" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="240.2" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 8 elapsed=32.9s block=2.5s</title></circle>
+<line x1="240.2" y1="295.0" x2="252.8" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="252.8" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 9 elapsed=35.4s block=2.4s</title></circle>
+<line x1="252.8" y1="295.0" x2="265.4" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="265.4" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 10 elapsed=37.8s block=2.4s</title></circle>
+<line x1="265.4" y1="295.0" x2="277.5" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="277.5" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 11 elapsed=40.1s block=2.3s</title></circle>
+<line x1="277.5" y1="295.0" x2="289.9" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="289.9" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 12 elapsed=42.5s block=2.4s</title></circle>
+<line x1="289.9" y1="295.0" x2="302.6" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="302.6" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 13 elapsed=45.0s block=2.4s</title></circle>
+<line x1="302.6" y1="295.0" x2="315.0" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="315.0" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 14 elapsed=47.4s block=2.4s</title></circle>
+<line x1="315.0" y1="295.0" x2="326.4" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="326.4" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 15 elapsed=49.6s block=2.2s</title></circle>
+<line x1="326.4" y1="295.0" x2="339.0" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="339.0" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 16 elapsed=52.0s block=2.4s</title></circle>
+<line x1="339.0" y1="295.0" x2="351.2" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="351.2" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 17 elapsed=54.4s block=2.4s</title></circle>
+<line x1="351.2" y1="295.0" x2="363.8" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="363.8" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 18 elapsed=56.8s block=2.4s</title></circle>
+<line x1="363.8" y1="295.0" x2="377.9" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="377.9" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 19 elapsed=59.5s block=2.7s</title></circle>
+<line x1="377.9" y1="295.0" x2="389.6" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="389.6" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 20 elapsed=61.8s block=2.3s</title></circle>
+<line x1="389.6" y1="295.0" x2="401.6" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="401.6" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 21 elapsed=64.1s block=2.3s</title></circle>
+<line x1="401.6" y1="295.0" x2="414.0" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="414.0" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 22 elapsed=66.5s block=2.4s</title></circle>
+<line x1="414.0" y1="295.0" x2="425.7" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="425.7" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 23 elapsed=68.8s block=2.3s</title></circle>
+<line x1="425.7" y1="295.0" x2="437.3" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="437.3" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 24 elapsed=71.0s block=2.2s</title></circle>
+<line x1="437.3" y1="295.0" x2="449.6" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="449.6" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 25 elapsed=73.4s block=2.4s</title></circle>
+<line x1="449.6" y1="295.0" x2="461.7" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="461.7" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 26 elapsed=75.7s block=2.3s</title></circle>
+<line x1="461.7" y1="295.0" x2="473.4" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="473.4" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 27 elapsed=78.0s block=2.3s</title></circle>
+<line x1="473.4" y1="295.0" x2="485.3" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="485.3" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 28 elapsed=80.3s block=2.3s</title></circle>
+<line x1="485.3" y1="295.0" x2="497.4" y2="295.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="497.4" cy="295.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 9 block 29 elapsed=82.7s block=2.3s</title></circle>
+<text x="502.4" y="291.0" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.6" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 0 elapsed=13.7s block=2.6s</title></circle>
+<line x1="140.6" y1="323.3" x2="153.2" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="153.2" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 1 elapsed=16.1s block=2.4s</title></circle>
+<line x1="153.2" y1="323.3" x2="165.3" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="165.3" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 2 elapsed=18.4s block=2.3s</title></circle>
+<line x1="165.3" y1="323.3" x2="177.3" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="177.3" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 3 elapsed=20.7s block=2.3s</title></circle>
+<line x1="177.3" y1="323.3" x2="189.6" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="189.6" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 4 elapsed=23.1s block=2.4s</title></circle>
+<line x1="189.6" y1="323.3" x2="202.2" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="202.2" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 5 elapsed=25.6s block=2.4s</title></circle>
+<line x1="202.2" y1="323.3" x2="214.4" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="214.4" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 6 elapsed=27.9s block=2.4s</title></circle>
+<line x1="214.4" y1="323.3" x2="228.0" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="228.0" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 7 elapsed=30.5s block=2.6s</title></circle>
+<line x1="228.0" y1="323.3" x2="239.4" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="239.4" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 8 elapsed=32.8s block=2.2s</title></circle>
+<line x1="239.4" y1="323.3" x2="252.6" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="252.6" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 9 elapsed=35.3s block=2.6s</title></circle>
+<line x1="252.6" y1="323.3" x2="265.1" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="265.1" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 10 elapsed=37.7s block=2.4s</title></circle>
+<line x1="265.1" y1="323.3" x2="277.6" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="277.6" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 11 elapsed=40.2s block=2.4s</title></circle>
+<line x1="277.6" y1="323.3" x2="289.0" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="289.0" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 12 elapsed=42.3s block=2.2s</title></circle>
+<line x1="289.0" y1="323.3" x2="302.2" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="302.2" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 13 elapsed=44.9s block=2.6s</title></circle>
+<line x1="302.2" y1="323.3" x2="314.4" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="314.4" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 14 elapsed=47.3s block=2.4s</title></circle>
+<line x1="314.4" y1="323.3" x2="326.7" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="326.7" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 15 elapsed=49.6s block=2.4s</title></circle>
+<line x1="326.7" y1="323.3" x2="338.1" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="338.1" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 16 elapsed=51.8s block=2.2s</title></circle>
+<line x1="338.1" y1="323.3" x2="350.8" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="350.8" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 17 elapsed=54.3s block=2.5s</title></circle>
+<line x1="350.8" y1="323.3" x2="363.3" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="363.3" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 18 elapsed=56.7s block=2.4s</title></circle>
+<line x1="363.3" y1="323.3" x2="376.4" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="376.4" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 19 elapsed=59.3s block=2.5s</title></circle>
+<line x1="376.4" y1="323.3" x2="387.7" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="387.7" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 20 elapsed=61.4s block=2.2s</title></circle>
+<line x1="387.7" y1="323.3" x2="399.7" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="399.7" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 21 elapsed=63.8s block=2.3s</title></circle>
+<line x1="399.7" y1="323.3" x2="412.5" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="412.5" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 22 elapsed=66.2s block=2.5s</title></circle>
+<line x1="412.5" y1="323.3" x2="424.3" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="424.3" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 23 elapsed=68.5s block=2.3s</title></circle>
+<line x1="424.3" y1="323.3" x2="435.7" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="435.7" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 24 elapsed=70.7s block=2.2s</title></circle>
+<line x1="435.7" y1="323.3" x2="448.5" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="448.5" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 25 elapsed=73.2s block=2.5s</title></circle>
+<line x1="448.5" y1="323.3" x2="461.0" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="461.0" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 26 elapsed=75.6s block=2.4s</title></circle>
+<line x1="461.0" y1="323.3" x2="473.5" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="473.5" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 27 elapsed=78.0s block=2.4s</title></circle>
+<line x1="473.5" y1="323.3" x2="484.7" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="484.7" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 28 elapsed=80.2s block=2.2s</title></circle>
+<line x1="484.7" y1="323.3" x2="497.0" y2="323.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="497.0" cy="323.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 10 block 29 elapsed=82.6s block=2.4s</title></circle>
+<text x="502.0" y="319.3" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.7" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 0 elapsed=13.7s block=2.5s</title></circle>
+<line x1="140.7" y1="351.7" x2="150.8" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="150.8" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 1 elapsed=15.6s block=1.9s</title></circle>
+<line x1="150.8" y1="351.7" x2="164.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="164.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 2 elapsed=18.2s block=2.6s</title></circle>
+<line x1="164.2" y1="351.7" x2="177.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="177.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 3 elapsed=20.8s block=2.5s</title></circle>
+<line x1="177.3" y1="351.7" x2="190.0" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.0" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 4 elapsed=23.2s block=2.5s</title></circle>
+<line x1="190.0" y1="351.7" x2="203.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="203.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 5 elapsed=25.8s block=2.5s</title></circle>
+<line x1="203.2" y1="351.7" x2="214.7" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="214.7" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 6 elapsed=28.0s block=2.2s</title></circle>
+<line x1="214.7" y1="351.7" x2="227.9" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="227.9" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 7 elapsed=30.5s block=2.6s</title></circle>
+<line x1="227.9" y1="351.7" x2="240.6" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="240.6" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 8 elapsed=33.0s block=2.5s</title></circle>
+<line x1="240.6" y1="351.7" x2="253.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="253.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 9 elapsed=35.4s block=2.4s</title></circle>
+<line x1="253.2" y1="351.7" x2="265.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="265.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 10 elapsed=37.8s block=2.3s</title></circle>
+<line x1="265.3" y1="351.7" x2="278.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="278.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 11 elapsed=40.3s block=2.5s</title></circle>
+<line x1="278.3" y1="351.7" x2="290.6" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="290.6" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 12 elapsed=42.7s block=2.4s</title></circle>
+<line x1="290.6" y1="351.7" x2="303.1" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="303.1" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 13 elapsed=45.1s block=2.4s</title></circle>
+<line x1="303.1" y1="351.7" x2="314.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="314.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 14 elapsed=47.2s block=2.2s</title></circle>
+<line x1="314.2" y1="351.7" x2="326.5" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="326.5" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 15 elapsed=49.6s block=2.4s</title></circle>
+<line x1="326.5" y1="351.7" x2="338.9" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="338.9" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 16 elapsed=52.0s block=2.4s</title></circle>
+<line x1="338.9" y1="351.7" x2="351.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="351.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 17 elapsed=54.4s block=2.4s</title></circle>
+<line x1="351.2" y1="351.7" x2="362.6" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="362.6" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 18 elapsed=56.6s block=2.2s</title></circle>
+<line x1="362.6" y1="351.7" x2="375.2" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="375.2" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 19 elapsed=59.0s block=2.4s</title></circle>
+<line x1="375.2" y1="351.7" x2="387.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="387.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 20 elapsed=61.4s block=2.3s</title></circle>
+<line x1="387.3" y1="351.7" x2="399.8" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="399.8" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 21 elapsed=63.8s block=2.4s</title></circle>
+<line x1="399.8" y1="351.7" x2="410.7" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="410.7" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 22 elapsed=65.9s block=2.1s</title></circle>
+<line x1="410.7" y1="351.7" x2="422.8" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="422.8" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 23 elapsed=68.2s block=2.3s</title></circle>
+<line x1="422.8" y1="351.7" x2="435.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="435.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 24 elapsed=70.7s block=2.4s</title></circle>
+<line x1="435.3" y1="351.7" x2="448.4" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="448.4" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 25 elapsed=73.2s block=2.5s</title></circle>
+<line x1="448.4" y1="351.7" x2="460.4" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="460.4" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 26 elapsed=75.5s block=2.3s</title></circle>
+<line x1="460.4" y1="351.7" x2="473.0" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="473.0" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 27 elapsed=77.9s block=2.4s</title></circle>
+<line x1="473.0" y1="351.7" x2="485.1" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="485.1" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 28 elapsed=80.3s block=2.3s</title></circle>
+<line x1="485.1" y1="351.7" x2="497.3" y2="351.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="497.3" cy="351.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 11 block 29 elapsed=82.6s block=2.4s</title></circle>
+<text x="502.3" y="347.7" class="small" fill="#3769a8">30/30</text>
+<circle cx="141.0" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 0 elapsed=13.7s block=2.6s</title></circle>
+<line x1="141.0" y1="380.0" x2="154.2" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="154.2" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 1 elapsed=16.3s block=2.6s</title></circle>
+<line x1="154.2" y1="380.0" x2="166.3" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="166.3" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 2 elapsed=18.6s block=2.3s</title></circle>
+<line x1="166.3" y1="380.0" x2="178.2" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="178.2" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 3 elapsed=20.9s block=2.3s</title></circle>
+<line x1="178.2" y1="380.0" x2="190.6" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.6" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 4 elapsed=23.3s block=2.4s</title></circle>
+<line x1="190.6" y1="380.0" x2="202.6" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="202.6" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 5 elapsed=25.7s block=2.3s</title></circle>
+<line x1="202.6" y1="380.0" x2="215.2" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="215.2" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 6 elapsed=28.1s block=2.4s</title></circle>
+<line x1="215.2" y1="380.0" x2="228.0" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="228.0" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 7 elapsed=30.6s block=2.5s</title></circle>
+<line x1="228.0" y1="380.0" x2="245.1" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="245.1" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 8 elapsed=33.9s block=3.3s</title></circle>
+<line x1="245.1" y1="380.0" x2="259.1" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="259.1" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 9 elapsed=36.6s block=2.7s</title></circle>
+<line x1="259.1" y1="380.0" x2="272.4" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="272.4" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 10 elapsed=39.2s block=2.6s</title></circle>
+<line x1="272.4" y1="380.0" x2="283.9" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="283.9" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 11 elapsed=41.4s block=2.2s</title></circle>
+<line x1="283.9" y1="380.0" x2="297.3" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="297.3" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 12 elapsed=44.0s block=2.6s</title></circle>
+<line x1="297.3" y1="380.0" x2="308.7" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="308.7" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 13 elapsed=46.2s block=2.2s</title></circle>
+<line x1="308.7" y1="380.0" x2="321.4" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.4" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 14 elapsed=48.6s block=2.5s</title></circle>
+<line x1="321.4" y1="380.0" x2="331.8" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="331.8" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 15 elapsed=50.6s block=2.0s</title></circle>
+<line x1="331.8" y1="380.0" x2="345.0" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="345.0" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 16 elapsed=53.2s block=2.5s</title></circle>
+<line x1="345.0" y1="380.0" x2="360.3" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="360.3" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 17 elapsed=56.1s block=3.0s</title></circle>
+<line x1="360.3" y1="380.0" x2="375.7" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="375.7" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 18 elapsed=59.1s block=3.0s</title></circle>
+<line x1="375.7" y1="380.0" x2="387.1" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="387.1" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 19 elapsed=61.3s block=2.2s</title></circle>
+<line x1="387.1" y1="380.0" x2="399.3" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="399.3" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 20 elapsed=63.7s block=2.3s</title></circle>
+<line x1="399.3" y1="380.0" x2="409.7" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="409.7" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 21 elapsed=65.7s block=2.0s</title></circle>
+<line x1="409.7" y1="380.0" x2="422.4" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="422.4" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 22 elapsed=68.2s block=2.5s</title></circle>
+<line x1="422.4" y1="380.0" x2="433.9" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="433.9" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 23 elapsed=70.4s block=2.2s</title></circle>
+<line x1="433.9" y1="380.0" x2="445.8" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="445.8" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 24 elapsed=72.7s block=2.3s</title></circle>
+<line x1="445.8" y1="380.0" x2="458.3" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="458.3" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 25 elapsed=75.1s block=2.4s</title></circle>
+<line x1="458.3" y1="380.0" x2="473.7" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="473.7" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 26 elapsed=78.1s block=3.0s</title></circle>
+<line x1="473.7" y1="380.0" x2="489.6" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="489.6" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 27 elapsed=81.2s block=3.1s</title></circle>
+<line x1="489.6" y1="380.0" x2="499.2" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="499.2" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 28 elapsed=83.0s block=1.9s</title></circle>
+<line x1="499.2" y1="380.0" x2="508.9" y2="380.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="508.9" cy="380.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 12 block 29 elapsed=84.9s block=1.9s</title></circle>
+<text x="513.9" y="376.0" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.8" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 0 elapsed=13.7s block=2.5s</title></circle>
+<line x1="140.8" y1="408.3" x2="153.6" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="153.6" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 1 elapsed=16.2s block=2.5s</title></circle>
+<line x1="153.6" y1="408.3" x2="166.1" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="166.1" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 2 elapsed=18.6s block=2.4s</title></circle>
+<line x1="166.1" y1="408.3" x2="178.9" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="178.9" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 3 elapsed=21.1s block=2.5s</title></circle>
+<line x1="178.9" y1="408.3" x2="190.9" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.9" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 4 elapsed=23.4s block=2.3s</title></circle>
+<line x1="190.9" y1="408.3" x2="203.1" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="203.1" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 5 elapsed=25.7s block=2.4s</title></circle>
+<line x1="203.1" y1="408.3" x2="215.6" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="215.6" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 6 elapsed=28.2s block=2.4s</title></circle>
+<line x1="215.6" y1="408.3" x2="227.6" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="227.6" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 7 elapsed=30.5s block=2.3s</title></circle>
+<line x1="227.6" y1="408.3" x2="238.3" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="238.3" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 8 elapsed=32.6s block=2.1s</title></circle>
+<line x1="238.3" y1="408.3" x2="250.2" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="250.2" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 9 elapsed=34.9s block=2.3s</title></circle>
+<line x1="250.2" y1="408.3" x2="261.8" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="261.8" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 10 elapsed=37.1s block=2.2s</title></circle>
+<line x1="261.8" y1="408.3" x2="274.8" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="274.8" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 11 elapsed=39.6s block=2.5s</title></circle>
+<line x1="274.8" y1="408.3" x2="292.0" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="292.0" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 12 elapsed=42.9s block=3.3s</title></circle>
+<line x1="292.0" y1="408.3" x2="303.7" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="303.7" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 13 elapsed=45.2s block=2.3s</title></circle>
+<line x1="303.7" y1="408.3" x2="316.1" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="316.1" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 14 elapsed=47.6s block=2.4s</title></circle>
+<line x1="316.1" y1="408.3" x2="327.0" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="327.0" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 15 elapsed=49.7s block=2.1s</title></circle>
+<line x1="327.0" y1="408.3" x2="341.5" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="341.5" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 16 elapsed=52.5s block=2.8s</title></circle>
+<line x1="341.5" y1="408.3" x2="353.5" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="353.5" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 17 elapsed=54.8s block=2.3s</title></circle>
+<line x1="353.5" y1="408.3" x2="365.1" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="365.1" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 18 elapsed=57.1s block=2.2s</title></circle>
+<line x1="365.1" y1="408.3" x2="375.8" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="375.8" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 19 elapsed=59.1s block=2.1s</title></circle>
+<line x1="375.8" y1="408.3" x2="387.6" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="387.6" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 20 elapsed=61.4s block=2.3s</title></circle>
+<line x1="387.6" y1="408.3" x2="399.7" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="399.7" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 21 elapsed=63.8s block=2.3s</title></circle>
+<line x1="399.7" y1="408.3" x2="412.8" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="412.8" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 22 elapsed=66.3s block=2.5s</title></circle>
+<line x1="412.8" y1="408.3" x2="427.4" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="427.4" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 23 elapsed=69.1s block=2.8s</title></circle>
+<line x1="427.4" y1="408.3" x2="442.5" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="442.5" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 24 elapsed=72.0s block=2.9s</title></circle>
+<line x1="442.5" y1="408.3" x2="456.0" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="456.0" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 25 elapsed=74.6s block=2.6s</title></circle>
+<line x1="456.0" y1="408.3" x2="467.9" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="467.9" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 26 elapsed=76.9s block=2.3s</title></circle>
+<line x1="467.9" y1="408.3" x2="479.1" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="479.1" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 27 elapsed=79.1s block=2.2s</title></circle>
+<line x1="479.1" y1="408.3" x2="490.0" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="490.0" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 28 elapsed=81.2s block=2.1s</title></circle>
+<line x1="490.0" y1="408.3" x2="499.4" y2="408.3" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="499.4" cy="408.3" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 13 block 29 elapsed=83.1s block=1.8s</title></circle>
+<text x="504.4" y="404.3" class="small" fill="#3769a8">30/30</text>
+<circle cx="141.1" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 0 elapsed=13.8s block=2.6s</title></circle>
+<line x1="141.1" y1="436.7" x2="153.9" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="153.9" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 1 elapsed=16.2s block=2.5s</title></circle>
+<line x1="153.9" y1="436.7" x2="165.7" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="165.7" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 2 elapsed=18.5s block=2.3s</title></circle>
+<line x1="165.7" y1="436.7" x2="178.3" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="178.3" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 3 elapsed=21.0s block=2.4s</title></circle>
+<line x1="178.3" y1="436.7" x2="189.7" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="189.7" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 4 elapsed=23.2s block=2.2s</title></circle>
+<line x1="189.7" y1="436.7" x2="202.8" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="202.8" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 5 elapsed=25.7s block=2.5s</title></circle>
+<line x1="202.8" y1="436.7" x2="214.8" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="214.8" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 6 elapsed=28.0s block=2.3s</title></circle>
+<line x1="214.8" y1="436.7" x2="225.5" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="225.5" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 7 elapsed=30.1s block=2.1s</title></circle>
+<line x1="225.5" y1="436.7" x2="236.3" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="236.3" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 8 elapsed=32.2s block=2.1s</title></circle>
+<line x1="236.3" y1="436.7" x2="250.0" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="250.0" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 9 elapsed=34.8s block=2.6s</title></circle>
+<line x1="250.0" y1="436.7" x2="261.2" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="261.2" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 10 elapsed=37.0s block=2.2s</title></circle>
+<line x1="261.2" y1="436.7" x2="273.5" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="273.5" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 11 elapsed=39.4s block=2.4s</title></circle>
+<line x1="273.5" y1="436.7" x2="284.7" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="284.7" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 12 elapsed=41.5s block=2.2s</title></circle>
+<line x1="284.7" y1="436.7" x2="297.4" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="297.4" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 13 elapsed=44.0s block=2.5s</title></circle>
+<line x1="297.4" y1="436.7" x2="309.4" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="309.4" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 14 elapsed=46.3s block=2.3s</title></circle>
+<line x1="309.4" y1="436.7" x2="321.4" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="321.4" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 15 elapsed=48.6s block=2.3s</title></circle>
+<line x1="321.4" y1="436.7" x2="331.2" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="331.2" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 16 elapsed=50.5s block=1.9s</title></circle>
+<line x1="331.2" y1="436.7" x2="342.3" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="342.3" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 17 elapsed=52.7s block=2.2s</title></circle>
+<line x1="342.3" y1="436.7" x2="353.6" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="353.6" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 18 elapsed=54.8s block=2.2s</title></circle>
+<line x1="353.6" y1="436.7" x2="365.0" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="365.0" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 19 elapsed=57.1s block=2.2s</title></circle>
+<line x1="365.0" y1="436.7" x2="375.8" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="375.8" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 20 elapsed=59.1s block=2.1s</title></circle>
+<line x1="375.8" y1="436.7" x2="387.2" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="387.2" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 21 elapsed=61.3s block=2.2s</title></circle>
+<line x1="387.2" y1="436.7" x2="399.2" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="399.2" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 22 elapsed=63.7s block=2.3s</title></circle>
+<line x1="399.2" y1="436.7" x2="411.0" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="411.0" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 23 elapsed=66.0s block=2.3s</title></circle>
+<line x1="411.0" y1="436.7" x2="422.0" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="422.0" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 24 elapsed=68.1s block=2.1s</title></circle>
+<line x1="422.0" y1="436.7" x2="433.7" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="433.7" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 25 elapsed=70.3s block=2.3s</title></circle>
+<line x1="433.7" y1="436.7" x2="444.5" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="444.5" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 26 elapsed=72.4s block=2.1s</title></circle>
+<line x1="444.5" y1="436.7" x2="456.1" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="456.1" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 27 elapsed=74.7s block=2.2s</title></circle>
+<line x1="456.1" y1="436.7" x2="467.1" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="467.1" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 28 elapsed=76.8s block=2.1s</title></circle>
+<line x1="467.1" y1="436.7" x2="477.6" y2="436.7" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="477.6" cy="436.7" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 14 block 29 elapsed=78.8s block=2.0s</title></circle>
+<text x="482.6" y="432.7" class="small" fill="#3769a8">30/30</text>
+<circle cx="140.8" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 0 elapsed=13.7s block=2.5s</title></circle>
+<line x1="140.8" y1="465.0" x2="151.9" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="151.9" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 1 elapsed=15.8s block=2.2s</title></circle>
+<line x1="151.9" y1="465.0" x2="165.8" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="165.8" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 2 elapsed=18.5s block=2.7s</title></circle>
+<line x1="165.8" y1="465.0" x2="177.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="177.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 3 elapsed=20.8s block=2.3s</title></circle>
+<line x1="177.5" y1="465.0" x2="190.0" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="190.0" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 4 elapsed=23.2s block=2.4s</title></circle>
+<line x1="190.0" y1="465.0" x2="202.4" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="202.4" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 5 elapsed=25.6s block=2.4s</title></circle>
+<line x1="202.4" y1="465.0" x2="215.4" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="215.4" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 6 elapsed=28.1s block=2.5s</title></circle>
+<line x1="215.4" y1="465.0" x2="226.3" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="226.3" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 7 elapsed=30.2s block=2.1s</title></circle>
+<line x1="226.3" y1="465.0" x2="237.7" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="237.7" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 8 elapsed=32.4s block=2.2s</title></circle>
+<line x1="237.7" y1="465.0" x2="250.3" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="250.3" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 9 elapsed=34.9s block=2.4s</title></circle>
+<line x1="250.3" y1="465.0" x2="262.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="262.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 10 elapsed=37.2s block=2.4s</title></circle>
+<line x1="262.5" y1="465.0" x2="273.8" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="273.8" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 11 elapsed=39.4s block=2.2s</title></circle>
+<line x1="273.8" y1="465.0" x2="285.0" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="285.0" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 12 elapsed=41.6s block=2.2s</title></circle>
+<line x1="285.0" y1="465.0" x2="297.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="297.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 13 elapsed=44.0s block=2.4s</title></circle>
+<line x1="297.5" y1="465.0" x2="309.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="309.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 14 elapsed=46.3s block=2.3s</title></circle>
+<line x1="309.5" y1="465.0" x2="320.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="320.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 15 elapsed=48.5s block=2.1s</title></circle>
+<line x1="320.5" y1="465.0" x2="333.0" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="333.0" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 16 elapsed=50.9s block=2.4s</title></circle>
+<line x1="333.0" y1="465.0" x2="344.2" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="344.2" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 17 elapsed=53.0s block=2.2s</title></circle>
+<line x1="344.2" y1="465.0" x2="355.8" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="355.8" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 18 elapsed=55.3s block=2.2s</title></circle>
+<line x1="355.8" y1="465.0" x2="369.3" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="369.3" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 19 elapsed=57.9s block=2.6s</title></circle>
+<line x1="369.3" y1="465.0" x2="381.3" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="381.3" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 20 elapsed=60.2s block=2.3s</title></circle>
+<line x1="381.3" y1="465.0" x2="396.6" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="396.6" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 21 elapsed=63.2s block=3.0s</title></circle>
+<line x1="396.6" y1="465.0" x2="410.9" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="410.9" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 22 elapsed=65.9s block=2.8s</title></circle>
+<line x1="410.9" y1="465.0" x2="422.0" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="422.0" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 23 elapsed=68.1s block=2.1s</title></circle>
+<line x1="422.0" y1="465.0" x2="433.7" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="433.7" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 24 elapsed=70.3s block=2.3s</title></circle>
+<line x1="433.7" y1="465.0" x2="445.5" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="445.5" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 25 elapsed=72.6s block=2.3s</title></circle>
+<line x1="445.5" y1="465.0" x2="457.3" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="457.3" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 26 elapsed=74.9s block=2.3s</title></circle>
+<line x1="457.3" y1="465.0" x2="468.0" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="468.0" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 27 elapsed=77.0s block=2.1s</title></circle>
+<line x1="468.0" y1="465.0" x2="478.9" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="478.9" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 28 elapsed=79.1s block=2.1s</title></circle>
+<line x1="478.9" y1="465.0" x2="489.8" y2="465.0" stroke="#3769a8" stroke-width="1" opacity="0.25"/>
+<circle cx="489.8" cy="465.0" r="3.0" fill="#3769a8" opacity="0.75"><title>rank 15 block 29 elapsed=81.2s block=2.1s</title></circle>
+<text x="494.8" y="461.0" class="small" fill="#3769a8">30/30</text>
+<text x="70" y="515" class="small">Dot size grows with block_ms; red dots are >10s blocks. Rank4 is the unfinished outlier; rank5 has one large outlier block.</text>
+</svg>

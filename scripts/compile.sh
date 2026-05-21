@@ -7,7 +7,7 @@ Usage:
   scripts/compile.sh [target ...]
 
 Default target:
-  block_dump_flow_bench
+  fuxi_nova_one_step
 
 Common examples:
   scripts/compile.sh
@@ -16,23 +16,34 @@ Common examples:
   FUXI_NOVA_TARGETS=all scripts/compile.sh
 
 Environment overrides:
-  FUXI_NOVA_BUILD_DIR              default: build-stage5-block
+  FUXI_NOVA_BUILD_DIR              default: build-one-step
   FUXI_NOVA_BUILD_TYPE             default: Release
-  FUXI_NOVA_TARGETS                default: block_dump_flow_bench
+  FUXI_NOVA_TARGETS                default: fuxi_nova_one_step
   FUXI_NOVA_CXX_COMPILER           default: auto-detect HPCKit g++
   FUXI_NOVA_USE_MPI_CXX=1          use mpicxx instead of auto-detected HPCKit g++
+  FUXI_NOVA_BUILD_APP              default: ON
+  FUXI_NOVA_BUILD_BENCH            default: ON
   FUXI_NOVA_ENABLE_SME             default: ON
+  FUXI_NOVA_ENABLE_MPI             default: OFF
   FUXI_NOVA_ENABLE_SVE             default: OFF
   FUXI_NOVA_ENABLE_KBLAS           default: OFF
   FUXI_NOVA_ENABLE_NUMA            default: OFF
   FUXI_NOVA_ENABLE_FAST_SILU       default: OFF
+  FUXI_NOVA_ENABLE_NUMA_DUPLICATION=1 duplicate executable and shared-library deps after build
+  FUXI_NOVA_NUMA_BINARY_ROOT       default: <build-dir>/noshared_libraries
+  FUXI_NOVA_TOTAL_NUMA             default: 16
+  FUXI_NOVA_DUP_MODE               default: copy; for NUMA duplication
+  FUXI_NOVA_DUP_COPY_LIBS          default: 0
+  FUXI_NOVA_DUP_PATCHELF           default: 0
+  FUXI_NOVA_DUP_INCLUDE_MPI_LIBS   default: 0
+  FUXI_NOVA_DUP_INCLUDE_SYSTEM_LIBS default: 0
   FUXI_NOVA_SME_MARCH              default: armv9-a+sme
   FUXI_NOVA_SVE_MARCH              default: armv8.6-a+sve+bf16
   FUXI_NOVA_CMAKE_EXTRA_ARGS       appended to cmake configure command
   FUXI_NOVA_CLEAN=1                remove build dir before configure
 
 Notes:
-  - This script intentionally does not do NUMA binary duplication.
+  - NUMA binary duplication is opt-in via FUXI_NOVA_ENABLE_NUMA_DUPLICATION=1.
   - Current Nova 1p bench path does not need KBLAS, MPI, OpenMP bench workers, or NUMA/HBM.
   - For future 16p/MPI tests, prefer enabling MPI explicitly via FUXI_NOVA_USE_MPI_CXX=1
     after confirming mpicxx accepts the SME march flag.
@@ -47,13 +58,17 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-BUILD_DIR="${FUXI_NOVA_BUILD_DIR:-build-stage5-block}"
+BUILD_DIR="${FUXI_NOVA_BUILD_DIR:-build-one-step}"
 BUILD_TYPE="${FUXI_NOVA_BUILD_TYPE:-Release}"
+BUILD_APP="${FUXI_NOVA_BUILD_APP:-ON}"
+BUILD_BENCH="${FUXI_NOVA_BUILD_BENCH:-ON}"
 ENABLE_SME="${FUXI_NOVA_ENABLE_SME:-ON}"
+ENABLE_MPI="${FUXI_NOVA_ENABLE_MPI:-OFF}"
 ENABLE_SVE="${FUXI_NOVA_ENABLE_SVE:-OFF}"
 ENABLE_KBLAS="${FUXI_NOVA_ENABLE_KBLAS:-OFF}"
 ENABLE_NUMA="${FUXI_NOVA_ENABLE_NUMA:-OFF}"
 ENABLE_FAST_SILU="${FUXI_NOVA_ENABLE_FAST_SILU:-OFF}"
+ENABLE_NUMA_DUPLICATION="${FUXI_NOVA_ENABLE_NUMA_DUPLICATION:-0}"
 SME_MARCH="${FUXI_NOVA_SME_MARCH:-armv9-a+sme}"
 SVE_MARCH="${FUXI_NOVA_SVE_MARCH:-armv8.6-a+sve+bf16}"
 
@@ -130,7 +145,7 @@ if [[ "$#" -gt 0 ]]; then
 elif [[ -n "${FUXI_NOVA_TARGETS:-}" ]]; then
     read -r -a TARGETS <<< "${FUXI_NOVA_TARGETS}"
 else
-    TARGETS=("block_dump_flow_bench")
+    TARGETS=("fuxi_nova_one_step")
 fi
 
 BUILD_PATH="${PROJECT_DIR}/${BUILD_DIR}"
@@ -143,14 +158,16 @@ echo "project_dir=${PROJECT_DIR}"
 echo "build_dir=${BUILD_PATH}"
 echo "compiler=${CXX_COMPILER}"
 echo "targets=${TARGETS[*]}"
-echo "options: SME=${ENABLE_SME} SVE=${ENABLE_SVE} KBLAS=${ENABLE_KBLAS} NUMA=${ENABLE_NUMA} FAST_SILU=${ENABLE_FAST_SILU}"
+echo "options: APP=${BUILD_APP} BENCH=${BUILD_BENCH} SME=${ENABLE_SME} MPI=${ENABLE_MPI} SVE=${ENABLE_SVE} KBLAS=${ENABLE_KBLAS} NUMA=${ENABLE_NUMA} FAST_SILU=${ENABLE_FAST_SILU} NUMA_DUP=${ENABLE_NUMA_DUPLICATION}"
 
 cmake -S "${PROJECT_DIR}" -B "${BUILD_PATH}" \
     -DCMAKE_CXX_COMPILER="${CXX_COMPILER}" \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-    -DFUXI_NOVA_BUILD_BENCH=ON \
+    -DFUXI_NOVA_BUILD_APP="${BUILD_APP}" \
+    -DFUXI_NOVA_BUILD_BENCH="${BUILD_BENCH}" \
     -DFUXI_NOVA_BUILD_SMOKE=OFF \
     -DFUXI_NOVA_ENABLE_SME="${ENABLE_SME}" \
+    -DFUXI_NOVA_ENABLE_MPI="${ENABLE_MPI}" \
     -DFUXI_NOVA_ENABLE_SVE="${ENABLE_SVE}" \
     -DFUXI_NOVA_ENABLE_KBLAS="${ENABLE_KBLAS}" \
     -DFUXI_NOVA_ENABLE_NUMA="${ENABLE_NUMA}" \
@@ -167,6 +184,30 @@ else
     for target in "${TARGETS[@]}"; do
         cmake --build "${BUILD_PATH}" --target "${target}" -j "$(build_jobs)"
     done
+fi
+
+if [[ "${ENABLE_NUMA_DUPLICATION}" == "1" || "${ENABLE_NUMA_DUPLICATION}" == "ON" ]]; then
+    NUMA_BINARY_ROOT="${FUXI_NOVA_NUMA_BINARY_ROOT:-${BUILD_PATH}/noshared_libraries}"
+    echo "NUMA duplication begin: root=${NUMA_BINARY_ROOT}"
+    for target in "${TARGETS[@]}"; do
+        if [[ "${target}" == "all" ]]; then
+            continue
+        fi
+        binary_path="${BUILD_PATH}/${target}"
+        if [[ -x "${binary_path}" ]]; then
+            FUXI_NOVA_NUMA_BINARY_ROOT="${NUMA_BINARY_ROOT}" \
+            FUXI_NOVA_TOTAL_NUMA="${FUXI_NOVA_TOTAL_NUMA:-16}" \
+            FUXI_NOVA_DUP_MODE="${FUXI_NOVA_DUP_MODE:-copy}" \
+            FUXI_NOVA_DUP_COPY_LIBS="${FUXI_NOVA_DUP_COPY_LIBS:-0}" \
+            FUXI_NOVA_DUP_PATCHELF="${FUXI_NOVA_DUP_PATCHELF:-0}" \
+            FUXI_NOVA_DUP_INCLUDE_MPI_LIBS="${FUXI_NOVA_DUP_INCLUDE_MPI_LIBS:-0}" \
+            FUXI_NOVA_DUP_INCLUDE_SYSTEM_LIBS="${FUXI_NOVA_DUP_INCLUDE_SYSTEM_LIBS:-0}" \
+                "${PROJECT_DIR}/scripts/duplicate_numa_binary.sh" "${binary_path}"
+        else
+            echo "skip NUMA duplication for non-executable target: ${target}"
+        fi
+    done
+    echo "NUMA duplication end: root=${NUMA_BINARY_ROOT}"
 fi
 
 echo "build complete: ${BUILD_PATH}"

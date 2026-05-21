@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fuxi_nova/attention_ops.h"
+#include "fuxi_nova/conditioning.h"
 #include "fuxi_nova/dida_io.h"
 #include "fuxi_nova/deconv.h"
 #include "fuxi_nova/patch_embed.h"
@@ -92,20 +93,29 @@ struct FfnSmeTimings {
     double total_ms = 0.0;
 };
 
+struct FfnTileScratchView {
+    std::uint16_t* w1_gate = nullptr; // [tile_rows, ffn_hidden]
+    std::uint16_t* w3_out = nullptr;  // [tile_rows, ffn_hidden]
+};
+
 struct FfnSmeArgs {
     const std::uint16_t* input = nullptr;     // [rows, hidden]
     const std::uint16_t* w1_packed = nullptr; // packed [hidden, ffn_hidden]
     const std::uint16_t* w3_packed = nullptr; // packed [hidden, ffn_hidden]
     const std::uint16_t* w2_packed = nullptr; // packed [ffn_hidden, hidden]
 
-    std::uint16_t* w1_gate = nullptr;         // [rows, ffn_hidden]
-    std::uint16_t* w3_out = nullptr;          // [rows, ffn_hidden]
+    std::uint16_t* w1_gate = nullptr;         // full path: [rows, ffn_hidden]
+    std::uint16_t* w3_out = nullptr;          // full path: [rows, ffn_hidden]
     std::uint16_t* output = nullptr;          // [rows, hidden]
 
     int rows = StaticConfig::kTokens;
     int m_block = 64;
     int hidden = StaticConfig::kHidden;
     int ffn_hidden = StaticConfig::kFfnHidden;
+
+    bool tiled = false;
+    int tile_rows = 0; // 0 means m_block; must be m_block-aligned when tiled
+    FfnTileScratchView* tile_scratch_by_thread = nullptr; // [ThreadTeam::size()]
 };
 
 struct SoftmaxDiagStats {
@@ -222,8 +232,8 @@ struct SwinBlockWorkspaceView {
     std::uint16_t* attention_canonical_output = nullptr; // [tokens, hidden]
     std::uint16_t* after_attention = nullptr;       // [tokens, hidden]
     std::uint16_t* norm2_out = nullptr;             // [tokens, hidden]
-    std::uint16_t* w1_gate = nullptr;               // [tokens, ffn_hidden]
-    std::uint16_t* w3_out = nullptr;                // [tokens, ffn_hidden]
+    std::uint16_t* w1_gate = nullptr;               // full path [tokens, ffn_hidden], tiled path backing storage
+    std::uint16_t* w3_out = nullptr;                // full path [tokens, ffn_hidden], tiled path backing storage
     std::uint16_t* ffn_output = nullptr;            // [tokens, hidden]
 };
 
@@ -255,6 +265,9 @@ struct SwinBlockSmeArgs {
     int windows = StaticConfig::kWindows;
     int m_block = 64;
     bool measure_projection_pack_only = true;
+    bool ffn_tiled = false;
+    int ffn_tile_rows = 0;
+    FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
 };
 
 struct SwinBlockParameterView {
@@ -272,6 +285,11 @@ using SwinBlockProgressCallback = void (*)(
     int block,
     bool shifted,
     const SwinBlockSmeTimings* timing,
+    const void* user);
+
+using DecoderOneStepProgressCallback = void (*)(
+    const char* stage,
+    double stage_ms,
     const void* user);
 
 struct SwinBlockChainSmeTimings {
@@ -299,6 +317,10 @@ struct SwinBlockChainSmeArgs {
 
     SwinBlockProgressCallback progress_callback = nullptr;
     const void* progress_user = nullptr;
+
+    bool ffn_tiled = false;
+    int ffn_tile_rows = 0;
+    FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
 };
 
 struct DeconvHeadSmeArgs {
@@ -331,6 +353,114 @@ struct DeconvDidaSmeArgs {
 
     int m_block = 64;
     int hidden_dim = StaticConfig::kHidden;
+};
+
+struct DecoderOneStepSmeWeights {
+    ModelBufferViews model_buffers{};
+    ConstF32NchwView const_input{};
+
+    TimestepEmbedWeights timestep{};
+
+    PatchIm2ColShape patch_im2col_shape{};
+    const std::uint16_t* patch_weight_packed = nullptr;
+    const std::uint16_t* patch_bias = nullptr;
+    const float* patch_norm_weight = nullptr;
+
+    PatchIm2ColShape const_im2col_shape{};
+    const std::uint16_t* const_weight_packed = nullptr;
+    const std::uint16_t* const_bias = nullptr;
+    const float* const_norm_weight = nullptr;
+
+    const std::uint16_t* const* block_adaln_weights = nullptr; // [blocks]
+    const std::uint16_t* const* block_adaln_biases = nullptr;  // [blocks]
+    float* const* block_adaln_modulations = nullptr;           // [blocks]
+    const SwinBlockParameterView* blocks = nullptr;            // [blocks]
+    int block_count = StaticConfig::kBlocks;
+
+    const float* cos_values = nullptr;
+    const float* sin_values = nullptr;
+    const float* shifted_last_row_mask = nullptr;
+
+    const std::uint16_t* final_adaln_weight = nullptr;
+    const std::uint16_t* final_adaln_bias = nullptr;
+
+    const std::uint16_t* upper_deconv_weight_packed = nullptr;
+    const std::uint16_t* upper_deconv_bias = nullptr;
+    const int* upper_selected_local_channels = nullptr;
+    const int* upper_dida_channels = nullptr;
+    int upper_selected_count = 0;
+    int upper_fuxi_channel_offset = 0;
+
+    const std::uint16_t* lower_deconv_weight_packed = nullptr;
+    const std::uint16_t* lower_deconv_bias = nullptr;
+    const int* lower_selected_local_channels = nullptr;
+    const int* lower_dida_channels = nullptr;
+    int lower_selected_count = 0;
+    int lower_fuxi_channel_offset = StaticConfig::kUpperChannels;
+};
+
+struct DecoderOneStepSmeWorkspace {
+    TimestepEmbedWorkspace timestep{};
+    float* embed = nullptr;                   // [hidden]
+    float* block_adaln_silu = nullptr;        // [hidden]
+
+    std::uint16_t* patch_im2col = nullptr;
+    std::uint16_t* const_im2col = nullptr;
+    std::uint16_t* patch_gemm = nullptr;
+    std::uint16_t* const_gemm = nullptr;
+    std::uint16_t* patch_middle = nullptr;
+    std::uint16_t* const_middle = nullptr;
+    std::uint16_t* h0 = nullptr;              // TokenMajor [tokens, hidden]
+    std::uint16_t* const_embed = nullptr;     // TokenMajor [tokens, hidden]
+    std::uint16_t* h_start = nullptr;         // TokenMajor [tokens, hidden]
+    std::uint16_t* block_hidden = nullptr;    // WindowMajor [tokens, hidden]
+
+    SwinBlockWorkspaceView block{};
+    SwinBlockSmeTimings* block_timings = nullptr; // optional [blocks]
+
+    std::uint16_t* final_block_token_major = nullptr;
+    std::uint16_t* final_h = nullptr;
+    float* final_modulation = nullptr;        // [2 * hidden]
+    float* final_silu = nullptr;              // [hidden]
+
+    std::uint16_t* upper_deconv_gemm = nullptr;
+    std::uint16_t* lower_deconv_gemm = nullptr;
+
+    std::uint16_t* const* gemm_scratch_by_thread = nullptr;
+    AttentionPipelineScratchView* attention_scratch_by_thread = nullptr;
+    FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
+};
+
+struct DecoderOneStepSmeTimings {
+    double timestep_embed_ms = 0.0;
+    double block_adaln_modulation_ms = 0.0;
+    PatchEmbedSmeTimings patch{};
+    ConvEmbedSmeTimings const_embed{};
+    double h0_plus_const_ms = 0.0;
+    double token_to_window_ms = 0.0;
+    SwinBlockChainSmeTimings block_chain{};
+    double window_to_token_ms = 0.0;
+    FinalAdalnTimings final_adaln{};
+    DeconvSmeTimings upper_deconv{};
+    DeconvSmeTimings lower_deconv{};
+    double total_ms = 0.0;
+};
+
+struct DecoderOneStepSmeRuntime {
+    const DecoderOneStepSmeWeights* weights = nullptr;
+    DecoderOneStepSmeWorkspace workspace{};
+    ThreadTeam* team = nullptr;
+    int m_block = 64;
+    bool measure_projection_pack_only = true;
+    bool use_tiled_ffn = false;
+    int ffn_tile_rows = 0;
+    bool can_update_forcing = false;
+
+    SwinBlockProgressCallback progress_callback = nullptr;
+    DecoderOneStepProgressCallback decoder_progress_callback = nullptr;
+    const void* progress_user = nullptr;
+
+    DecoderOneStepSmeTimings last_timings{};
 };
 
 // DIDA-direct patch embed 的生产 range 入口：
@@ -419,5 +549,26 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
     ThreadTeam& team,
     std::uint16_t* const* gemm_scratch_by_thread,
     AttentionPipelineScratchView* attention_scratch_by_thread);
+
+// 当前 Phase 1 生产 one-step 入口：
+//   DIDA70 + forcing + const + timestep
+//     -> patch/const embed
+//     -> 30 层 SwinBlock
+//     -> final AdaLN
+//     -> DIDA-direct deconv
+//
+// 这个接口不负责权重加载和内存分配；调用方必须先把所有权重 pack 好，并
+// 通过 DecoderOneStepSmeRuntime 传入稳定的非持有指针视图。
+DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
+    DecoderOneStepSmeRuntime& runtime,
+    ConstF32NchwView dida_input,
+    ForcingState& forcing,
+    Timestamp timestamp,
+    F32NchwView dida_output,
+    const RunOptions& options);
+
+void bind_decoder_one_step_sme_runtime(
+    FuxiNovaModel& model,
+    DecoderOneStepSmeRuntime& runtime);
 
 }  // namespace fuxi_nova::model::sme

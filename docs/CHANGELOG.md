@@ -10,7 +10,2554 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-21
+
+### Phase 2C：加入 deep block detail 输出，为下一步优化决策做分项证据
+
+用户补充 `analysis/user-optimize-analyze.md`，从论文叙述角度将当前优化分为：
+
+```text
+计算层优化：
+  GEMM-based conv/deconv
+
+存储层优化：
+  HBM 静态分配
+  HBM 动态预取
+  缓存亲和性优化：Flash Attention、FFN 分块
+  算子融合
+```
+
+这个分类适合论文大块 ablation。后续建议把“算子融合/dataflow layout”单独强调，因为 Nova 中很多关键收益来自减少冗余中间张量和 layout/reorder，例如 DIDA-direct、WindowMajor canonical layout、QKV/RoPE/pack 未来融合，而不仅是把内存放到 DDR/HBM 的 tier 选择。
+
+本次代码变更：
+
+- `--block-detail 1` 保留原有 `block_timing` 行。
+- 新增 `block_timing_deep` 行，展开 `SwinBlockSmeTimings` 中已经存在的嵌套计时，不改变计算路径。
+
+新增字段：
+
+```text
+Attention:
+  attn_total_ms
+  attn_projection_pack_only_ms
+  attn_projection_ms
+  attn_rope_pack_ms
+  attn_core_wall_ms
+  attn_core_input_pack_thread_avg_ms
+  attn_core_qk_thread_avg_ms
+  attn_core_softmax_thread_avg_ms
+  attn_core_softmax_thread_min_ms
+  attn_core_softmax_thread_max_ms
+  attn_core_p_pack_thread_avg_ms
+  attn_core_pv_thread_avg_ms
+  attn_core_worker_thread_avg_total_ms
+  attn_core_masked_slices
+  attn_wo_input_layout_ms
+  attn_wo_projection_ms
+  attn_wo_total_ms
+
+FFN:
+  ffn_total_ms
+  ffn_w1_ms
+  ffn_w3_ms
+  ffn_gate_ms
+  ffn_w2_ms
+
+Softmax diagnostics:
+  softmax_diag_sampled
+  softmax_diag_masked_skipped
+  softmax_diag_lt_neg20 / lt_neg40 / lt_neg80 / lt_neg100 / lt_neg700
+  softmax_diag_min_arg / max_arg
+```
+
+注意：tiled FFN 路径下 `ffn_w1_ms/w3_ms/gate_ms/w2_ms` 仍是各 worker 对该子阶段累计耗时的最大值，不是全局 barrier 分段 wall time；`ffn_total_ms` 才是 FFN wall time。
+
+建议目标机运行：
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-c \
+FUXI_NOVA_LOG_NAME=deep-detail-1p-numa8.log \
+FUXI_NOVA_CPU_BIND=304-339 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_HBM_NODE=-1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_CHECK=0 \
+scripts/run_one_step.sh
+```
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-c \
+FUXI_NOVA_LOG_NAME=deep-detail-8p-numa8-15.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_MPI_NP=8 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_HBM_NODE=-1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_MEMORY_REPORT=0 \
+scripts/run_one_step_mpi.sh
+```
+
+下一轮分析重点：
+
+- 如果 `attn_projection_ms + attn_rope_pack_ms + attn_wo_input_layout_ms` 占 Attention 大头，优先做 QKV projection 直出 packed+RoPE layout。
+- 如果 `attn_core_qk_thread_avg_ms / pv_thread_avg_ms` 占大头，优先看 Attention core SME/scratch。
+- 如果 `attn_core_softmax_thread_avg_ms` 占大头，优先看 softmax/SVE/fast-exp/mask 跳过。
+- 如果 `ffn_w2_ms` 或 `ffn_w1_ms + ffn_w3_ms` 占大头，优先做 FFN tile/GEMM 调度优化。
+
+本地验证：
+
+```text
+cmake --build build-phase2a-local --target fuxi_nova_one_step -j 8
+bash -n scripts/run_one_step.sh
+bash -n scripts/run_one_step_mpi.sh
+```
+
+结果：本地非 SME 构建通过，脚本语法通过。目标机需要运行上述 deep detail 日志。
+
+### Phase 2B v2-detail：8p 下 FFN 与 Attention 已接近同等瓶颈
+
+用户拉取 detail 日志：
+
+```text
+logs_nova/phase2-b/v2-1p-detail.log
+logs_nova/phase2-b/v2-8p-detail.log
+```
+
+注意：当前 `block_detail=1` 只输出 block 顶层分项：
+
+```text
+total_ms / attn_ms / ffn_ms / norm1_ms / norm2_ms / residual1_ms / residual2_ms
+```
+
+它没有继续展开 Attention 内部的 `QKV projection / RoPE pack / QK / softmax / P pack / PV / WO`，也没有展开 FFN 内部的 `W1/W3/gate/W2`。因此本轮 detail 可以判断 Attention vs FFN 的主次，但还不能决定 Attention 内部下一刀应该砍哪一段。
+
+1p 结果：
+
+```text
+v2-1p-detail:
+  one_step_wall_avg=44217.518ms
+  block_chain=42322.888ms
+  30 blocks 平均:
+    total=1410.040ms
+    attention=764.520ms
+    ffn=589.577ms
+    norm1=15.340ms
+    norm2=15.271ms
+    residual1=9.295ms
+    residual2=9.197ms
+```
+
+占比：
+
+```text
+attention: 54.22%
+ffn:       41.81%
+norm/residual/other 合计约 3.97%
+```
+
+8p 结果：
+
+```text
+v2-8p-detail:
+  one_step_wall_avg=65326.560ms
+  rank_min=64336.109ms
+  rank_max=66184.063ms
+  block_chain by rank:
+    numa8  58525.276ms
+    numa9  59746.879ms
+    numa10 58580.176ms
+    numa11 58907.489ms
+    numa12 59999.421ms
+    numa13 59870.896ms
+    numa14 60240.431ms
+    numa15 60484.396ms
+```
+
+240 个 block 样本平均：
+
+```text
+total=1984.470ms
+attention=926.558ms
+ffn=1000.696ms
+norm1=15.681ms
+norm2=15.587ms
+residual1=9.402ms
+residual2=9.493ms
+unaccounted=7.053ms
+```
+
+占比：
+
+```text
+ffn:       50.43%
+attention: 46.69%
+norm/residual/other 合计约 2.88%
+```
+
+8p 的偶数/奇数 block：
+
+```text
+even blocks:
+  total=1995.236ms
+  attention=931.362ms
+  ffn=1008.127ms
+
+odd blocks:
+  total=1973.703ms
+  attention=921.755ms
+  ffn=993.265ms
+```
+
+结论：v2 之后奇偶 block 已经没有明显系统性差异。mask/shift 不再是可见的一阶瓶颈；多进程下主要压力是 FFN 和 Attention 两个大算子本身。
+
+rank 间分布：
+
+```text
+rank0 numa8:  total=1950.572ms, attention=927.579ms, ffn=965.626ms
+rank1 numa9:  total=1991.132ms, attention=938.669ms, ffn=994.863ms
+rank2 numa10: total=1952.238ms, attention=921.272ms, ffn=973.592ms
+rank3 numa11: total=1963.125ms, attention=922.110ms, ffn=983.688ms
+rank4 numa12: total=1999.736ms, attention=934.443ms, ffn=1008.397ms
+rank5 numa13: total=1995.446ms, attention=956.351ms, ffn=982.142ms
+rank6 numa14: total=2007.595ms, attention=905.656ms, ffn=1045.006ms
+rank7 numa15: total=2015.915ms, attention=906.386ms, ffn=1052.257ms
+```
+
+这说明 NUMA8-15 的 8p 口径比较稳定，长尾不是主要问题。`numa14/15` 的 FFN 略慢，`numa13` 的 attention 略慢，但差距在合理范围内。
+
+与 1p 的差异：
+
+- 1p：Attention 更重，`764.5ms` vs FFN `589.6ms`。
+- 8p：FFN 略重，`1000.7ms` vs Attention `926.6ms`。
+
+这符合之前的经验：多进程下 GEMM/FFN 对 die 内 DDR/HBM/权重读带宽和共享资源更敏感，Attention tiling 本身扩展性相对更好。即使当前 FFN intermediate 已经 tiled 并且部分进 HBM，FFN 的三次大 GEMM 仍然是 8p 下最重部分。
+
+优化判断：
+
+```text
+短期 P0:
+  需要新增更深的 detail 输出，展开 AttentionPipeline 和 FFN 内部分项。
+  当前日志还不能回答 QKV/RoPE/QK/softmax/PV/WO 谁最重，也不能回答 FFN 的 W1/W3/W2 谁最重。
+
+短期 P1:
+  如果不先加更深 detail，盲目做 QKV 直出 packed 风险偏高。
+  因为当前 8p 中 FFN 已经略重于 Attention，单做 Attention 未必给 8p 带来最大收益。
+
+短期 P2:
+  scratch HBM 仍可做，但它只剩约 136 MiB，预期收益可能小于 H0/H1/H2。
+  它的价值更偏向完善 HBM workspace 设计，而不是最大性能收益。
+
+中期:
+  8p/16p 目标下应把 FFN 作为同等优先级优化对象。
+  可优先研究 FFN tile_rows、W1/W3 同 tile 调度、W2 输入布局和 FFN scratch/tile HBM 细节。
+
+中期:
+  Attention 方向仍最有论文价值的是 QKV projection 直出 packed+RoPE layout，取消 fused_qkv。
+  但在动手前需要先知道 Attention 内部 projection/rope/core/wo 的占比。
+```
+
+建议下一步：
+
+```text
+先实现 Phase2C-detail：增加 deep block detail。
+每个 block 输出：
+  Attention:
+    projection_pack_only_ms
+    projection_ms
+    rope_pack_ms
+    attention.wall_ms
+    qk_thread_avg_ms
+    softmax_thread_avg_ms/min/max
+    pv_thread_avg_ms
+    p_pack_thread_avg_ms
+    wo.input_layout_ms
+    wo.projection_ms
+  FFN:
+    w1_ms
+    w3_ms
+    gate_ms
+    w2_ms
+    total_ms
+
+再用 NUMA8-15 跑 8p deep detail。
+```
+
+只有拿到这个 deep detail 后，下一步选择才有足够依据：
+
+- 如果 Attention 的 `projection + rope_pack + wo.input_layout` 很大，做 QKV 直出 packed+RoPE。
+- 如果 Attention core 的 `qk/pv` 很大，继续优化 SME attention core 或 scratch HBM。
+- 如果 `softmax` 很大，考虑 SVE softmax/近似 exp/按 mask 跳过。
+- 如果 FFN 的 `w2_ms` 或 `w1+w3` 主导，优先 FFN tile/GEMM 调度。
+
+### Phase 2B v2 结果分析：HBM hidden slot 明显改善 8p，后续转向 scratch/deconv/QKV 融合
+
+用户拉取日志：
+
+```text
+logs_nova/phase2-b/v2-1p.log
+logs_nova/phase2-b/v2-8p.log
+```
+
+运行配置：
+
+```text
+v2-1p:
+  CPU_BIND=304-339
+  hbm_workspace=1
+  hbm_node=24
+  check_reference=1
+
+v2-8p:
+  NUMA_LIST=8-15
+  MPI_NP=8
+  hbm_workspace=1
+  hbm_node=24..31
+  check_reference=0
+```
+
+正确性：
+
+```text
+v2-1p:
+  nonfinite_dida_output=0
+  checksum_dida_output=3247763017.717733
+  dida_output_vs_stage10:
+    max_abs=1117.609375
+    mean_abs=0.474815932
+    rmse=3.419591769
+    rmse/ref_std=0.008327023%
+
+v2-8p:
+  各 rank nonfinite_dida_output=0
+  各 rank checksum_dida_output=3247763017.717733
+```
+
+该 correctness 与 Phase2A 1p 完全一致，说明 `H0/H1/H2` alias 没有破坏数值语义。
+
+内存统计：
+
+```text
+Phase2B v1:
+  workspace logical=8968.995 MiB
+  workspace capacity=6754.688 MiB
+  DDR capacity bytes=4398449616
+  HBM logical bytes=5006222848
+  HBM physical capacity=2560.000 MiB
+  VmRSS after_workspace_alloc 约 13548.7 MB
+
+Phase2B v2:
+  workspace logical=8968.995 MiB
+  workspace capacity=3772.688 MiB
+  DDR capacity bytes=466289616
+  HBM logical bytes=8938382848
+  HBM physical capacity=3328.000 MiB
+  VmRSS after_workspace_alloc 约 10494.0 MB
+```
+
+变化：
+
+```text
+workspace physical capacity: 6754.688 -> 3772.688 MiB，减少 44.1%
+DDR workspace capacity:      4398.4 MB -> 466.3 MB，减少约 89.4%
+after_workspace_alloc RSS:   13.55 GB -> 10.49 GB，减少约 22.5%
+```
+
+性能：
+
+```text
+v2-1p:
+  one_step_wall=44379.246ms
+  block_chain=42470.085ms
+
+Phase2A v1-1p:
+  one_step_wall=48033.842ms
+  block_chain=46061.125ms
+
+v2-1p 相比 Phase2A v1-1p 提升约 7.6%。
+```
+
+8p 结果：
+
+```text
+v2-8p:
+  rank_avg=65725.296ms
+  rank_min=64763.082ms
+  rank_max=67127.196ms
+```
+
+与历史日志中同 `NUMA8-15` 子集对比：
+
+```text
+Phase2A 12p 中 NUMA8-15 子集:
+  one_step 平均约 77203.028ms
+  block_chain 平均约 70983.084ms
+  block 平均约 2365.563ms
+
+Phase2B v1 12p 中 NUMA8-15 子集:
+  one_step 平均约 69641.861ms
+  block_chain 平均约 63700.460ms
+  block 平均约 2122.733ms
+
+Phase2B v2 8p NUMA8-15:
+  one_step 平均 65725.296ms
+  block_chain 平均约 59982.099ms
+  block 平均约 1999.029ms
+```
+
+收益：
+
+```text
+v2 vs Phase2A 同 NUMA8-15 子集:
+  one_step 提升约 14.9%
+  block_chain 提升约 15.5%
+
+v2 vs Phase2B v1 同 NUMA8-15 子集:
+  one_step 提升约 5.6%
+  block_chain 提升约 5.8%
+  block 平均耗时提升约 5.8%
+```
+
+解释：
+
+- v2 迁移的是 block 内反复读写的 hidden 临时槽，因此收益主要体现在 30 层 Swin block chain，而不是 patch/deconv 等一次性阶段。
+- `token_to_window/window_to_token` 从 4ms 级下降到约 1.5ms，符合 hidden layout copy 读写 HBM 后带宽更好的预期，但这部分绝对耗时很小，不是主收益来源。
+- `block_avg` 从 v1 子集的约 2123ms 降到 v2 的约 1999ms，说明 HBM hidden slot 对 Attention/FFN 主体也有实际帮助。
+- v2-8p 的 rank 分布较健康：`64.76s ~ 67.13s`，没有 NUMA0 那种异常长尾。
+
+当前瓶颈判断：
+
+- v2 后 workspace DDR capacity 已只剩约 466 MB，继续简单“搬大 buffer 到 HBM”的空间已经不大。
+- Swin block 仍占绝大多数 wall time：v2-8p 中 block_chain 平均约 59.98s / one_step 65.73s。
+- 单 block 平均约 2.0s，slowest attention 约 0.95~1.22s，slowest FFN 约 1.22~1.28s。Attention 与 FFN 都是核心瓶颈，不能只优化其中一个。
+
+后续建议优先级：
+
+```text
+P0: 先补一次 v2 block_detail 诊断。
+    需要平均 attention.total / qkv / rope_pack / qk / softmax / pv / wo / ffn 分项，
+    现在只有 summary 的 slowest_attn/slowest_ffn，不足以决定下一刀。
+
+P1: Phase2B v3 迁移 per-thread scratch 到 HBM arena。
+    当前 scratch 仍是 DDR vector/posix allocation，逻辑约 136 MiB。
+    这不一定带来大收益，但能完成 Phase2A HBM plan，且论文叙述上形成完整 workspace tier 管理。
+
+P2: QKV projection 直出 packed+RoPE layout，取消 fused_qkv 中间。
+    当前每层仍写 fused_qkv [80000,4608] 约 703 MiB，再读它做 RoPE+pack。
+    如果把 QKV GEMM 输出直接按 window/head/padded-token layout 写入 packed Q/K/V，并融合 RoPE，
+    可以减少一轮大中间读写，并缩小/释放 slot_L0 中的 fused_qkv 生命周期。
+
+P3: deconv tiled，取消完整 upper_deconv_gemm。
+    当前 upper_deconv_gemm 约 1.39 GiB，占据 slot_L0 尺寸上限。
+    性能上 deconv 只占几百 ms，不是最大瓶颈；但做 tiled 后可把 slot_L0 从 1536 MiB 降下来，
+    给未来 scratch、输入 staging 或更激进的 HBM 预取留空间。
+
+P4: FFN 更深优化。
+    当前 tiled FFN 已减少容量，但 W1/W3/W2 GEMM 仍是大量 BF16 GEMM。
+    后续可尝试 FFN tile_rows sweep、W1/W3 同 tile 内调度融合、或权重/输出 layout 进一步减少写回。
+```
+
+短期推荐下一步：
+
+```text
+先做 P0：给 v2 加/跑 block_detail 汇总脚本或日志解析，明确平均分项。
+如果 attention 的 QKV/RoPE/layout 占比高，优先 P2。
+如果 FFN 占比更高，优先 FFN tile/GEMM 调度。
+如果二者接近，先做 P1 scratch HBM，因为工程风险最低。
+```
+
+### Phase 2B v2：迁移 H0/H1/H2 hidden 临时槽到 HBM，8p 暂定使用 NUMA8-15
+
+用户完成 `swap01` 后继续观察到 NUMA0 仍可能不稳定，因此短期不再把 NUMA0 稳定性作为主线问题处理。后续多进程调优优先使用：
+
+```text
+NUMA_LIST=8-15
+MPI_NP=8
+```
+
+理由是当前机器带宽瓶颈主要发生在 die 内；在规避异常 NUMA0 的前提下，`8-15` 的 8p 结果仍可用于判断单 die/多 die 带宽压力、HBM workspace、Attention/FFN 优化方向。论文中若使用该口径，需要明确写为稳定 NUMA 子集实验，不能直接冒充完整 16p。
+
+本次代码变更把 Phase2A HBM 计划中的 `H0/H1/H2` 三个 hidden 临时槽接入 `fuxi_nova_one_step`：
+
+```text
+slot_H0 256 MiB:
+  patch_gemm / const_gemm
+  norm1_out / wo_input / attention_canonical_output / norm2_out
+  final_block_token_major
+
+slot_H1 256 MiB:
+  patch_middle / const_middle / h_start
+  shifted_attention_input / attention_windows_output / ffn_output
+
+slot_H2 256 MiB:
+  const_embed / after_attention / final_h
+```
+
+这些对象的逻辑大小都是 `[80000,1536] bf16 = 234.375 MiB`，可以放入单个 256 MiB slot。`h0` 仍保留在 DDR，因为它从 patch embed 后一直活到 final AdaLN，但 30 个 Swin blocks 中间不访问；放入 HBM 会长期占用 234 MiB 热容量，收益不明确。
+
+重要 alias 安全点：
+
+- `wo_input` 与 `attention_windows_output` 没有放到同一个 slot，避免 WO GEMM 输入输出别名。
+- shifted block 中 `attention_windows_output` 与 `attention_canonical_output` 分别放在 `H1/H0`，避免 unshift 输入输出别名。
+- `after_attention` 放在 `H2`，`norm2_out` 放在 `H0`，`ffn_output` 放在 `H1`，满足 FFN 前后 residual 的三路输入输出需求。
+
+HBM 物理容量从 v1 的：
+
+```text
+slot_L0 1536 MiB + slot_L1 768 MiB + slot_STATE 256 MiB = 2560 MiB
+```
+
+变为 v2 的：
+
+```text
+slot_L0 1536 MiB + slot_L1 768 MiB + slot_H0/H1/H2 768 MiB + slot_STATE 256 MiB = 3328 MiB
+```
+
+仍低于单 NUMA 4 GiB HBM。由于 16 个 hidden tensor 从 DDR vector 迁移到 3 个 HBM alias slot，预期 `workspace_accounting` 的总 physical capacity 会从 v1 的约 `6754.7 MiB` 降到约 `3772.7 MiB`，但 logical tensor 总量基本不变；变化的本质是 lifetime alias 和 tier 迁移，而不是模型中间语义减少。
+
+`slot_SCRATCH 192 MiB` 暂未迁移，因为当前 per-thread scratch 由 `ProjectionScratch`、`RopeScratch`、`AttentionScratch` 的 `posix_memalign/std::vector` 管理；迁移它需要单独重写 scratch arena 和 memory accounting，适合作为 Phase2B v3。
+
+建议目标机验证：
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-b \
+FUXI_NOVA_LOG_NAME=v2-8p-numa8-15-hbm-hidden.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_MPI_NP=8 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_HBM_NODE=-1 \
+FUXI_NOVA_MEMORY_REPORT=1 \
+FUXI_NOVA_MEMORY_DETAIL=0 \
+scripts/run_one_step_mpi.sh
+```
+
+可选 correctness 只建议 1p 做：
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-b \
+FUXI_NOVA_LOG_NAME=v2-1p-numa8-hbm-hidden-check.log \
+FUXI_NOVA_CPU_BIND=304-339 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_HBM_NODE=-1 \
+FUXI_NOVA_CHECK=1 \
+scripts/run_one_step.sh
+```
+
+本地验证：
+
+```text
+cmake --build build-phase2a-local --target fuxi_nova_one_step -j 8
+bash -n scripts/run_one_step.sh
+bash -n scripts/run_one_step_mpi.sh
+```
+
+结果：本地非 SME 构建通过，脚本语法通过。目标机需要验证 HBM v2 correctness 和 8p 性能。
+
+### Phase 2B 补充诊断：异常限定为 `CPU NUMA0 + HBM16` 配对
+
+用户完成 1p 交叉诊断，结论为：
+
+```text
+CPU NUMA0 + HBM16: 不稳定
+CPU NUMA0 + HBM17: 稳定
+CPU NUMA1 + HBM16: 稳定
+CPU NUMA1 + HBM17: 稳定
+```
+
+这说明问题不是单纯的 NUMA0 计算侧异常，也不是单纯的 HBM16 内存节点异常，而是 `NUMA0 -> HBM16` 这条本地 CPU/HBM 配对路径异常。它也解释了为什么 Stage10-C、Phase2A 或 HBM-off 的 NUMA0 路径可以正常，而 Phase2B 默认自动映射 `0->16` 后出现 attention 长尾。
+
+本次代码变更：
+
+- `fuxi_nova_one_step` 新增 `--hbm-node-map MAP`，格式为 `cpu_numa:hbm_node`，仅在 `--hbm-node -1` 自动推断模式下生效。
+- `scripts/run_one_step.sh` 与 `scripts/run_one_step_mpi.sh` 新增 `FUXI_NOVA_HBM_NODE_MAP`。
+- 默认行为不变：没有设置 map 时仍为 `hbm_node = hbm_node_base + first_cpu / cpu_stride`。
+
+建议的规避策略：
+
+```bash
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_HBM_NODE=-1 \
+FUXI_NOVA_HBM_NODE_MAP=0:17,1:16 \
+scripts/run_one_step_mpi.sh
+```
+
+这里不建议只写 `0:17`，因为 12p/16p 同时包含 NUMA0 和 NUMA1 时，NUMA1 默认也会使用 HBM17，两个 rank 的 Phase2B HBM workspace 可能挤到同一个 4GB HBM 节点上。`0:17,1:16` 是交换 NUMA0/NUMA1 的 HBM 节点；根据交叉诊断，`0+17` 和 `1+16` 都稳定，而且避免 HBM17 双重占用。
+
+论文记录口径：
+
+- 原始 topology 下可以记录 `0->16` 异常作为硬件/拓扑诊断现象。
+- 后续优化对比建议使用固定、可复现的 HBM map，而不是“每轮剔除最慢 rank”。
+- 多进程结果同时保留 `raw max`、`median rank` 和固定 topology 策略，避免只报告有利数字。
+
+## 2026-05-20
+
+### Phase 2B 补充实验：MPI 不是必要条件，更可疑的是 HBM node16/numa0 路径
+
+用户继续拉取：
+
+```text
+logs_nova/phase2-b/v1-12p-repeat1.log
+logs_nova/phase2-b/v1-11p-no-numa0.log
+logs_nova/phase2-b/v1-12p-skip-first-cpu.log
+logs_nova/phase2-b/v1-1p.log
+```
+
+12p 对照：
+
+```text
+v1-12p:
+  avg=69605.386ms, median=69448.538ms, max=85761.925ms
+  慢 rank=rank0/numa0
+
+v1-12p-repeat1:
+  avg=69290.901ms, median=69426.193ms, max=77065.835ms
+  慢 rank=rank0/numa0
+
+v1-12p-skip-first-cpu:
+  avg=69204.103ms, median=69554.370ms, max=76550.027ms
+  慢 rank 仍为 rank0/numa0，跳过首核不能根治。
+
+v1-11p-no-numa0:
+  avg=67629.415ms, median=69481.868ms, max=71590.404ms
+  避开 numa0 后稳定很多，不再出现 85s/77s 级长尾。
+```
+
+更关键的是 `v1-1p.log`：它不是 MPI 路径，而是单进程：
+
+```text
+numactl --physcpubind=0-35 --localalloc ... --hbm-workspace 1
+实际 hbm_node=16
+```
+
+该 1p HBM 路径在 numa0 上极端不稳定：
+
+```text
+block1: block=5344.9ms, attention=4725.6ms
+block2: block=4289.4ms, attention=3629.7ms
+block3: block=5086.3ms, attention=4425.7ms
+block6: block=8047.6ms, attention=7442.4ms
+block7: block=7070.6ms, attention=6444.8ms
+```
+
+对照：
+
+```text
+phase2-a/v1-1p:
+  wall=48033.842ms, max_block=2557.1ms, max_attn=1896.1ms
+
+phase1-b/v33-1p:
+  wall=45661.020ms, max_block=1562.7ms, max_attn=835.8ms
+
+stage10-c/v1:
+  wall=41675.039ms, max_block=1397.9ms, max_attn=774.5ms
+```
+
+判断修正：
+
+- MPI 不是异常的必要条件；非 MPI 1p HBM 也能复现。
+- 当前 CPU 绑核/rankfile 逻辑与 FuxiCpp 基本一致：rankfile slot 使用 `numa*38 .. +threads-1`，launcher 通过 affinity 最小 CPU 推断 NUMA。
+- Nova 额外有 `ThreadTeam` 的 pthread 级显式 pinning，但 `skip-first-cpu` 不能根治，说明“首核”不是主要因素。
+- 当前最可疑的是 Phase2B HBM 路径，尤其是 `numa0 -> hbm_node16`。Stage10-C 与 Phase2A 1p 没有把 Attention 的大中间张量放进 HBM slot，因此它们在 NUMA0 稳定不能证明 HBM16 稳定。
+
+建议下一步做 4 个 1p 诊断：
+
+```text
+A. CPU0-35 + HBM off
+B. CPU0-35 + force hbm_node=17
+C. CPU38-73 + auto hbm_node=17
+D. CPU38-73 + force hbm_node=16
+```
+
+判读：
+
+```text
+如果 A 稳定，说明当前 one_step 生产代码本身不是问题。
+如果 B 稳定而 D 不稳定，基本指向 hbm_node16。
+如果 C 稳定，说明 HBM17/numa1 单进程路径可用。
+如果 A/B 都不稳定，则更像 CPU0-35/numa0 计算侧或系统噪声。
+```
+
+指标口径：
+
+- 工程调优阶段可以同时记录 `raw_avg/raw_max/median/avg_excluding_slowest_rank`。
+- 论文中不建议只报告剔除长尾后的数值；更稳妥是同时报告原始 worst-rank 和剔除已知异常 NUMA 后的 stable-subset，明确说明排除规则。
+
+详细记录见：
+
+```text
+analysis/phase2b_hbm_runtime/v1_12p_analysis.md
+```
+
+### Phase 2B v1-12p：HBM 生效，但 rank0/numa0 出现 attention 长尾
+
+用户拉取日志：
+
+```text
+logs_nova/phase2-b/v1-12p.log
+```
+
+运行配置：
+
+```text
+np=12
+NUMA_LIST=0,1,2,3,8,9,10,11,12,13,14,15
+hbm_workspace=1
+threads=36
+ffn_tiled=1
+ffn_tile_rows=512
+memory_report=1
+```
+
+正确性：
+
+```text
+nonfinite_dida_output=0
+所有 rank checksum_dida_output=3247763017.717733
+```
+
+内存统计每个 rank 一致：
+
+```text
+workspace logical=8968.995 MiB
+workspace capacity=6754.688 MiB
+HBM logical bytes=5006222848
+HBM physical capacity=2560.000 MiB
+```
+
+这说明 HBM slot 已按预期生效：约 4774.3 MiB 的逻辑 HBM 对象通过 alias 复用到 2560 MiB 物理 HBM。
+
+性能：
+
+```text
+Phase2A v1-12p:
+  rank_avg=79549.6ms
+  rank_min=67639.8ms
+  rank_max=129916.6ms
+
+Phase2B HBM v1-12p:
+  rank_avg=69605.4ms
+  rank_min=62374.1ms
+  rank_max=85761.9ms
+```
+
+HBM v1 相比 Phase2A 明显改善平均值和最坏值，但仍有长尾。本次长尾集中在 `rank0/numa0`，不是之前重点观察的 `numa4/numa12`：
+
+```text
+rank0 block26: block=3663.5ms  attention=2988.6ms  ffn=621.6ms
+rank0 block27: block=5076.2ms  attention=4451.2ms  ffn=562.5ms
+rank0 block28: block=8136.9ms  attention=7487.4ms  ffn=596.8ms
+rank0 block29: block=5966.5ms  attention=5373.8ms  ffn=530.2ms
+```
+
+判断：
+
+- 这不像 HBM slot alias 或 correctness 问题；如果是 HBM 绑定错误，应该稳定影响某个算子或所有 rank，而不是只在 `rank0` 后 4 个 block 暴涨。
+- 这不像单纯内存带宽瓶颈；异常 block 中 FFN 反而较快，主要慢在 attention。
+- 更像外部 CPU 抢占、系统噪声、IRQ/ksoftirqd、MPI/launcher 噪声或其他未绑定进程干扰。`numa0` 使用 CPU0-35，通常更容易承载系统 housekeeping。
+
+建议下一步验证：
+
+```text
+1. 用 FUXI_NOVA_SKIP_BUILD=1 重复跑 Phase2B 12p 2-3 次，确认慢 rank 是否固定在 rank0/numa0。
+2. 跑避开 numa0 的对照，例如 FUXI_NOVA_NUMA_LIST=1-3,8-15 的 11p。
+3. 跑保留 numa0 但跳过每个 NUMA 首核的对照，例如 FUXI_NOVA_THREADS=35 FUXI_NOVA_CPUS_PER_RANK=36 FUXI_NOVA_PIN_CPU_OFFSET=1。
+4. 若要证明外部进程干扰，需要加入 OS noise monitor，运行期间采样 rank CPU 范围内的 ps/pidstat。
+```
+
+详细分析见：
+
+```text
+analysis/phase2b_hbm_runtime/v1_12p_analysis.md
+```
+
+### Phase 2B：加入 workspace 内存监控与第一版 HBM slot runtime
+
+本次把 Phase2A-HBM 设计落到 `fuxi_nova_one_step` 生产入口中，先实现保守但可验证的 HBM v1：
+
+```text
+slot_L0 1536 MiB:
+  patch_im2col
+  fused_qkv + attention_packed_output
+  upper_deconv_gemm
+
+slot_L1 768 MiB:
+  packed_q + packed_k + packed_v
+  tiled FFN w1_gate + w3_out
+  lower_deconv_gemm
+
+slot_STATE 256 MiB:
+  block_hidden
+```
+
+默认 `threads=36, ffn_tile_rows=512` 时，迁移到 HBM slot 的逻辑对象合计约 4774.3 MiB；由于生命周期复用，实际 HBM 物理分配为 2560 MiB，理论上比逐对象常驻分配少约 2214.3 MiB。
+
+关键决策：
+
+- 第一版不迁移 `norm1_out/shifted_attn_input/wo_input/after_attn/norm2_out/ffn_output` 等 hidden 临时槽，避免一次性引入过多 alias 语义导致正确性问题难以定位。
+- `patch_im2col`、`fused_qkv`、`upper_deconv_gemm` 复用 `slot_L0`；这些对象生命周期不重叠。
+- packed Q/K/V、tiled FFN 两个 tile、`lower_deconv_gemm` 复用 `slot_L1`；Attention 和 FFN/deconv 生命周期不重叠。
+- `block_hidden` 单独放入 `slot_STATE`，因为它贯穿 30 个 Swin blocks，并且每层都读写。
+- HBM slot 分配后会清零一次，使语义对齐原先 `std::vector(size)` 的零初始化；这只影响初始化阶段，不计入单步推理 wall time。
+- 若 `--hbm-workspace 1` 且 `--hbm-node -1`，程序根据当前 CPU affinity 自动推断 HBM NUMA node：`hbm_node = hbm_node_base + first_allowed_cpu / cpu_stride`，默认即 `16 + first_cpu / 38`。
+- `scripts/run_one_step.sh` 与 `scripts/run_one_step_mpi.sh` 在 `FUXI_NOVA_HBM_WORKSPACE=1` 时自动用 `FUXI_NOVA_ENABLE_NUMA=ON` 编译；如果跳过编译但 binary 不是 NUMA build，程序会显式报错。
+
+新增运行参数：
+
+```text
+--hbm-workspace 0|1
+--hbm-node N
+--hbm-node-base N
+--cpu-stride N
+--memory-report 0|1
+--memory-detail 0|1
+```
+
+新增脚本环境变量：
+
+```text
+FUXI_NOVA_HBM_WORKSPACE
+FUXI_NOVA_HBM_NODE
+FUXI_NOVA_HBM_NODE_BASE
+FUXI_NOVA_CPU_STRIDE
+FUXI_NOVA_MEMORY_REPORT
+FUXI_NOVA_MEMORY_DETAIL
+```
+
+内存监控输出：
+
+- `memory_status`：读取 `/proc/self/status` 的 `VmRSS/VmHWM/VmSize`，用于观察完整进程 RSS 峰值。
+- `workspace_accounting`：统计 `OneStepWorkspace` 具名 tensor 的 logical bytes、DDR vector/scratch capacity bytes、HBM slot physical capacity bytes。
+- `workspace_buffer`：仅在 `--memory-detail 1` 时输出每个 buffer 的明细；MPI 多进程默认不建议打开，避免日志过长。
+
+统计口径说明：
+
+- workspace accounting 对 `OneStepWorkspace` 的 vector capacity、raw scratch 和 HBM slot 是运行时实测/构造期精确统计。
+- 它仍不等于完整 RSS；完整 RSS 还包含输入输出 f32 buffer、`OneStepAssets` 权重与 packed weights、初始化临时权重、MPI runtime、线程栈、动态库和文件缓存。
+- HBM tensor 的 `logical_bytes` 是“被映射到 HBM 的逻辑对象总量”，HBM slot 的 `capacity_bytes` 是真实物理分配量；由于 slot alias，HBM logical 可以大于 HBM physical，这是预期现象。
+
+配套文档：
+
+```text
+analysis/phase2b_hbm_runtime/README.md
+```
+
+本地验证：
+
+```text
+cmake --build build-phase2a-local --target fuxi_nova_one_step -j 8
+bash -n scripts/run_one_step.sh
+bash -n scripts/run_one_step_mpi.sh
+./build-phase2a-local/fuxi_nova_one_step --help
+```
+
+结果：本地非 SME 构建通过，脚本语法通过，CLI 新参数可见。HBM/SME runtime 需要目标机验证。
+
+### Phase 2A-HBM：设计 4 GiB HBM workspace 静态复用方案
+
+用户拉取 Phase2A 结果：
+
+```text
+phase2-a/v1-1p.log:
+  one_step_wall=48033.8ms
+  block_chain=46061.1ms
+  ffn_ms 平均约 582.7ms，attention 有个别 outlier，最大约 1896.1ms。
+
+phase2-a/v1-12p.log:
+  rank_avg=79549.6ms
+  rank_min=67639.8ms
+  rank_max=129916.6ms
+  rank0 后段仍出现 attention 长尾，block29 attention=10514.9ms。
+```
+
+判断：
+
+- Phase2A 的性能与 Phase1-B 基本同量级，1p/12p 的 wall time 差异主要受 Attention outlier 和多进程长尾影响，不能说明 tiled FFN 本身退化。
+- Phase2A 的主要价值是把 `w1_gate + w3_out` 从 1250.0 MiB 降到 288.0 MiB，为 HBM workspace 复用创造空间。
+
+本次生成 HBM workspace 方案：
+
+```text
+analysis/phase2a_hbm_plan/phase2a_hbm_workspace_plan.svg
+analysis/phase2a_hbm_plan/phase2a_workspace_sizes.csv
+analysis/phase2a_hbm_plan/hbm_slots.csv
+analysis/phase2a_hbm_plan/README.md
+analysis/phase2a_hbm_plan/generate_hbm_plan.py
+```
+
+Phase2A 默认 `threads=36, ffn_tile_rows=512` 时，`OneStepWorkspace` 具名逻辑 tensor 合计约：
+
+```text
+8968.9 MiB / 8.76 GiB
+```
+
+因此即使做了 tiled FFN，也不能把当前全部 workspace 独立放进单 NUMA 4 GiB HBM；必须做静态 arena + 生命周期 alias。
+
+推荐 HBM slot：
+
+```text
+slot_L0      1536 MiB  patch_im2col -> fused_qkv/O_packed -> upper_deconv_gemm
+slot_L1       768 MiB  packed Q/K/V -> Phase2A FFN tile -> lower_deconv_gemm
+slot_H0       256 MiB  hidden 临时槽 1
+slot_H1       256 MiB  hidden 临时槽 2
+slot_H2       256 MiB  hidden 临时槽 3
+slot_STATE    256 MiB  block_hidden，30 blocks HBM 常驻
+slot_SCRATCH  192 MiB  Projection/RoPE/Attention scratch
+guard         576 MiB  对齐、页粒度、未来 metadata 和调试余量
+```
+
+主动 HBM 分配合计 3520 MiB / 3.44 GiB，保留 576 MiB guard。
+
+关键决策：
+
+- `patch_im2col` 应进入 HBM，但 patch 结束后必须 alias 给 Attention/deconv 大槽，不能作为独立常驻 vector。
+- `block_hidden` 建议 HBM 常驻，因为它贯穿 30 个 blocks，并且每层都读写。
+- `h0` 默认放 DDR。它虽然从 patch 保留到 final AdaLN，但中间 30 blocks 不访问，放 HBM 会长期占用 234.4 MiB 热容量。
+- `fused_qkv`、packed Q/K/V、Phase2A FFN tile 是 block 内 HBM 优先对象；Attention 与 FFN 生命周期不重叠，应复用 `slot_L1`。
+- `upper_deconv_gemm` 当前完整物化 1.39 GiB，可以复用 `slot_L0`。后续 deconv tiled 后，`slot_L0` 有机会缩小。
+
+关于统计口径：
+
+- 当前 CSV/SVG 对 `OneStepWorkspace` 中具名 tensor 的逻辑元素数是精确的，shape/dtype/元素数来自当前代码常量和构造函数。
+- 这不是完整进程 RSS，也不是 allocator 实测值。未包含 `std::vector::capacity()` 可能大于 `size()` 的实现细节、malloc/libnuma metadata、页对齐、外部 f32 输入输出、`OneStepAssets` 权重和 packed weights、初始化阶段临时权重副本、MPI runtime、线程栈、动态库、文件缓存以及 reference check dump。
+- 如果要精确到运行时内存，需要下一步新增 `WorkspaceAccounting`，打印每个 vector 的 `size/capacity/bytes/tier/numa_node`，并结合 `/proc/self/status` 的 `VmRSS/VmHWM`。
+
+### Phase 2A：FFN tiled 中间内存压缩
+
+本次把 SwinBlock 内部 FFN 从全量物化路径改成默认启用的 row-tiled 流水路径。
+
+原始路径：
+
+```text
+norm2_out
+  -> W1 GEMM -> w1_gate [80000,4096] 625.0 MiB
+  -> W3 GEMM -> w3_out  [80000,4096] 625.0 MiB
+  -> SiLU(w1) * w3，原位写回 w1_gate
+  -> W2 GEMM -> ffn_output [80000,1536]
+```
+
+Phase 2A 路径：
+
+```text
+for each thread-owned row tile:
+  norm2_out[row_tile]
+    -> W1 GEMM -> thread_local_w1_gate [tile_rows,4096]
+    -> W3 GEMM -> thread_local_w3_out  [tile_rows,4096]
+    -> SiLU(w1) * w3
+    -> W2 GEMM -> ffn_output[row_tile]
+```
+
+默认参数：
+
+```text
+--ffn-tiled 1
+--ffn-tile-rows 512
+```
+
+在 `threads=36, tile_rows=512` 下：
+
+```text
+旧 w1_gate + w3_out: 1250.0 MiB
+新 thread-local tile: 288.0 MiB
+理论减少: 962.0 MiB
+```
+
+实现范围：
+
+- `model_sme.h` 新增 `FfnTileScratchView`，`FfnSmeArgs`、`SwinBlockSmeArgs`、`SwinBlockChainSmeArgs`、`DecoderOneStepSmeRuntime` 均携带 tiled FFN 开关和 tile scratch 表。
+- `run_ffn_token_flow()` 在 `args.tiled=true` 时进入 tiled 路径，每个线程使用自己的 `w1_gate/w3_out` tile buffer，按 row tile 执行 W1/W3/gate/W2，再写回全量 `ffn_output`。
+- `OneStepWorkspace` 在 tiled FFN 默认开启时不再分配完整 `w1_gate/w3_out`，而是分配 `threads * ffn_tile_rows * ffn_hidden` 的 tile backing storage。
+- `fuxi_nova_one_step` 新增运行参数 `--ffn-tiled 0|1` 和 `--ffn-tile-rows N`。
+- `scripts/run_one_step.sh` 与 `scripts/run_one_step_mpi.sh` 新增环境变量 `FUXI_NOVA_FFN_TILED`、`FUXI_NOVA_FFN_TILE_ROWS`。
+
+计时口径变化：
+
+- `ffn.total_ms` 仍是真实 FFN wall time。
+- tiled 路径下 `ffn.w1_ms/w3_ms/gate_ms/w2_ms` 是各线程累计子阶段耗时的最大值，不再是全局 barrier wall time；这是因为 tiled 路径没有全局 W1/W3/gate/W2 分段 barrier。
+
+配套说明：
+
+```text
+analysis/phase2a_ffn_tiled/README.md
+```
+
+建议目标机验证：
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-a \
+FUXI_NOVA_LOG_NAME=v1-1p-tile512.log \
+FUXI_NOVA_FFN_TILED=1 \
+FUXI_NOVA_FFN_TILE_ROWS=512 \
+scripts/run_one_step.sh
+
+FUXI_NOVA_LOG_DIR=../logs_nova/phase2-a \
+FUXI_NOVA_LOG_NAME=v1-12p-tile512.log \
+FUXI_NOVA_NUMA_LIST=0-3,8-15 \
+FUXI_NOVA_MPI_NP=12 \
+FUXI_NOVA_FFN_TILED=1 \
+FUXI_NOVA_FFN_TILE_ROWS=512 \
+scripts/run_one_step_mpi.sh
+```
+
+如果性能退化，优先 sweep `FUXI_NOVA_FFN_TILE_ROWS=512/1024/2048`。`1024` 会把 FFN tile buffer 提升到 576.0 MiB，但 kernel 调用次数更少，可能更快。
+
+本地验证：
+
+```text
+cmake --build build-phase2a-local --target fuxi_nova_one_step -j 8
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_phase2a.o
+cmake --build build-phase2a-bench-local -j 8
+```
+
+结果：本地非 SME app/bench 构建通过；`sme_model.cpp` 作为普通 C++ 翻译单元编译通过。目标机 SME runtime 正确性和性能需要用户运行上述脚本验证。
+
+### Phase 1-B v33：生成当前 one-step 物化张量数据流图，确认 HBM 前应先压缩中间内存
+
+用户补充当前 1p 与 12p baseline：
+
+```text
+v33-1p-baseline:
+  one_step_wall=45661.0ms
+  block_chain=43734.3ms
+  even_avg_block=1444.2ms, odd_avg_block=1470.9ms
+
+v33-12p-baseline:
+  rank_avg=76424.0ms
+  rank_min=68526.0ms
+  rank_max=101813.1ms
+  慢 rank 主要在后段 Attention 出现长尾。
+```
+
+本次生成当前生产路径的物化张量数据流图和尺寸表：
+
+```text
+analysis/phase1_b_memory_flow/current_one_step_materialized_tensors.svg
+analysis/phase1_b_memory_flow/workspace_sizes.csv
+analysis/phase1_b_memory_flow/README.md
+analysis/phase1_b_memory_flow/generate_memory_flow.py
+```
+
+关键尺寸来自 `src/app/fuxi_nova_one_step.cpp::OneStepWorkspace` 与 `src/model/sme_model.cpp::run_decoder_one_step_dida_direct`：
+
+```text
+当前 OneStepWorkspace 合计约 9930.9 MiB / 9.70 GiB。
+Embedding/入口阶段 + block_hidden: 2999.9 MiB / 2.93 GiB
+Attention 逻辑中间: 3069.4 MiB / 3.00 GiB
+FFN 逻辑中间: 1718.8 MiB / 1.68 GiB
+Final/deconv: 2006.8 MiB / 1.96 GiB
+Per-thread scratch: 136.1 MiB
+```
+
+最重要的单项中间张量：
+
+```text
+patch_im2col [80000,6886] bf16: 1050.7 MiB
+fused_qkv [80000,4608] bf16: 703.1 MiB
+packed Q/K/V/O [128,24,640,64] bf16: 4 * 240.0 MiB
+w1_gate + w3_out [80000,4096] bf16: 2 * 625.0 MiB
+upper_deconv_gemm [80000,65*144] bf16: 1428.2 MiB
+hidden 类 [80000,1536] bf16: 单个 234.4 MiB，当前有多份常驻。
+```
+
+结论：
+
+- 当前实现仍是“每个逻辑 tensor 一个 `std::vector`”的静态常驻 workspace，不是 lifetime alias 的静态内存池。
+- 单 NUMA HBM 只有 4 GiB，而当前 workspace 约 9.70 GiB，因此不应该直接尝试把完整 workspace 搬进 HBM。
+- HBM 前先做 Attention/FFN/deconv 中间内存压缩是合理的。这样既能让 HBM ablation 更可控，也能减少 DDR/HBM 之间的容量压力和带宽压力。
+- 优先级建议：
+  - P0：FFN 分块/融合，避免完整物化 `w1_gate` 和 `w3_out` 两个 625 MiB buffer。
+  - P1：Attention QKV projection 直出 packed layout，避免 `fused_qkv` 常驻，并逐步合并 O layout 与 WO A-packing。
+  - P2：deconv tiled GEMM + scatter，避免完整物化 1.39 GiB 的 `upper_deconv_gemm`。
+  - P3：建立 lifetime-based static workspace pool，让 patch im2col、Attention、FFN、deconv 的互斥生命周期复用同一批 slot。
+  - P4：在完成 P0/P2 或静态复用后，再把 `block_hidden`、Attention/FFN hot tiles、deconv tile buffer 放入 HBM 做 ablation。
+
+### Phase 1-B v32：确认 die1 问题独立于 35t/36t 与 NUMA 副本路径，新增 die-level memory bench
+
+用户补充目标机实验：
+
+```text
+die0-only 36t:
+  正常。
+
+v31 A: die1-only 36t，pin_cpu_offset=0:
+  完美复现问题。rank1/NUMA5 偏慢，rank0/NUMA4 直接无法启动/无法进入有效 block。
+
+v31 B: die1-only 关闭 duplicated binary/assets:
+  同样完美复现问题。rank1/NUMA5 偏慢，rank0/NUMA4 直接无法启动/无法进入有效 block。
+```
+
+结论更新：
+
+- die1 异常已经基本排除 `35t + pin_cpu_offset=1` 的副作用。
+- die1 异常也基本排除 Nova executable/assets NUMA duplication 路径的副作用。
+- 早期 `0-3` rank0 拖尾和当前 die1 问题应继续视为两类问题：前者主要由 ThreadTeam 主线程参与计算、消除 rank 内超订阅解决；后者跟随物理 die1/NUMA4/5。
+- 论文和性能优化主线先转向稳定的 `12p on die0/2/3`，即 NUMA `0-3,8-15`。die1 作为机器状态/系统层异常单独诊断，不阻塞 Nova 主线。
+
+本次代码改动：
+
+- `RuntimeAllocator` 支持在 `FUXI_NOVA_ENABLE_NUMA=ON` 时对 `RuntimeMemoryTier::DDR + explicit numa_node` 也使用 `numa_alloc_onnode()`，不再只有 HBM 能显式按 NUMA node 分配。
+- `memory_bandwidth_bench` 改为使用生产 `fuxi_nova::ThreadTeam`，让内存测试的线程池语义和 one-step hot path 一致：`threads` 是总计算线程数，主线程参与计算。
+- `memory_bandwidth_bench` 新增参数：
+
+```text
+memory_bandwidth_bench \
+  [stream_mib_per_array=512] \
+  [threads=hardware] \
+  [repeat=10] \
+  [warmup=2] \
+  [layout_windows=128] \
+  [alloc=posix|ddr|hbm] \
+  [numa_node=-1]
+```
+
+- `alloc=posix` 保持原先 `posix_memalign + first-touch` 行为。
+- `alloc=ddr numa_node=i` 显式在 DDR NUMA node `i` 上分配。
+- `alloc=hbm numa_node=16+i` 显式在 HBM NUMA node `16+i` 上分配。
+- 输出增加 `runtime numa_enabled`、当前 CPU、`Cpus_allowed_list`、allocation mode、allocation node、`ThreadTeam` pin map。
+- 新增 `scripts/run_memory_numa_bench.sh`，用于按 NUMA list 顺序运行 DDR/HBM 诊断。
+
+推荐 die1 内存诊断：
+
+```bash
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_MEMORY_TIERS=ddr,hbm \
+FUXI_NOVA_THREADS=36 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=0 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase1-b/v32-memory-die1.log \
+./scripts/run_memory_numa_bench.sh
+```
+
+如果想对齐此前保守运行方式：
+
+```bash
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_MEMORY_TIERS=ddr,hbm \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase1-b/v32-memory-die1-35t-offset1.log \
+./scripts/run_memory_numa_bench.sh
+```
+
+推荐健康 12p 对照：
+
+```bash
+FUXI_NOVA_NUMA_LIST=0-3,8-15 \
+FUXI_NOVA_MEMORY_TIERS=ddr,hbm \
+FUXI_NOVA_THREADS=36 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=0 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase1-b/v32-memory-12p-healthy.log \
+./scripts/run_memory_numa_bench.sh
+```
+
+判定口径：
+
+- 如果 die1 的 DDR/HBM STREAM bandwidth 或 QKV layout-copy bandwidth 明显低于 die0/2/3，说明 Nova 长尾很可能由该 die 的内存/频率/系统状态触发。
+- 如果 memory bench 正常，而 one-step 仍在 die1 挂住，下一步应测 SME GEMM microbench 和 ThreadTeam barrier/static scheduling microbench。
+- 12p 优化主线不等待 die1 结论。后续性能报告可以明确写成“稳定 NUMA 集合：die0/2/3，12 ranks；die1 因机器状态异常单独排除并诊断”。
+
+本地验证：
+
+```text
+cmake -S fuxi_nova -B fuxi_nova/build-memory-local \
+  -DFUXI_NOVA_BUILD_APP=OFF \
+  -DFUXI_NOVA_BUILD_BENCH=ON \
+  -DFUXI_NOVA_BUILD_SMOKE=OFF \
+  -DFUXI_NOVA_ENABLE_SME=OFF \
+  -DFUXI_NOVA_ENABLE_NUMA=OFF
+cmake --build fuxi_nova/build-memory-local --target memory_bandwidth_bench -j 8
+./fuxi_nova/build-memory-local/memory_bandwidth_bench 1 2 1 0 1 posix -1
+```
+
+结果：本地 `NUMA=OFF` 默认 `posix` 路径编译和最小运行通过。目标机 `ddr/hbm` 路径需要 `FUXI_NOVA_ENABLE_NUMA=ON`，由 `run_memory_numa_bench.sh` 自动配置。
+
+补充：用户运行 die1 memory bench 时，第一项 `numa=4 cpu_bind=152-187 tier=ddr alloc_node=4` 直接触发 `Segmentation fault`。这不是 Nova one-step 的 SME kernel 崩溃，而是显式 DDR node=4 分配并进入 memory bench 后崩溃，进一步支持 NUMA4 系统状态异常的判断。
+
+本次补丁：
+
+- `memory_bandwidth_bench` 在 `main()` 开始设置 `std::cout << std::unitbuf`，避免崩溃时关键诊断输出仍留在 stdout buffer 中。
+- `scripts/run_memory_numa_bench.sh` 新增逐项容错：单个 NUMA/tier 失败后输出 `memory_bench_done numa=... tier=... status=...`，默认继续跑后续节点，最后汇总 `memory_bench_failures`。如果要失败即停止，可设置 `FUXI_NOVA_CONTINUE_ON_ERROR=0`。
+
+建议下一轮命令改为同时包含 `posix`：
+
+```bash
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_MEMORY_TIERS=posix,ddr,hbm \
+FUXI_NOVA_THREADS=36 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=0 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase1-b/v32-memory-die1-posix-ddr-hbm.log \
+./scripts/run_memory_numa_bench.sh
+```
+
+判读：
+
+- `posix` 若正常、`ddr node=4` 崩溃，问题更接近 DDR node=4 显式内存分配/页错误/NUMA 内存控制器状态。
+- `posix` 若也在 CPU152-187 上崩溃，问题更接近 NUMA4 CPU/调度/系统状态。
+- `ddr node=4` 崩但 `hbm node=20` 正常，则后续可以考虑 Nova 在问题 NUMA 上强制 HBM workspace 或避开 DDR node=4；但生产主线仍先使用稳定 12p。
+
+用户还补充了 `v31-14p.log`，NUMA list 为 `0,1,2,3,6,7,8,9,10,11,12,13,14,15`，即排除 NUMA4/5、保留 NUMA6/7。解析结果：
+
+```text
+14 ranks 全部有最终 wall 输出。
+wall min=62.94s, max=75.19s, avg=71.32s, max/min=1.195。
+NUMA6: wall=67.44s，完成 30 blocks，但 block1 有一次 4401.7ms attention outlier。
+NUMA7: wall=62.94s，完成 30 blocks，表现正常。
+NUMA8-15: wall≈72.3-75.2s，整体同步。
+```
+
+因此异常范围从“die1 整体”进一步缩小为“NUMA4/5 或 NUMA4/5 相关系统资源”。NUMA6/7 可以参与运行，虽然 NUMA6 偶发 attention outlier，但没有出现 NUMA4/5 那种无法启动或长时间无 `block_done` 的严重问题。
+
+再次补充：用户拉取 `v32-die0.log` 和 `v32-die1.log` 后，发现 die0/die1 的 memory bench 全部项目都以 `status=139` 崩溃：
+
+```text
+v32-die0.log:
+  NUMA0/1/2/3 的 posix/ddr/hbm 共 12 项全部 Segmentation fault。
+
+v32-die1.log:
+  NUMA4/5/6/7 的 posix/ddr/hbm 共 12 项全部 Segmentation fault。
+```
+
+该结果反而说明 memory bench 自身仍有 bug，不能用于判断 NUMA4/5 内存状态。崩溃点发生在 `STREAM-like bandwidth` 打印之后、第一条 bandwidth 结果之前，即进入 first-touch/fill 循环后。
+
+根因定位：
+
+- `memory_bandwidth_bench` 改用生产 `ThreadTeam::run_indexed()` 后，直接把 `elements=512MiB / sizeof(double)=67108864` 作为 `work_items` 传入。
+- `ThreadTeam` 生产实现内部用 `int` 计算分片：`begin = (work_items_ * tid) / threads_`。
+- 对 memory bench 来说，`67108864 * 35 = 2348810240`，超过 32-bit signed int 范围，触发有符号整型溢出，进而产生错误 begin/end 并越界写，导致所有 NUMA/tier 都崩溃。
+- 这不影响 one-step 生产路径，因为生产路径传入 `ThreadTeam` 的 work item 通常是窗口数、block 数或 GEMM 行块数，例如 128、560、1250，远小于溢出范围。
+
+修复：
+
+- `memory_bandwidth_bench::run_team()` 不再把大数组元素数直接传给 `ThreadTeam`。
+- 新逻辑只向 `ThreadTeam` 分发 `team.size()` 个 thread slot，然后在 bench 内部用 `std::size_t` 计算每个 slot 对应的大数组 `[begin,end)`。
+- 这样保留生产 `ThreadTeam` 的线程/绑核语义，同时避免 benchmark 大数组触发 `int` 分片溢出。
+
+本地验证：
+
+```text
+cmake --build fuxi_nova/build-memory-local --target memory_bandwidth_bench -j 8
+./fuxi_nova/build-memory-local/memory_bandwidth_bench 16 8 1 0 2 posix -1
+```
+
+结果：本地 `NUMA=OFF` 下 16MiB/array、8 threads、QKV windows=2 的最小压力测试正常完成，STREAM 和 QKV layout-copy 均输出结果。
+
+需要重新在目标机跑 v32 memory bench。旧的 `v32-die0.log/v32-die1.log` 应标记为“bench bug，无效结果”，不能用于 die0/die1 内存健康性判断。
+
+用户重新拉取 `v32-die0-fixed.log` 和 `v32-die1-fixed.log` 后，fixed memory bench 已全部正常完成：
+
+```text
+v32-die0-fixed:
+  NUMA0-3 posix/ddr/hbm 共 12 项全部 status=0。
+
+v32-die1-fixed:
+  NUMA4-7 posix/ddr/hbm 共 12 项全部 status=0。
+```
+
+STREAM-like 带宽摘要：
+
+```text
+die0 posix:
+  fill avg=127.8 GB/s, copy avg=123.3 GB/s, triad avg=129.5 GB/s, read avg=153.5 GB/s
+die1 posix:
+  fill avg=126.6 GB/s, copy avg=122.6 GB/s, triad avg=130.2 GB/s, read avg=153.6 GB/s
+
+die0 DDR explicit:
+  fill avg=128.0 GB/s, copy avg=128.9 GB/s, triad avg=134.7 GB/s, read avg=153.7 GB/s
+die1 DDR explicit:
+  fill avg=126.7 GB/s, copy avg=128.6 GB/s, triad avg=134.7 GB/s, read avg=153.2 GB/s
+
+die0 HBM explicit:
+  fill avg=281.5 GB/s, copy avg=362.4 GB/s, triad avg=375.0 GB/s, read avg=180.3 GB/s
+die1 HBM explicit:
+  fill avg=275.1 GB/s, copy avg=360.8 GB/s, triad avg=371.5 GB/s, read avg=177.6 GB/s
+```
+
+结论：
+
+- die1 的 DDR/HBM 基础带宽与 die0 同量级，差距通常只有几个百分点，不能解释 `NUMA4/5` 在 one-step 中无法启动或严重长尾的问题。
+- 因此当前没有证据说明 die1 是“内存带宽坏”。更可能的方向是：Nova 生产路径里的 SME kernel、ThreadTeam barrier/同步、某些大算子调度、MPI 进程状态、频率/功耗策略或系统噪声在 NUMA4/5 上被放大。
+- fixed 日志中的 QKV layout-copy 数字不能作为严格多核 layout 带宽依据，因为 STREAM 阶段结束后重新创建第二个 `ThreadTeam` 时，主线程已经被前一个 team pin 到单核，导致第二个 team 的 `pin_map` 退化为全线程同一个 CPU。STREAM 数字不受此影响。
+
+本次追加修复：
+
+- `memory_bandwidth_bench` 改为在 `main()` 中创建一个 `ThreadTeam` 并复用到 STREAM 和 QKV layout-copy 两段，避免第二次构造 `ThreadTeam` 时继承单核 main-thread affinity。
+
+阶段策略：
+
+- 暂停继续追 die1。后续如果生产路径启用 HBM workspace、减少 DDR 中间张量、优化同步后，die1 问题可能自然缓解；如果不缓解，再做 SME GEMM microbench / barrier microbench / per-stage thread timing。
+- 立即进入 `12p = NUMA0-3,8-15` 优化阶段。该配置拓扑规整、结果稳定，适合作为论文主实验的多进程性能口径。
+
+### Phase 1-B v30 分析：多组 NUMA list 实验指向物理 die1 异常
+
+用户拉取多组 `v30-*` 日志后，按显式 NUMA list 做了组合测试。本次解析并生成 timeline 图：
+
+```text
+analysis/phase1_b_v30_numa_timeline/v30-1235679abdef_timeline.svg
+analysis/phase1_b_v30_numa_timeline/v30-048c_timeline.svg
+analysis/phase1_b_v30_numa_timeline/v30-159d_timeline.svg
+analysis/phase1_b_v30_numa_timeline/v30-012389abcdef_timeline.svg
+analysis/phase1_b_v30_numa_timeline/v30_wall_overview.svg
+analysis/phase1_b_v30_numa_timeline/v30_rank_summary.csv
+```
+
+图中每一行标注 `rank / physical NUMA / die=NUMA//4`，横轴使用日志中的 `progress elapsed_ms`，每个 block 用 `block_done elapsed_ms - block_ms -> block_done elapsed_ms` 画出执行区间。
+
+主要结果：
+
+```text
+v30-1235679abdef: NUMA 1,2,3,5,6,7,9,10,11,13,14,15
+  die1 仍有异常：
+  rank3 / NUMA5 / die1 只完成 23 个 block，未输出最终 wall。
+  rank4 / NUMA6 / die1 完成，但 wall=67.2s，且 block28=4007.7ms。
+  NUMA7 完成且正常，说明不是 die1 内每个 NUMA 都完全不可用，但 die1 组明显更不稳定。
+
+v30-048c: NUMA 0,4,8,12
+  rank1 / NUMA4 / die1 进入 block0 后没有任何 block_done。
+  rank0 / NUMA0 / die0 只完成 16 个 block，后续很慢；rank2/NUMA8、rank3/NUMA12 能完成。
+
+v30-159d: NUMA 1,5,9,13
+  rank1 / NUMA5 / die1 进入 block0 后没有任何 block_done。
+  rank0 / NUMA1 / die0 完成但 wall=94.5s，明显异常；rank2/NUMA9、rank3/NUMA13 正常完成。
+
+v30-012389abcdef: NUMA 0,1,2,3,8,9,10,11,12,13,14,15
+  完全排除 die1 后，12p 全部 rank 都能完成。
+  wall 大致在 70.3s 到 80.0s，max/min=1.138，没有出现 die1 相关实验中的 block0 无完成或 90s+ 长尾。
+
+v30-1239abdef:
+  当前本地文件是 0 行空日志，无法解析；用户口头观察为该 9p 组合基本同步完成。
+```
+
+当前判断：
+
+- 结合 `v29` 的 `RANK_NUMA_OFFSET=1` 结果，慢不跟随 MPI rank id，而跟随物理 NUMA/die。
+- `v30` 进一步显示：只要包含 die1 的 NUMA4/NUMA5，就容易出现“进入 block0 后没有 block_done”的严重异常；去掉 die1 后，0/2/3 三个 die 可以稳定完成。
+- 因此问题已经不像 Nova 代码路径、SME kernel、ThreadTeam 单 worker 或 rankfile rank id 的问题，而更像目标机物理 die1 的系统状态、硬件资源、频率/功耗策略、内存控制器、OS 中断/后台任务或 NUMA 绑定环境问题。
+- 需要谨慎表述：日志证明的是“die1 在当前机器/当前环境下系统性异常”，不等价于硬件物理损坏。若要确认，需要跑独立的 die1-only microbench 和系统工具检查。
+
+建议下一步：
+
+```bash
+# 只测 die1，确认 die1 单独运行是否也异常。
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_LOG_NAME=v31-4p-die1-only.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果 die1-only 仍异常，优先跑内存带宽/GEMM microbench 和系统侧检查；如果 die1-only 正常而跨 die 并发异常，则问题更像跨 die 并发、功耗/频率或 MPI/OS runtime 干扰。
+
+生产策略上，在论文时间有限的情况下，可以先把 die1 排除作为稳定性能实验路径，报告 `12p on die0/2/3`，同时保留 `16p` 作为“目标机 die1 异常导致长尾”的诊断结果。若必须给出 16p，后续需要针对 die1 降线程、换 CPU 列表、调整频率/中断绑定或请求目标机系统层排查。
+
+### Phase 1-B v31 补充分析：die0-only 健康、die1-only 异常，且 FuxiCpp 16p 不复现 Nova 长尾
+
+用户补充了只跑 die0 和只跑 die1 的实验，并重新验证 FuxiCpp 最新 16p 可以正常完成。本次把该结果和早期 `0-3` rank0 长尾问题分开判断。
+
+die0/die1 单独运行结果：
+
+```text
+v30-die0.log:
+  NUMA list=0,1,2,3，threads=35，cpus_per_rank=36，pin_cpu_offset=1。
+  rank0/NUMA0 wall=71.08s，30 blocks，avg_block=2169.1ms。
+  rank1/NUMA1 wall=70.77s，30 blocks，avg_block=2160.1ms。
+  rank2/NUMA2 wall=71.11s，30 blocks，avg_block=2168.8ms。
+  rank3/NUMA3 wall=71.23s，30 blocks，avg_block=2174.1ms。
+
+v30-die1.log:
+  NUMA list=4,5,6,7，threads=35，cpus_per_rank=36，pin_cpu_offset=1。
+  rank0/NUMA4 进入运行路径后没有 block_done。
+  rank1/NUMA5 只完成 13 blocks，avg_block=6865.2ms，block12=22026.9ms，其中 attention=21293.1ms。
+  rank2/NUMA6 wall=59.21s，30 blocks，avg_block=1781.9ms。
+  rank3/NUMA7 wall=58.61s，30 blocks，avg_block=1758.5ms。
+```
+
+该结果比 v30 组合实验更直接：die0 单独运行稳定，die1 单独运行不稳定；但 die1 内部并非四个 NUMA 全部同等失败，NUMA6/7 在本轮可以完成，NUMA4/5 明显异常。
+
+早期 `0-3` rank0 拖尾不是当前 die1 问题的同一根因。关键对比：
+
+```text
+v20-mpi-2p:
+  rank0/NUMA0 只完成 4 blocks，avg_block=10755.8ms。
+  rank1/NUMA1 完成，wall=51.04s。
+
+v20-mpi-2p-35t:
+  rank0/NUMA0 只完成 3 blocks，avg_block=9076.2ms。
+  说明仅把线程数降到 35 不能解决当时问题。
+
+v23-4p-pin:
+  rank0/NUMA0 只完成 28 blocks，后段 FFN 多次 9-10s。
+  worker pinning 单独不足以解决。
+
+v24-4p-passive:
+  rank0/NUMA0 虽完成，但 wall=113.29s，明显拖尾。
+  MPI passive wait 单独不足以解决。
+
+v25-4p-mainparticipates:
+  rank0-3 全部完成，wall=72.2-73.9s。
+  这是第一次把 `threads=36` 语义改为“总计算线程数”，主线程作为 tid=0 参与计算，避免 36 worker + 1 main 落在 36 CPU rankfile 上造成超订阅。
+```
+
+因此，对疑点 1 的判断是：早期只跑 `0-3` 时 rank0 拖尾，主要由 ThreadTeam 线程语义/超订阅修复，不是 35t 本身修复。当前 `v30-die0` 使用 `35t + offset=1` 只是更保守的诊断配置；决定性修复发生在 v25 的主线程参与计算和 worker 数量语义调整。
+
+FuxiCpp 最新 16p 对照：
+
+```text
+logs/stage17b/9km-16p-rankfile-bf16.log:
+  启动时 rank0-15 均使用 NUMA duplicated executable，包含 NUMA4/5/6/7。
+  日志显示 MemoryManager DDR node i, HBM node i+16 available。
+  每 rank 申请 DDR 约 7.85GB，HBM 约 3.40GB。
+  Run time: avg=59483.7ms, std=780.5ms, min=57361.2ms, max=60331.6ms，max/min≈1.052。
+  Swin Block: avg=1713.2ms, max=2227.0ms。
+  Attention: avg=1025.5ms, max=1431.0ms。
+  MLP: avg=431.8ms, max=567.0ms。
+```
+
+这说明不能简单写成“die1 硬件损坏”。更准确的表述是：目标机 die1 在 Nova 当前 runtime/hot path 下暴露出严重长尾，但 FuxiCpp 的运行方式能规避或掩盖这个问题。
+
+当前最可能的差异：
+
+- FuxiCpp 热算子主要由 KBLAS/oneDNN/OpenMP 承担，Nova 主要由 persistent `ThreadTeam` 加手写 SME kernel 承担；前者的内部调度、等待策略和分块方式可能对 die 内噪声更不敏感。
+- FuxiCpp 明确把 hidden、attention workspace、FFN intermediate 等热 buffer 放入本地 HBM；Nova 当前 one-step 生产路径基本仍是 DDR workspace。若 die1 的 DDR/内存控制器/频率状态有问题，Nova 会更容易放大该问题。
+- FuxiCpp 的 FFN intermediate 在 HBM 压缩复用策略下减少了 DDR 大中间张量压力；Nova 当前 full-flow 仍保留较大的 DDR 中间张量和手写逐元素路径。
+- FuxiCpp 的 NUMA duplication 运行路径和库链路更完整；Nova 目前默认是 executable-only duplication，未复制/patchelf MPI/KML/系统库。不过当前异常发生在 block hot path 内，不像纯启动或动态链接问题。
+- Nova 的 ThreadTeam 是静态分片和强 barrier 模式，一旦某个 NUMA 的部分线程组、内存带宽或频率异常，rank wall 会直接被长尾线程拖住；FuxiCpp/OpenMP/KBLAS 可能有更细粒度调度或内部补偿。
+
+建议后续验证顺序：
+
+```bash
+# A. die1-only 改回 36t，排除 35t+offset 对 die1 的副作用。
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_THREADS=36 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=0 \
+FUXI_NOVA_THREAD_TIMING=1 \
+FUXI_NOVA_LOG_NAME=v31-4p-die1-only-36t.log \
+./scripts/run_one_step_mpi.sh
+
+# B. die1-only 关闭 duplicated binary/assets，排除副本路径影响。
+FUXI_NOVA_ENABLE_NUMA_DUPLICATION=0 \
+FUXI_NOVA_USE_NUMA_ASSETS=0 \
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_NUMA_LIST=4-7 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_THREAD_TIMING=1 \
+FUXI_NOVA_LOG_NAME=v31-4p-die1-no-dup.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果 A/B 都仍复现 die1 异常，下一步不应继续盲改模型逻辑，而应做 die1-only microbench：本地 DDR/HBM 带宽、SME GEMM 循环、ThreadTeam barrier/静态分片耗时、以及大数组逐元素写回。若 microbench 正常而 full-flow 异常，再优先把 Nova HBM workspace 接入，做 `DDR vs HBM` 的 die1 对照。
+
+### Phase 1-B v29 结论与脚本增强：慢 rank 跟随 NUMA4/NUMA12，加入非连续 NUMA 列表运行
+
+用户完成 `FUXI_NOVA_RANK_NUMA_OFFSET=1` 实验后，结论是慢 rank 从原来的 rank4/rank12 变成 rank3/rank11，但它们仍然对应物理 NUMA4/NUMA12。这说明上一轮判断成立：慢不跟随 MPI rank id，而是跟随具体 NUMA id。
+
+当前重要观察：
+
+- 曾经出现慢问题的 NUMA 包括 NUMA0、NUMA4、NUMA12。
+- 它们都是某个 4-NUMA die 组里的第一个 NUMA。
+- 因此下一步应验证“每个 die 的第一个 NUMA 是否系统性更容易受 OS/MPI/硬件资源干扰”，而不是继续在 rank id 或单个 worker CPU 上排查。
+
+本次增强 `scripts/run_one_step_mpi.sh`：
+
+- 新增 `FUXI_NOVA_NUMA_LIST`，支持显式选择不连续 NUMA。
+- 支持逗号和范围混写，例如：
+
+```text
+FUXI_NOVA_NUMA_LIST=1-3,5-7,9-11,13-15
+```
+
+- 如果设置了 `FUXI_NOVA_NUMA_LIST` 且没有显式设置 `FUXI_NOVA_MPI_NP`，`NP` 默认等于 NUMA 列表长度。
+- 如果显式设置的 `FUXI_NOVA_MPI_NP` 大于列表长度，脚本直接报错，避免同一个 NUMA 被重复使用。
+- `FUXI_NOVA_RANK_NUMA_OFFSET` 在列表模式下仍可用，语义变为：
+
+```text
+rank i -> NUMA_LIST[(i + FUXI_NOVA_RANK_NUMA_OFFSET) % len]
+```
+
+- rankfile 生成、NUMA duplicated binary 检查、NUMA assets 检查都统一调用同一个 `numa_for_rank()` 映射函数。
+- rankfile 的 CPU 起点从硬编码 `numa * 38` 改为 `numa * FUXI_NOVA_CPU_STRIDE`，和 launcher 的 NUMA 推导保持一致。
+
+推荐下一轮测试：跳过每个 4-NUMA die 组的第一个 NUMA，只跑 12p：
+
+```bash
+FUXI_NOVA_NUMA_LIST=1-3,5-7,9-11,13-15 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_LOG_NAME=v30-12p-skip-die-first-numa.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判定：
+
+- 如果 12p 跳过 die-first NUMA 后所有 rank 基本一致，说明慢点大概率和这些 NUMA 的系统角色、OS 噪声、频率/带宽状态或硬件资源分配有关。生产 16p 若必须使用全部 NUMA，就需要继续做系统层规避或把 die-first NUMA 作为低优先/保守线程数 rank。
+- 如果 12p 仍有慢 rank，再看慢是否落在新的 die 内某个固定位置，从而判断是 die 级共享资源竞争，还是某些具体 NUMA 资产/内存放置问题。
+
+### Phase 1-B v28 分析：thread timing 显示 rank4 首个慢块是整组线程变慢，不是单 worker 拖尾
+
+用户拉取 `v28.log` 后，确认本轮参数为：
+
+```text
+np=16 threads=35 cpus_per_rank=36
+pin_workers=1 pin_cpu_offset=1 thread_timing=1
+numa_duplication=1 use_numa_assets=1 dup_copy_libs=0 dup_patchelf=0
+```
+
+启动路径继续健康：所有 rank 都进入 `post_mpi_init`，launcher 使用 executable-only NUMA duplication，且 rank 内 worker 绑核避开每个 rank affinity 的首核。例如 rank4 使用 `153-187`，rank12 使用 `457-491`。
+
+结构化解析结果：
+
+```text
+rank  done  wall_ms  block_chain_ms  avg_block_ms  avg_attn_ms  avg_ffn_ms  first19_avg_ms
+0     30    72039    66109           2203          1082         1050        2237
+1     30    70448    64347           2145          1039         1031        2115
+2     30    72087    66131           2204          1134          994        2216
+3     30    70609    64417           2147          1044         1035        2121
+4     19    NA       NA              3281          1336         1874        3281
+5     30    70220    64230           2141          1011         1062        2107
+6     30    70085    64114           2137          1128          936        2076
+7     30    70270    64285           2143          1074          993        2076
+8     30*   75189    68871           2295          1062*        1144*       2287*
+9     30    75394    69009           2300          1035         1194        2296
+10    30    75219    68944           2298          1165         1045        2289
+11    30    75337    68938           2298          1054         1164        2297
+12    30    92316    85071           2835          1273         1458        3133
+13    30    74512    67838           2261          1013         1177        2281
+14    30    65588    60600           2020          1009          938        2030
+15    30    71903    65266           2175           991         1109        2202
+```
+
+`rank8 block17` 的日志行与 rank10 输出发生 interleave，缺少完整 `elapsed_ms/block_ms` 字段；上表中带 `*` 的 rank8 统计结合 `block_timing_summary` 修正，attention/FFN 均值仍来自可解析的 29 个 block，主要用于观察量级。
+
+和 `v27` 对比：
+
+```text
+rank4: v27 done=16 avg=3813.8ms -> v28 done=19 avg=3281.3ms，仍未跑完整
+rank5: v27 wall=92761.6ms，block28/29 attention 巨型 outlier -> v28 wall=70219.6ms，恢复正常
+rank12: v27 wall=92446.7ms avg=2857.1ms -> v28 wall=92316.2ms avg=2835.3ms，基本不变
+```
+
+rank4 的慢块集中在前半段：
+
+```text
+rank4 block1  block=5170.1ms attn=2290.6ms ffn=2800.4ms
+rank4 block4  block=6034.6ms attn=1536.5ms ffn=4431.5ms
+rank4 block6  block=5994.4ms attn=1871.4ms ffn=4055.8ms
+rank4 block8  block=4251.7ms attn=1437.1ms ffn=2751.5ms
+rank4 block9  block=4161.5ms attn=1094.3ms ffn=2992.2ms
+rank4 block11 block=4093.1ms attn=1122.3ms ffn=2898.7ms
+```
+
+rank4 在 `elapsed=79160.8ms` 进入 `block19` 后，日志末尾没有后续 `block_done`。因此本轮不能得到 rank4 的完整 wall time；只能确定它前 19 个 block 已经明显慢于正常 rank。
+
+rank12 的形态不同：前 18 个 block 基本稳定在 `3.0-3.3s`，之后逐步恢复到 `2.2-2.6s`：
+
+```text
+rank12 block0-17: 多数 block=3050-3250ms
+rank12 block18:   2843.8ms
+rank12 block19:   2666.6ms
+rank12 block22-29:约 2179-2260ms
+```
+
+新增 thread timing 的关键证据：
+
+```text
+rank=4 block=1 block_ms=5170.1
+worst_work_items=1250 worst_tid=19 worst_cpu=172
+worst_max_ms=4506.196 worst_min_ms=4133.944 worst_mean_ms=4321.874
+worst_max_over_mean=1.043
+```
+
+`work_items=1250` 对应 `kTokens / m_block = 80000 / 64` 的大 GEMM 行块调度。这个慢块里最慢线程只比线程均值慢约 `4.3%`，说明 rank4 的首个超慢 block 不是一个 worker 或一个 CPU 独自拖尾，而是整个 rank 的计算线程组都慢。
+
+后续累计统计显示另一次最坏 gap：
+
+```text
+rank=4 block=4..11
+worst_work_items=560 worst_tid=20 worst_cpu=173
+worst_max_ms=1467.827 worst_min_ms=269.026 worst_mean_ms=825.485
+worst_max_over_mean=1.778
+```
+
+`work_items=560` 来自 `team.size() * 16 = 35 * 16` 的 chunked elementwise 路径，可能对应 FFN 内部 SiLU gate 或 hidden add 这类大数组逐元素操作。这里确实存在更明显的线程负载/耗时不均衡，但当前输出是 ThreadTeam 启动以来的累计最坏调用；block4 之后反复出现同一个 `worst_call=93`，不能直接解释每一个后续慢块。
+
+当前判断：
+
+- `pin_cpu_offset=1` 已经排除“每个 rank 第一个 CPU 有噪声”作为主要原因。
+- rank4 的首个慢块是整组线程都慢，排除“单个 bad worker CPU”作为主要原因。
+- rank12 慢但单 block 峰值低于当前 `3500ms` 诊断阈值，所以没有触发 `thread_timing_after_slow_block`；后续需要降低阈值或支持按 block 输出增量 thread timing。
+- 现象更像 NUMA id / die / 内存放置 / 频率或带宽状态导致的 rank 级慢，而不是 Nova 某个具体算子在某个 rank 走错代码路径。
+
+下一轮优先实验：
+
+```bash
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_THREAD_TIMING=1 \
+FUXI_NOVA_RANK_NUMA_OFFSET=1 \
+FUXI_NOVA_LOG_NAME=v29-16p-rank-numa-offset1.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判定标准：
+
+- 如果慢继续出现在 NUMA4/NUMA12 对应的新 rank 上，说明问题跟随 NUMA id，应该转向 NUMA4/NUMA12 的硬件/系统资源状态、内存带宽、频率和 page placement 检查。
+- 如果慢继续出现在 rank4/rank12，说明问题跟随 MPI rank id 或 runtime 行为，需要继续查 MPI rank 角色、launcher 环境和进程启动顺序。
+
+建议的诊断增强：
+
+- 给 `ThreadTeam` 增加“当前 block 增量 thread timing”，避免累计最坏调用反复遮蔽后续 block 的真实最慢调用。
+- 给慢块阈值增加环境变量，例如 `FUXI_NOVA_THREAD_TIMING_SLOW_BLOCK_MS=2500`，这样 rank12 这种稳定 3.1s 的慢 rank 也能触发诊断。
+- 保留一个按 NUMA 分组的 4p/8p 运行模式，例如 `RANK_NUMA_OFFSET=4` 只跑 NUMA4-7，用于判断问题是否只在 16p 全节点并发时出现。
+
+### Phase 1-B v27 分析：35 线程避开首核无效，加入 ThreadTeam per-thread 诊断
+
+用户拉取 `v27.log` 后，确认实验参数已按预期生效：
+
+```text
+np=16 threads=35 cpus_per_rank=36
+pin_workers=1 pin_cpu_offset=1
+rank=4 worker_pin_map=offset=1;0->153,...,34->187
+rank=12 worker_pin_map=offset=1;0->457,...,34->491
+```
+
+也就是说 rank4 已经避开了 CPU152，rank12 已经避开了 CPU456。但问题没有解决，甚至 rank4 的前 16 个 block 平均进一步变慢：
+
+```text
+v26c rank4: 19 blocks, avg_block=3373.9ms
+v27  rank4: 16 blocks, avg_block=3813.8ms
+```
+
+`v27` 关键 rank 汇总：
+
+```text
+rank  done  wall_ms  block_chain_ms  avg_block_ms
+0     30    73660    67798           2259.7
+1     30    70548    64658           2155.0
+2     30    69108    62946           2097.9
+3     30    69178    63005           2099.9
+4     16    NA       NA              3813.8
+5     29    92762    86866           2922.5
+6     30    68692    62718           2090.2
+7     30    68571    62583           2085.8
+8     29    74908    68667           2290.9
+9     30    74930    68661           2285.2
+10    30    74934    68586           2285.9
+11    30    74881    68574           2285.5
+12    29    92447    86161           2857.1
+13    30    72992    66446           2214.4
+14    30    69680    64482           2149.1
+15    30    68492    63533           2117.5
+```
+
+慢块：
+
+```text
+rank5 block28 block=11666.7ms attn=10969.0ms ffn=643.1ms
+rank5 block29 block= 7170.8ms attn= 6459.9ms ffn=647.3ms
+rank4 block6  block= 6023.8ms attn= 2349.0ms ffn=3602.2ms
+rank4 block2  block= 5067.0ms attn= 1940.7ms ffn=3064.7ms
+rank4 block1  block= 4533.0ms attn= 2231.5ms ffn=2227.2ms
+rank12 多数前半 block 稳定在 3.0-3.3s
+```
+
+判断更新：
+
+- “每个 rank affinity 的第一个 CPU 有噪声”不是主要解释；避开首核后 rank4/rank12 仍慢。
+- 问题更像 NUMA/die 级资源状态、某些 worker/tid 被拖慢，或内存/带宽/频率状态在特定 NUMA 组上异常。
+- rank5 的 `block28/29` 是 attention 巨型 outlier，和 v26c 的 rank5 `block28` FFN outlier 不同，说明 outlier 不完全绑定某个算子，而可能是某个线程或系统状态在某段时间异常。
+
+本次加入 ThreadTeam 级 per-thread 计时诊断：
+
+- 新增环境变量：
+
+```bash
+FUXI_NOVA_THREAD_TIMING=1
+```
+
+- 默认关闭，不影响常规性能。
+- 开启后，`ThreadTeam` 会聚合每次 `run_indexed()` 中每个 tid 的耗时，最终输出：
+
+```text
+rank=X thread_timing calls=... worst_call=... worst_tid=... worst_cpu=...
+top_total_tid=tid(cpu):total=...:max=...:slowest=...
+```
+
+- 如果某个 block 超过 `3500ms`，并且 `--progress 1`，会立即输出：
+
+```text
+rank=X thread_timing_after_slow_block block=... block_ms=... thread_timing ...
+```
+
+这样即使用户中途停止运行，rank4 的慢块之后也能看到是哪个 tid/cpu 成为最慢线程。
+
+下一轮建议：
+
+```bash
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_THREAD_TIMING=1 \
+FUXI_NOVA_LOG_NAME=v28-16p-thread-timing.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判读：
+
+- 如果 rank4 的 `worst_tid/worst_cpu` 或 `top_total_tid` 固定集中在一两个 CPU，说明是 worker 级 straggler，可继续做避开具体 CPU 或动态任务切分。
+- 如果 rank4/rank12 的所有 tid 都整体变慢，说明是 NUMA/die 级资源状态，下一步应做 `FUXI_NOVA_RANK_NUMA_OFFSET=1`、die 分组运行、以及每 NUMA 内存带宽/GEMM microbench 对照。
+
+### Phase 1-B v26c 分析：启动问题解决，16p straggler 仍指向 rank/NUMA 内 CPU 噪声
+
+用户拉取 `v26c.log` 后，确认上一轮 executable-only NUMA duplication 已经解决启动问题：
+
+```text
+copy_libs=0 dependency_count=0 patchelf=<disabled>
+[fuxi-nova-numa] ... chdir_assets=0
+rank_env=... progress=pre_mpi_init
+rank=... size=16 progress=post_mpi_init
+```
+
+这说明：
+
+- `MPI_Init_thread()` 已经能在 duplicated executable + per-NUMA asset root 模式下正常完成。
+- `patchelf`、复制 MPI/system 动态库、launcher `cd` 到 asset 目录这三类启动风险已经基本排除。
+- 后续问题重新回到 16p 运行时 straggler。
+
+解析 `v26c.log` 的 block 级结果：
+
+```text
+rank  done  wall_ms  block_chain_ms  first19_avg_ms
+0     30    73528    67632           2299
+1     30    70181    64066           2133
+2     30    70163    64042           2144
+3     30    70325    64203           2141
+4     19    NA       NA              3374
+5     30    82294    76438           2241
+6     30    69634    63495           2090
+7     30    69430    63183           2083
+8     30    76555    70304           2361
+9     30    76883    70604           2364
+10    30    76858    70579           2360
+11    30    76726    70462           2358
+12    30    95819    89945           3336
+13    30    80992    74150           2568
+14    30    76634    71285           2457
+15    30    69081    63545           2109
+```
+
+几个关键现象：
+
+- rank4 从 block0 开始就明显偏慢，不是“其它 rank 完成后才变慢”的 post-barrier 干扰形态。它前 19 个 block 平均 `3374ms`，而正常 rank 多在 `2100-2350ms`。
+- rank12 也稳定偏慢，完整 30 层 wall 达到 `95.8s`，前 19 个 block 平均 `3336ms`。
+- rank5 有一个单点 FFN outlier：
+
+```text
+rank5 block28 block=10186.7ms attn=966.5ms ffn=9163.0ms
+```
+
+- rank4 的慢既出现在 attention，也出现在 FFN，例如：
+
+```text
+rank4 block1 block=4804.1ms attn=2295.0ms ffn=2431.0ms
+rank4 block2 block=4799.2ms attn=1868.9ms ffn=2869.7ms
+rank4 block4 block=4276.1ms attn=1200.4ms ffn=3019.8ms
+rank4 block17 block=3819.6ms attn=2436.7ms ffn=1306.3ms
+```
+
+判断：
+
+- NUMA duplication 启动问题已经解决，但 16p straggler 没有消失，所以它不主要来自共享 executable、动态库 patch 或共享 asset 路径。
+- rank4/rank12 的慢是“跨算子、跨 block 的系统性慢”，不是某个特定 kernel 的单一 bug。attention 和 FFN 都慢，说明更像 rank 内某个 worker CPU 被干扰、降频、迁移成本或系统线程/中断占用，而不是某一段代码只在 rank4 走错路径。
+- 当前 `ThreadTeam` 会把 `threads=36` 精确绑满 rankfile 给出的 36 个 CPU。这样没有给 MPI runtime、系统线程、中断或其它噪声留下空闲 CPU；如果某个 NUMA 的首核承担额外系统负载，那么每个 stage 都会等待该 tid 完成，长尾会被放大到整个 block。
+
+本次新增诊断/规避选项：
+
+- `ThreadTeam` 新增 `FUXI_NOVA_PIN_CPU_OFFSET`。
+- 默认仍为 `0`，保持旧行为。
+- 若设置：
+
+```bash
+FUXI_NOVA_THREADS=35
+FUXI_NOVA_CPUS_PER_RANK=36
+FUXI_NOVA_PIN_CPU_OFFSET=1
+```
+
+则每个 rank 的计算线程使用 affinity 内第 2 到第 36 个 CPU，保留第 1 个 CPU 给系统/MPI 噪声。例如 rank4 会使用 `153-187`，避开 `152`。`worker_pin_map` 会输出 `offset=1;0->153,...` 便于确认。
+
+下一轮建议优先跑：
+
+```bash
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_PIN_CPU_OFFSET=1 \
+FUXI_NOVA_LOG_NAME=v27-16p-35t-offset1.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判定：
+
+- 如果 rank4/rank12 显著恢复，说明问题大概率来自每个 rank affinity 首核上的系统/MPI 噪声；后续生产可以固定保留 1 个 spare CPU，或进一步寻找具体噪声源。
+- 如果 rank4 仍慢，再跑 `FUXI_NOVA_PIN_CPU_OFFSET=2` 或 `FUXI_NOVA_RANK_NUMA_OFFSET=1`。前者判断是否是某个具体 CPU，后者判断慢是否跟随 NUMA id 而不是 rank id。
+
+### Phase 1-B v26b 修正：进一步排除 `MPI_Init` 前后的 launcher/CWD/动态库因素
+
+用户拉取 `v26b.log` 后，日志显示上一轮保守 duplication 已经生效：
+
+```text
+dup_patchelf=0 dup_include_mpi_libs=0 dup_include_system_libs=0
+dependency_count=9 patchelf=<disabled> include_mpi_libs=0 include_system_libs=0
+```
+
+launcher 的 CPU affinity 解析也已经正常，例如：
+
+```text
+[fuxi-nova-numa] rank=4 numa=4 cpu_affinity=152-187 ...
+```
+
+但仍然没有看到 `fuxi_nova_one_step` 进入应用后的输出，MPI 继续报告某个进程非零退出。这说明问题已经不是 `patchelf` 改写 NEEDED，也不是中文 `taskset` 输出污染，而更可能出在以下两类：
+
+- launcher `exec` 后，应用在 `MPI_Init_thread()` 内失败或被 MPI runtime abort。当前程序第一条应用输出在 `MPI_Init_thread()` 之后，所以旧日志无法区分“动态加载失败”和“MPI 初始化失败”。
+- Nova launcher 为了使用 per-NUMA assets，在 `exec` 前 `cd` 到了 `numa_assets/numa_<id>`。FuxiCpp launcher 没有这样做；如果 HMPI/OpenMPI 初始化依赖启动时工作目录或相对插件路径，这会让 Nova 与 FuxiCpp 的启动语义不一致。
+
+本次修正：
+
+- `scripts/fuxi-nova-numa-launch.sh`：
+  - 默认不再 `cd` 到 per-NUMA asset 目录，而是保持工作目录在项目根目录。
+  - 启用 assets duplication 时导出 `FUXI_NOVA_RANK_ASSET_DIR=<numa asset dir>`。
+  - 保留 `FUXI_NOVA_NUMA_CHDIR_ASSETS=1` 作为旧行为回退。
+- `src/app/fuxi_nova_one_step.cpp`：
+  - 应用启动并完成 `MPI_Init_thread()` 后，把 `data/`、`model_buffers/`、`weights/weights_f32` 等相对路径重定位到 `FUXI_NOVA_RANK_ASSET_DIR`。
+  - 新增 `FUXI_NOVA_MPI_INIT_DEBUG=1` 诊断输出，打印 `pre_mpi_init` 和 `post_mpi_init`。若只看到前者，说明失败在 `MPI_Init_thread()`；若两者都看不到，说明失败在动态加载或 exec 阶段。
+- `scripts/duplicate_numa_binary.sh`：
+  - 新增 `FUXI_NOVA_DUP_COPY_LIBS`，默认 `0`。
+  - 默认只复制 executable，不复制任何动态库，并清理旧的 per-NUMA `lib/` 目录，避免上一轮复制留下的 `LD_LIBRARY_PATH` 污染。
+  - 如果后续确实需要复制非 MPI/system 库，可显式设置 `FUXI_NOVA_DUP_COPY_LIBS=1`。
+- `scripts/run_one_step_mpi.sh`：
+  - 默认 `FUXI_NOVA_MPI_INIT_DEBUG=1`。
+  - 默认 `FUXI_NOVA_NUMA_CHDIR_ASSETS=0`。
+  - 编译后 duplication 默认 executable-only。
+
+下一轮推荐：
+
+```bash
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v26c-16p-numadup-exeonly.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判读方式：
+
+- 若日志出现 `pre_mpi_init` 但没有 `post_mpi_init`，说明问题集中在 HMPI/OpenMPI 初始化与 launcher/exec 环境的交互。
+- 若出现 `post_mpi_init` 且进入 `progress=start`，说明启动问题解决，后续再看 16p 性能是否仍有 rank4/rank5 straggler。
+- 若仍然没有 `pre_mpi_init`，下一步应开启 `FUXI_NOVA_NUMA_LAUNCH_DEBUG=1` 看 duplicated executable 的 `ldd`，并尝试 `FUXI_NOVA_ENABLE_NUMA_DUPLICATION=0` 与 `FUXI_NOVA_USE_NUMA_ASSETS=0` 分离定位。
+
+### Phase 1-B v26 修正：NUMA duplication 运行前 preflight 与 MPI/系统库排除
+
+用户拉取 `v26-16p.log` 后，日志显示：
+
+- 编译和 `duplicate_numa_binary.sh` 成功。
+- launcher 已经为 rank0-rank13 打印了 NUMA 选择，例如 rank4 正确选择 `numa_4`。
+- 但没有看到 `fuxi_nova_one_step` 进入 `main()` 后的配置输出，MPI 只报告“1 process returned a non-zero exit code”。
+
+这说明错误发生在 launcher `exec` duplicated binary 之后、应用 `main()` 输出之前。最可疑的不是模型代码，而是：
+
+- 某些 NUMA 的 asset/binary 副本缺失，但旧脚本只在 mpirun 前检查了 `numa_0`。
+- binary duplication 复制并 patchelf 了 MPI/HMPI 或 glibc 系统库，导致 rank 在 `MPI_Init_thread()` 前后失败。FuxiCpp 的 duplication 对它自己的链接环境可用，但 Nova 这里使用 HMPI + 新 app，默认复制/patch MPI runtime 风险更高。
+
+修正：
+
+- `scripts/run_one_step_mpi.sh`：
+  - mpirun 前按实际 `NP` 和 `RANK_NUMA_OFFSET` 检查所有参与 rank 的 `numa_<id>/fuxi_nova_one_step`。
+  - 如果启用 `FUXI_NOVA_USE_NUMA_ASSETS=1`，也检查所有参与 rank 的 asset 目录。
+  - 新增 `FUXI_NOVA_NUMA_LAUNCH_DEBUG=1`，用于在 launcher `exec` 前打印 `ldd`。
+- `scripts/fuxi-nova-numa-launch.sh`：
+  - 优先从 `/proc/self/status` 读取 `Cpus_allowed_list`，避免 `taskset` 的中文 locale 输出污染 affinity 字符串。
+- `scripts/duplicate_numa_binary.sh`：
+  - 默认 `FUXI_NOVA_DUP_PATCHELF=0`，不再主动改 NEEDED 项。
+  - 默认 `FUXI_NOVA_DUP_INCLUDE_MPI_LIBS=0`，不复制/patch `libmpi/libopen-rte/libopen-pal/libhwloc/libpmix/libucx/libucc` 等 MPI runtime 相关库。
+  - 默认 `FUXI_NOVA_DUP_INCLUDE_SYSTEM_LIBS=0`，不复制/patch `libc/libm/libpthread/libdl/librt/ld-linux` 等 glibc/system runtime。
+  - 如果后续确实需要完全复刻 FuxiCpp 的“所有依赖本地化”，可以显式设置：
+
+```bash
+FUXI_NOVA_DUP_PATCHELF=1
+FUXI_NOVA_DUP_INCLUDE_MPI_LIBS=1
+FUXI_NOVA_DUP_INCLUDE_SYSTEM_LIBS=1
+```
+
+推荐下一轮先使用更保守的 duplication：
+
+```bash
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v26b-16p-numadup-safe.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果仍然在 `main()` 前失败，打开 launcher 动态库诊断：
+
+```bash
+FUXI_NOVA_NUMA_LAUNCH_DEBUG=1 \
+FUXI_NOVA_MPI_NP=1 \
+FUXI_NOVA_LOG_NAME=v26b-1p-launch-debug.log \
+./scripts/run_one_step_mpi.sh
+```
+
+### Phase 1-B v26：引入 FuxiCpp 风格 NUMA duplication 运行框架
+
+用户拉取 `v25` 后，现象更新：
+
+- 4p 已经明显改善，说明 `ThreadTeam` 主线程参与计算、消除 `36 worker + 1 main` 过量订阅是有效的。
+- 16p 仍然不稳定，固定表现为 rank4/rank5 所在 die 组异常。
+- 1p 默认脚本 `run_one_step.sh` 确认不是 MPI 构建，它使用 `FUXI_NOVA_ENABLE_MPI=OFF`。如果要测试“1p 但走 MPI binary”，应使用 `FUXI_NOVA_MPI_NP=1 ./scripts/run_one_step_mpi.sh`。
+- `v25-1p-mainparticipates.log` 中前 10 个 block 变慢、后面恢复，说明 `ThreadTeam` 语义修正后还存在冷启动/主线程参与计算带来的局部调度变化，需要继续观察；但这不影响继续排查 16p 固定 rank/die 异常。
+
+对比 FuxiCpp 后，本次引入 NUMA duplication 运行框架：
+
+- 新增 `scripts/duplicate_numa_binary.sh`：
+  - 输入一个 executable。
+  - 使用 `ldd` 收集传递依赖。
+  - 为每个 NUMA 创建 `numa_<id>/`。
+  - 复制 executable 到 `numa_<id>/`。
+  - 复制依赖库到 `numa_<id>/lib/`。
+  - 如果有 `patchelf`，则把 executable 和依赖库的 NEEDED 项替换为本地 `lib/` 下的副本。
+  - 默认 `FUXI_NOVA_DUP_MODE=copy`，也支持 `hardlink`/`symlink` 作为快速诊断模式，但真正隔离应使用 copy。
+- 新增 `scripts/duplicate_numa_assets.sh`：
+  - 默认复制 `data weights weights_f32 model_buffers` 到 `build-one-step-mpi/numa_assets/numa_<id>/`。
+  - 支持 `FUXI_NOVA_DUP_INCLUDE_DUMP=1` 额外复制 `dump/stage10_c`。
+  - 支持 `copy/hardlink/symlink` 三种模式。
+  - 默认不删除旧文件；如果需要同步删除，设置 `FUXI_NOVA_DUP_DELETE=1`。
+- 新增 `scripts/fuxi-nova-numa-launch.sh`：
+  - rank 启动后读取当前 CPU affinity。
+  - 用 `min_cpu / FUXI_NOVA_CPU_STRIDE` 推导 NUMA id，默认 stride=38。
+  - 选择 `FUXI_NOVA_NUMA_BINARY_ROOT/numa_<id>/fuxi_nova_one_step`。
+  - 如启用 `FUXI_NOVA_USE_NUMA_ASSETS=1`，进入 `FUXI_NOVA_NUMA_ASSET_ROOT/numa_<id>/` 后再执行程序，使相对路径 `data/`、`weights/`、`weights_f32/`、`model_buffers/` 自动指向该 NUMA 的资产副本。
+  - 设置 `LD_LIBRARY_PATH=<numa binary lib>:$LD_LIBRARY_PATH`，作为无 patchelf 时的 fallback。
+- `scripts/compile.sh`：
+  - 新增 `FUXI_NOVA_ENABLE_NUMA_DUPLICATION=1`。
+  - 编译目标完成后自动调用 `duplicate_numa_binary.sh`。
+- `scripts/run_one_step_mpi.sh`：
+  - 默认 `FUXI_NOVA_ENABLE_NUMA_DUPLICATION=1`。
+  - 默认 `FUXI_NOVA_USE_NUMA_ASSETS=1`。
+  - 默认 binary root 为 `<build-dir>/noshared_libraries`。
+  - 默认 asset root 为 `<build-dir>/numa_assets`。
+  - 如果设置 `FUXI_NOVA_PREPARE_NUMA_ASSETS=1`，运行前自动调用资产 duplication；否则要求用户先显式运行资产 duplication 脚本。
+  - MPI 启动时不再直接执行 `fuxi_nova_one_step`，而是执行 `fuxi-nova-numa-launch.sh`。
+
+推荐目标机流程：
+
+```bash
+# 资产复制一般只需要做一次。真实隔离建议 copy，不建议 hardlink/symlink。
+FUXI_NOVA_DUP_MODE=copy \
+FUXI_NOVA_NUMA_ASSET_ROOT=/root/shy/fuxi_nova/build-one-step-mpi/numa_assets \
+./scripts/duplicate_numa_assets.sh
+```
+
+```bash
+# 编译并自动复制 executable + shared libs，然后使用 NUMA launcher 启动。
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v26-16p-numadup.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果只想先测 binary/lib duplication，不使用资产副本：
+
+```bash
+FUXI_NOVA_USE_NUMA_ASSETS=0 \
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v26-16p-binonly.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判定目标：如果 NUMA duplication 后 rank4/rank5 不再固定落后，说明异常与共享 executable/shared-library/asset page 或动态运行库全局状态相关；如果仍然固定 rank4/rank5，则下一步应更细地检查 die1 对应 NUMA 的硬件状态、页分配位置、HBM/DDR first-touch 和 worker 级 per-thread timing。
+
+### Phase 1-B v25：ThreadTeam 改为主线程参与计算，对齐 FuxiCpp/OpenMP 线程语义
+
+对比 FuxiCpp `scripts-shy/run-bf16.sh` 和历史 16p 日志后，发现 Nova 和 FuxiCpp 的线程语义有一个关键差异：
+
+- FuxiCpp 使用 `OMP_NUM_THREADS=36`，OpenMP team 的总线程数是 36，主线程也参与计算。
+- Nova 之前 `--threads 36` 表示创建 36 个 persistent worker，主线程只负责等待 `cv_done_`。因此每个 rank 实际是 36 个计算 worker + 1 个主线程，共 37 个线程竞争 rankfile 给出的 36 个 CPU。
+
+这会在 36 核 cpuset 上形成过量订阅。主线程虽然多数时间在等待，但它仍会被调度到某个 worker CPU 上，尤其 MPI 多进程同时运行时，可能周期性抢占某个 worker，进而被 `ThreadTeam::run_indexed()` 的“等待所有 worker”放大成整个 GEMM/FFN/Attention stage 的长尾。`v24` 中 4p rank0 的后几个 block 主要慢在 FFN，形态上符合“某个 worker 被严重拖慢，整个 stage 等它”的特征。
+
+代码调整：
+
+- `ThreadTeam` 的 `threads` 语义改为“参与计算的总线程数”：
+  - 调用 `run_indexed()` 的主线程作为 `tid=0` 执行第一段 work。
+  - 构造函数只创建 `tid=1..threads-1` 的 persistent worker。
+  - `threads=36` 时总执行线程数就是 36，不再是 37。
+- worker 绑核逻辑同步调整：
+  - `tid=0` 的主线程也会被固定到当前 affinity mask 内的第一个 CPU。
+  - `tid=1..threads-1` 分别固定到后续 CPU。
+  - `worker_pin_map` 中的 `0->cpu` 现在表示主线程计算线程，不再表示额外 worker。
+- `scripts/run_one_step_mpi.sh` 补齐 FuxiCpp 运行环境中的 OpenMP 变量：
+
+```text
+OMP_PROC_BIND=close
+OMP_PLACES=cores
+OMP_DYNAMIC=false
+OMP_MAX_ACTIVE_LEVELS=1
+OMP_SCHEDULE=static
+```
+
+虽然 Nova 热路径使用内部 `ThreadTeam` 而不是 OpenMP，这些变量仍有助于保持 MPI/运行库/KML 相关环境和 FuxiCpp 一致，避免被隐式库线程策略干扰。
+
+FuxiCpp 对照日志：
+
+- `logs/stage17b/9km-16p-rankfile-bf16.log` 的全局统计显示 16p 步调较一致：
+
+```text
+Run time avg=59483.7ms, std=780.5ms, min=57361.2ms, max=60331.6ms, max/min=1.052
+Swin Block avg=1713.2ms, max=2227.0ms, max/avg=1.30
+MLP avg=431.8ms, max=567.0ms, max/avg=1.31
+Attention avg=1025.5ms, max=1431.0ms, max/avg=1.40
+```
+
+- 相比之下，Nova `v24-4p-passive.log` 中 rank0 在 block26-29 的 FFN 达到 9.7-10.3s，已经不是正常的 16p 抖动范围。
+
+下一轮建议：
+
+```bash
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_LOG_NAME=v25-4p-main-participates.log \
+./scripts/run_one_step_mpi.sh
+
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v25-16p-main-participates.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果这一步显著改善，则说明主要问题是 Nova 自建线程池和 OpenMP 线程语义不一致导致的 rank 内过量订阅。如果仍然固定 rank0/rank4 异常，下一步再引入 FuxiCpp 式 NUMA duplication launcher，让每个 rank 使用独立的 binary/shared-library 副本。
+
+### Phase 1-B v24：post-iteration MPI passive wait，降低快 rank 等待对慢 rank 的干扰
+
+`v23` 开启 `ThreadTeam` worker 绑核后，1p 恢复正常，但 4p/16p 仍出现“快 rank 完成后，慢 rank 后续 block 突然极慢”的现象。日志显示：
+
+- 4p 中 rank2/rank3/rank1 在约 71-74s 完成后进入 post barrier，rank0 后续 block22-27 的 FFN 从约 1s 级变为 7.7-10.3s。
+- 16p 中 rank6/rank7 等先完成后，rank4/rank5 出现极端 outlier：rank4 block17 FFN 约 29.4s，rank5 block28 attention 约 22.9s。
+
+判断：这不像 `run_one_step()` 内部显式通信导致，因为 hot path 没有 rank 间通信；更像快 rank 在 `MPI_Barrier` 中 aggressive polling，污染同一 die/NUMA 组内仍在计算的慢 rank。由于机器是 16 NUMA 分布在 4 个 die 上，快 rank 等待时的忙等会消耗 CPU、cache/coherence fabric、功耗/频率预算和可能的共享内存路径。
+
+代码调整：
+
+- `src/app/fuxi_nova_one_step.cpp`：
+  - `MpiSession` 新增 `post_iteration_barrier()`。
+  - pre-iteration barrier 仍使用普通 `MPI_Barrier`，用于同步起跑。
+  - post-iteration barrier 在 `FUXI_NOVA_MPI_PASSIVE_WAIT=1` 时改为：
+
+```text
+MPI_Ibarrier
+while not done:
+  MPI_Test
+  sleep(FUXI_NOVA_MPI_POLL_US)
+```
+
+  - 默认 sleep 间隔由 `FUXI_NOVA_MPI_POLL_US` 控制，默认 1000us。若设为 0，则使用 `std::this_thread::yield()`。
+  - `print_config()` 输出 `mpi_passive_wait` 和 `mpi_poll_us`，方便确认日志对应的是新路径。
+- `scripts/run_one_step_mpi.sh`：
+  - 默认 `FUXI_NOVA_MPI_PASSIVE_WAIT=1`。
+  - 默认 `FUXI_NOVA_MPI_POLL_US=1000`。
+  - 通过 `mpirun -x` 把两个环境变量传给每个 rank。
+
+下一轮建议：
+
+```bash
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_LOG_NAME=v24-4p-passive.log \
+./scripts/run_one_step_mpi.sh
+
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v24-16p-passive.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果要做 active wait 对照：
+
+```bash
+FUXI_NOVA_MPI_PASSIVE_WAIT=0 \
+FUXI_NOVA_MPI_NP=4 \
+FUXI_NOVA_LOG_NAME=v24-4p-active.log \
+./scripts/run_one_step_mpi.sh
+```
+
+判定标准：如果 passive wait 后，慢 rank 在其它 rank 进入 `before_post_barrier` 后不再出现 10-30s 级 block outlier，则可以确认上一轮长尾主要是 MPI active wait 对热计算 rank 的测量干扰，而不是模型热路径本身失控。
+
+### Phase 1-B v23：ThreadTeam worker 级 CPU 绑核
+
+针对 `v22` 中“慢 rank 不固定、attention/FFN 都可能出现长尾”的现象，生产路径加入 `ThreadTeam` worker 级 CPU 绑核：
+
+- 新增环境变量 `FUXI_NOVA_PIN_WORKERS`，默认开启。设为 `0/false/off/no` 可恢复旧行为。
+- `ThreadTeam` 构造时读取当前进程的 Linux affinity mask，并在该 mask 内按 `tid -> cpu` 固定每个 persistent worker。rankfile/numactl 仍负责把 rank 放到正确 NUMA；线程池只在已分配给该 rank 的 CPU 集合内做更细粒度绑定。
+- `fuxi_nova_one_step` 在 `--print-affinity 1` 时输出 `worker_pin_map`，用于确认每个 rank 的 worker 是否落在预期 CPU 上。
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 默认导出 `FUXI_NOVA_PIN_WORKERS=1`；MPI 脚本通过 `mpirun -x FUXI_NOVA_PIN_WORKERS` 传递到每个 rank。
+
+设计判断：
+
+- 当前 `run_one_step()` hot path 没有 rank 间通信，straggler 更像 rank 内 worker 迁移、抢占或 SME 状态切换被放大。worker 级绑核是最低成本、最应该优先排除的变量。
+- 如果仍有长尾，下一步应继续补充 FFN/Attention 子阶段计时和 per-worker min/max 计时，判断是单 worker 被拖慢，还是某个 kernel/内存阶段整体变慢。
+- 36 worker 绑定到 36 个 CPU 时，main/MPI runtime 仍会和某个 worker 共享 CPU。后续 MPI 测试建议同时比较 `FUXI_NOVA_THREADS=36` 与 `FUXI_NOVA_THREADS=35 FUXI_NOVA_CPUS_PER_RANK=36`。
+
+### Phase 1-B v22 分析：16p straggler 是 rank/线程组级异常，不是固定 rank0 或显式 MPI 通信
+
+用户拉取 `v22-1p-clean-cpu38-73.log` 和 `v22-16p.log` 后，现象进一步变化：16p 中不再是 rank0 最慢，而是 rank4 极慢，rank5 也出现一个很大的单 block FFN outlier；其他 rank 基本正常完成。已将 `v22-16p.log` 解析为结构化 CSV 和 SVG 图：
+
+```text
+analysis/phase1_b_v22_16p/v22_16p_blocks.csv
+analysis/phase1_b_v22_16p/v22_16p_rank_summary.csv
+analysis/phase1_b_v22_16p/v22_16p_block_heatmap.svg
+analysis/phase1_b_v22_16p/v22_16p_timeline.svg
+```
+
+关键解析结果：
+
+```text
+rank 00 done=30 avg_block=2412.5ms block_sum=72.4s wall=78.2s
+rank 01 done=30 avg_block=2244.0ms block_sum=67.3s wall=73.2s
+rank 02 done=30 avg_block=2201.7ms block_sum=66.1s wall=72.1s
+rank 03 done=30 avg_block=2205.4ms block_sum=66.2s wall=72.2s
+rank 04 done=21 avg_block=9606.7ms block_sum=201.7s unfinished
+rank 05 done=30 avg_block=3370.2ms block_sum=101.1s wall=107.0s
+rank 06 done=30 avg_block=2194.7ms block_sum=65.8s wall=71.9s
+rank 07 done=30 avg_block=2255.7ms block_sum=67.7s wall=73.6s
+rank 08 done=30 avg_block=2374.2ms block_sum=71.2s wall=77.4s
+rank 09 done=30 avg_block=2386.3ms block_sum=71.6s wall=77.8s
+rank 10 done=30 avg_block=2383.3ms block_sum=71.5s wall=77.7s
+rank 11 done=30 avg_block=2382.1ms block_sum=71.5s wall=77.7s
+rank 12 done=30 avg_block=2457.5ms block_sum=73.7s wall=79.7s
+rank 13 done=30 avg_block=2396.1ms block_sum=71.9s wall=78.0s
+rank 14 done=30 avg_block=2254.3ms block_sum=67.6s wall=73.9s
+rank 15 done=30 avg_block=2334.3ms block_sum=70.0s wall=76.3s
+```
+
+最大 outlier：
+
+```text
+rank 04 block 20: block=135.68s, attn=30.27s, ffn=105.35s
+rank 05 block 28: block= 29.18s, attn= 0.83s, ffn= 28.30s
+```
+
+判断：
+
+- 当前 `run_one_step()` 内没有 rank 间数据通信。显式 MPI 通信只有 iteration 前后的 `MPI_Barrier` 和最后的 `MPI_Reduce`，所以 rank1/rank4/rank5 的计算阶段差异不是 MPI send/recv 或 collective 在 hot path 内造成的。
+- 16p 中大多数 rank 的 block chain 在 66-74s，说明当前实现可以稳定跑完；异常不是全局代码路径坏掉。
+- 慢进程不再固定为 rank0，说明前几轮“rank0 慢”更像某个线程组/NUMA/调度状态偶然成为 straggler，而不是 rank0 代码分支。
+- rank4 block20 同时出现 attention 和 FFN 极慢，rank5 block28 则几乎纯 FFN 极慢。这更像本 rank 内某些 worker 线程被长时间抢占、迁移、降频或进入异常调度状态。由于 `ThreadTeam::run_indexed()` 每个 stage 都等待所有 worker 完成，一个 worker straggler 会放大成整个 block/stage straggler。
+- FFN 物化 `w1_gate/w3_out` 两个 `[80000,4096]` bf16 中间张量确实会放大 DDR 带宽压力，但它不能单独解释 outlier：rank1/rank2/rank6 等也使用同样 FFN 结构，却正常完成。
+
+下一步建议：
+
+- 给 `ThreadTeam` worker 做显式 per-thread CPU pinning，而不仅仅依赖进程级 affinity/rankfile。SME 线程迁移和抢占的代价很高，且当前 `ThreadTeam` 是 36 个 worker 加 1 个 main thread，在 36 核 cpuset 内存在调度余量不足的问题。
+- 补充 FFN 分段输出：`w1_ms/w3_ms/gate_ms/w2_ms`，以及 Attention 分段输出：`projection/rope/qk/softmax/pv/wo`。当前 block outlier 已经定位到 SwinBlock 内，但还需要判断 FFN outlier 是 GEMM 还是 gate/中间张量内存读写。
+- 长期优化上，FFN 应改为 row-block fused，避免常驻两个 655MB 中间张量：
+
+```text
+for row_block:
+  X_block @ W1
+  X_block @ W3
+  gate_block = silu(W1) * W3
+  gate_block @ W2
+```
+
+这不一定解决随机 straggler，但会降低 DDR 压力，提高 16p 下正常 rank 的稳定性。
+
+### Phase 1-B v19 分析：rank0 问题跟随 rank id，补充 decoder 内部 stage 级进度
+
+用户拉取 `v19.log`、`v19-2p.log` 和 `v19-2p-offset1.log` 后，现象进一步收敛：
+
+- 1p 仍停在 `run_one_step_begin` 之后被中断，说明上一版 progress 只能定位到进入 hot path，不能判断卡在 patch、block chain 还是 deconv。
+- 2p 默认 rankfile 下：
+
+```text
+rank0 affinity=0-35
+rank1 affinity=38-73
+rank1 run_one_step_done elapsed_ms≈73570
+rank0 未到 run_one_step_done，rank1 在 post barrier 等 rank0，并触发 UCX peer timeout
+```
+
+- 2p `FUXI_NOVA_RANK_NUMA_OFFSET=1` 下：
+
+```text
+rank0 affinity=38-73
+rank1 affinity=76-111
+rank1 run_one_step_done elapsed_ms≈57524
+rank0 仍未到 run_one_step_done
+```
+
+判断：
+
+- 慢/卡不跟随 NUMA0 或 CPU0-35。rank0 被移到 NUMA1/CPU38-73 后仍然异常，因此“NUMA0 系统噪声”不是主解释。
+- 静态资产阶段仍然健康，rank0/rank1 都在约 4.6s 前完成 workspace 和 model bind。问题仍发生在 `run_one_step()` 内部。
+- 由于 rank1 在 post barrier 前就已经完成计算，但旧代码把 iteration timing 和 block summary 放在 post barrier 后输出，导致 rank1 的有用诊断被 rank0 卡住。该输出位置需要前移。
+- 当前最需要的是 decoder 内部 stage 级 progress：`timestep -> block adaln -> patch embed -> const embed -> h0 add -> token/window layout -> 30 block -> final adaln -> upper/lower deconv`，以及每个 Swin block begin/done。只有这样才能判断 rank0 是卡在第一个大 GEMM、某个 block，还是 deconv。
+
+代码调整：
+
+- `include/fuxi_nova/model_sme.h` / `src/model/sme_model.cpp`：
+  - 新增 `DecoderOneStepProgressCallback`。
+  - `DecoderOneStepSmeRuntime` 增加 `decoder_progress_callback`。
+  - `run_decoder_one_step_dida_direct()` 在每个大 stage begin/done 调用 callback，并在 done 时带上 stage 耗时。
+- `src/app/fuxi_nova_one_step.cpp`：
+  - `--progress 1` 时绑定 decoder stage callback 和 Swin block callback。
+  - 新增输出示例：
+
+```text
+rank=0 progress=decoder_patch_embed_begin elapsed_ms=...
+rank=0 progress=decoder_patch_embed_done elapsed_ms=... stage_ms=...
+rank=0 progress=block_begin block=0 shifted=0 elapsed_ms=...
+rank=0 progress=block_done  block=0 shifted=0 elapsed_ms=... block_ms=... attn_ms=... ffn_ms=...
+```
+
+  - iteration timing、block summary、block detail 改为在 post barrier 前输出。这样即使 rank0 卡住，rank1 已完成的诊断也会先写入日志。
+- `scripts/run_one_step.sh`：
+  - 默认 `FUXI_NOVA_PRINT_AFFINITY=1`。
+- `scripts/run_one_step_mpi.sh`：
+  - 新增 `FUXI_NOVA_CPUS_PER_RANK`，把 rankfile CPU span 和 worker 线程数解耦。可测试“绑定 36 个 CPU，但只开 35 个 worker”，给 rank0 主线程或 MPI 内部线程留调度余量。
+
+下一轮建议按诊断优先级运行：
+
+```bash
+# 1p 先关 correctness，只看 hot path 是否完成，以及卡在哪个内部 stage。
+FUXI_NOVA_CHECK=0 \
+FUXI_NOVA_LOG_NAME=v20-1p-nocheck.log \
+./scripts/run_one_step.sh
+```
+
+```bash
+# MPI rank0/rank1 内部 stage 对照。默认 check=0，progress=1。
+FUXI_NOVA_MPI_NP=2 \
+FUXI_NOVA_LOG_NAME=v20-mpi-2p.log \
+./scripts/run_one_step_mpi.sh
+```
+
+```bash
+# 给每 rank 绑定 36 个 CPU，但只开 35 个 worker，排查 rank0 主线程/MPI 内部线程抢占问题。
+FUXI_NOVA_MPI_NP=2 \
+FUXI_NOVA_THREADS=35 \
+FUXI_NOVA_CPUS_PER_RANK=36 \
+FUXI_NOVA_LOG_NAME=v20-mpi-2p-35t.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果 `v20-1p-nocheck` 能完成，而 `FUXI_NOVA_CHECK=1` 卡在 `final_reference_check_begin` 后，说明 1p 问题只是 reference 读盘太慢；如果它仍卡在某个 decoder stage 或 block，则继续沿着该 stage 定位。
+
+### Phase 1-B v18 分析：MPI 默认关闭 correctness，并加入 block timing summary
+
+用户拉取 `v18-2p.log` 后观察到：2p 下 rank1 一步推理约 70s，rank0 极慢，接近 295s；同时 1p 在输出 load assets 后长时间无新输出，容易误判为卡死。
+
+日志结论：
+
+- 2p 静态阶段并不异常。两个 rank 都在约 1.46s 完成 input/forcing 读取，约 4.33s 完成资产加载/packing，约 5.03s 完成 workspace 和 model bind。
+- 真正差异发生在 `run_one_step` 内：
+
+```text
+rank1 wall_ms      68561.170500
+rank1 block_chain  65294.435726
+
+rank0 wall_ms     294914.653630
+rank0 block_chain 291692.077730
+```
+
+- rank0 的最终 correctness 对拍又额外消耗约 52s，但它发生在 `run_one_step` 之后，不能解释 rank0 block chain 本身的 291s。
+- 因此当前现象不像“资产没有 duplication”直接导致。Nova 当前每个 MPI rank 都独立读取并持有自己的权重、packed 权重和 workspace；资产加载时间也证明 rank0/rank1 静态装配基本一致。更可能的方向是 rank0 所在 CPU/NUMA、MPI runtime 进程/通信进度、rankfile 绑定策略或 NUMA0 系统干扰导致计算阶段被严重拖慢。
+- 1p “load assets 后卡住”的主要原因是旧脚本默认 `progress=0`，在约 40-70s 计算和约 50s 最终 reference 对拍期间没有中间输出。该路径未必真的死锁。
+
+代码调整：
+
+- `scripts/run_one_step_mpi.sh`：
+  - 默认 `FUXI_NOVA_CHECK=0`。后续 MPI/16p 性能测试默认不做最终 correctness，最终正确性只用 1p 脚本验证。
+  - 默认 `FUXI_NOVA_BLOCK_SUMMARY=1`，每个 rank 输出 30 个 block 的轻量汇总。
+  - 新增 `FUXI_NOVA_RANK_NUMA_OFFSET`，可把 `rank i -> NUMA (i+offset)%16`，用于判断慢速是否绑定在 NUMA0/CPU0-35 上。
+  - 默认 `FUXI_NOVA_PRINT_AFFINITY=1`，打印每个 rank 的实际 Linux CPU affinity，验证 rankfile 是否真的生效。
+- `scripts/run_one_step.sh`：
+  - 默认 `FUXI_NOVA_PROGRESS=1`，避免单进程在长计算/长 reference check 阶段看起来没有进展。
+- `src/app/fuxi_nova_one_step.cpp`：
+  - 新增 `--block-summary 0|1`，输出每个 rank 的偶数/奇数 block 平均耗时、最慢 block、最慢 attention block、最慢 FFN block。
+  - 新增 `--block-detail 0|1`，必要时输出每个 block 的 `total/attn/ffn/norm/residual` 计时。
+  - 新增 `--print-affinity 0|1`，Linux 下输出 `sched_getaffinity` 结果。
+
+下一轮建议：
+
+```bash
+# 1p correctness，默认开启 progress 和最终 Stage10-C 对拍
+FUXI_NOVA_LOG_NAME=v19.log ./scripts/run_one_step.sh
+
+# 2p/16p performance，默认不做 correctness，但输出 block timing summary
+FUXI_NOVA_MPI_NP=2  FUXI_NOVA_LOG_NAME=v19-mpi-2p.log  ./scripts/run_one_step_mpi.sh
+FUXI_NOVA_MPI_NP=16 FUXI_NOVA_LOG_NAME=v19-mpi-16p.log ./scripts/run_one_step_mpi.sh
+```
+
+如果 rank0 仍显著慢，优先做两个定位实验：
+
+```bash
+# 避开 NUMA0/CPU0-35，看慢 rank 是否跟着 rank id 走，还是跟着 CPU/NUMA 走。
+FUXI_NOVA_MPI_NP=2 \
+FUXI_NOVA_RANK_NUMA_OFFSET=1 \
+FUXI_NOVA_LOG_NAME=v19-mpi-2p-shifted.log \
+./scripts/run_one_step_mpi.sh
+
+# 输出每个 block 的详细计时，判断是所有 block 均匀变慢还是个别 block 异常。
+FUXI_NOVA_MPI_NP=2 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_LOG_NAME=v19-mpi-2p-detail.log \
+./scripts/run_one_step_mpi.sh
+```
+
+后续若确认慢的是 CPU0-35/NUMA0，而不是 rank0 逻辑本身，可以把 16p 默认 rankfile 改为避开系统干扰核，或显式把 mpirun/orted 等 runtime 进程放到非计算核上。
+
+### Phase 1-B v17 分析：补充最终正确性校验与 MPI 启动诊断
+
+用户拉取 `logs_nova/phase1-b/v17.log` 和 `logs_nova/phase1-b/v17-mpi.log` 后，确认单进程生产入口可以跑通，但缺少最终 correctness 输出；16 进程 MPI 版本在输出 `loading and packing weights for 16 rank(s)` 后出现 UCX receive timeout，未进入每 rank iteration 输出。
+
+日志判断：
+
+- `v17.log` 中 1p 路径完成完整单步推理，`wall_ms≈46296ms`，`block_chain_ms≈44290ms`，`nonfinite_dida_output=0`，checksum 有输出；但没有和 Stage10-C oracle 做最终对拍，因此只能证明没有 NaN/Inf，不能证明最终 DIDA70 数值仍与 Stage10-C 一致。
+- `v17-mpi.log` 中 rank0 已进入权重加载/packing 阶段，随后 MPI/UCX 报多个 peer receive timeout。由于旧入口没有 per-rank 进度日志，无法区分是某些 rank 卡在权重加载/packing、workspace 大内存分配，还是已经到达首个 `MPI_Barrier` 后等待落后 rank。
+- 当前 MPI 实现仍是“每 rank 独立读取 input/model buffer/全部权重、独立 pack 全部权重、独立分配完整 workspace”。这对 16p 会造成 I/O 风暴和每 NUMA 多 GB 常驻内存压力，是优先怀疑点；但需要先用 rank 进度日志确认卡点。
+
+代码变更：
+
+- `src/app/fuxi_nova_one_step.cpp` 新增最终 DIDA70 对拍：
+  - 新增 `--reference-output PATH`，默认建议使用用户保留的只读 Stage10-C dump：
+
+```text
+dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin
+```
+
+  - 新增 `--check-reference 0|1`，只做最终输出检查，不做任何中间结果检查。
+  - 新增 `--check-all-ranks 0|1`。MPI 默认只让 rank0 读取 1.8GB reference 并对拍，避免 16 个 rank 同时读大文件；所有 rank 仍输出自己的 `nonfinite_dida_output` 和 checksum。
+  - 对拍采用流式读取 reference，不额外常驻一份完整 reference tensor，降低 rank0 峰值内存。
+  - 输出 `final_output_check` 和 `dida_output_vs_stage10`，包含 `max_abs/mean_abs/rmse/ref_std/rmse/ref_std/max_rel/mean_rel/nonfinite/bad_abs` 等最终统计。
+- `src/app/fuxi_nova_one_step.cpp` 新增 `--progress 0|1`：
+  - 在 input/forcing 读取、model buffer 读取、embed/timestep/block/deconv 权重加载与 pack、线程池创建、workspace 分配、model bind、iteration barrier 前后、run_one_step 前后输出 per-rank 阶段日志。
+  - 该日志用于下一轮判断 16p 卡在静态资产装配、workspace 分配还是 MPI barrier。
+- `scripts/run_one_step.sh`：
+  - 默认 `FUXI_NOVA_CHECK=1`，执行 1p 时自动对 Stage10-C dump 做最终 correctness。
+  - 新增 `FUXI_NOVA_REFERENCE_OUTPUT`、`FUXI_NOVA_CHECK_ALL_RANKS`、`FUXI_NOVA_PROGRESS`。
+- `scripts/run_one_step_mpi.sh`：
+  - 默认 `FUXI_NOVA_CHECK=1`，rank0 最终对拍。
+  - 默认 `FUXI_NOVA_PROGRESS=1`，便于定位 16p 卡点。
+  - 新增 `FUXI_NOVA_MPI_EXTRA_ARGS`，用于目标机快速尝试 OpenMPI/UCX 参数，例如切换单节点 shared-memory transport，而不需要改脚本。
+
+下一轮目标机建议：
+
+```bash
+FUXI_NOVA_LOG_NAME=v18.log ./scripts/run_one_step.sh
+
+FUXI_NOVA_MPI_NP=2  FUXI_NOVA_LOG_NAME=v18-mpi-2p.log  ./scripts/run_one_step_mpi.sh
+FUXI_NOVA_MPI_NP=4  FUXI_NOVA_LOG_NAME=v18-mpi-4p.log  ./scripts/run_one_step_mpi.sh
+FUXI_NOVA_MPI_NP=16 FUXI_NOVA_LOG_NAME=v18-mpi-16p.log ./scripts/run_one_step_mpi.sh
+```
+
+如果 16p 仍在 barrier/UCX timeout，可再尝试：
+
+```bash
+FUXI_NOVA_MPI_EXTRA_ARGS="--mca pml ob1 --mca btl self,vader" \
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=v18-mpi-ob1.log \
+./scripts/run_one_step_mpi.sh
+```
+
+注意该 transport 参数依赖目标机 OpenMPI/HMPI 构建是否支持 `vader`；若不支持，应根据报错改用目标机支持的 shared-memory BTL/UCX 配置。
+
 ## 2026-05-19
+
+### 实现 Phase 1-B 第十八块：新增独立生产入口 `fuxi_nova_one_step` 并接入 MPI 骨架
+
+用户在目标机验证第十七块后确认 `run_one_step()` 路径 correctness 正常。本次开始脱离过长的 `bench/sme_attention_full_flow_bench.cpp`，新增独立程序主入口 `fuxi_nova_one_step`，用于生产化单步推理和后续 MPI/16p 测试。
+
+关键设计：
+
+- 新入口不再使用 Stage10-C bench 作为主程序；bench 文件仍保留为历史实验和对拍工具。
+- `fuxi_nova_one_step` 只保留生产运行需要的逻辑：
+  - 读取 DIDA70 input、forcing、`model_buffers`。
+  - 读取并 pack 当前 SME runtime 需要的权重。
+  - 构造 `DecoderOneStepSmeRuntime`。
+  - 绑定到 `FuxiNovaModel`。
+  - 调用 `model.run_one_step()`。
+  - 输出每个 rank 的 wall time、nonfinite 统计和 sparse checksum。
+  - 可选 dump 最终 DIDA70 f32 输出。
+- 不再包含 PyTorch dump correctness、Stage9/Stage10 中间 dump 对拍、长 profiling 输出等 bench-only 逻辑。
+- MPI 采用编译选项控制：
+
+```text
+FUXI_NOVA_ENABLE_MPI=OFF  -> 普通单进程入口
+FUXI_NOVA_ENABLE_MPI=ON   -> MPI_Init_thread / rank / size / barrier / Reduce
+```
+
+- MPI 语义先做最小可用版本：每个 rank 运行同一份单步推理，使用 barrier 对齐 measured iteration，rank0 汇总 `rank_min/rank_avg/rank_max`。这符合当前目标：先跑 1p/16p 性能对比，后续再考虑 rank 间不同输入、rollout 文件管理和 forcing 更新。
+
+代码变更：
+
+- 新增 `src/app/fuxi_nova_one_step.cpp`：
+  - 新的生产主入口。
+  - 支持参数：
+
+```text
+--dida-input PATH
+--forcing PATH
+--buffer-root PATH
+--weight-root PATH
+--output PATH
+--repeat N
+--warmup N
+--threads N
+--m-block N
+--hour X
+--doy X
+--step X
+--update-forcing 0|1
+```
+
+  - 目前 `--update-forcing 1` 仍会被 runtime 拒绝，因为 DIDA-direct runtime 还不能从 DIDA70 输出更新 `forcing.tcw`。
+- `CMakeLists.txt`：
+  - 新增 `FUXI_NOVA_BUILD_APP`，默认 `ON`。
+  - 新增 `FUXI_NOVA_ENABLE_MPI`，默认 `OFF`。
+  - 新增 target `fuxi_nova_one_step`。
+  - `FUXI_NOVA_ENABLE_MPI=ON` 时链接 `MPI::MPI_CXX`。
+- `scripts/compile.sh`：
+  - 默认 target 改为 `fuxi_nova_one_step`。
+  - 新增 `FUXI_NOVA_BUILD_APP`、`FUXI_NOVA_BUILD_BENCH`、`FUXI_NOVA_ENABLE_MPI`。
+  - 保留显式 bench target 编译能力，旧的 stage 脚本不受影响。
+- 新增 `scripts/run_one_step.sh`：
+  - 单进程运行新入口。
+  - 默认使用 `numactl --physcpubind=0-35 --localalloc`。
+- 新增 `scripts/run_one_step_mpi.sh`：
+  - 使用 `FUXI_NOVA_USE_MPI_CXX=1` 和 `FUXI_NOVA_ENABLE_MPI=ON` 编译。
+  - 生成 `scripts/rankfile-nova`。
+  - rankfile 使用 920F 固定布局：`rank i -> slot 38*i .. 38*i+35`。
+  - 使用 `mpirun --mca rmaps_rank_file_physical true --rankfile ... -np N` 启动。
+- `.gitignore`：
+  - 忽略运行脚本生成的 `scripts/rankfile-nova`。
+
+运行方式：
+
+单进程：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme  # 如果你的目标机仍用这个环境入口
+FUXI_NOVA_BUILD_DIR=build-one-step \
+FUXI_NOVA_LOG_NAME=v1.log \
+./scripts/run_one_step.sh
+```
+
+16 进程 MPI：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_BUILD_DIR=build-one-step-mpi \
+FUXI_NOVA_MPI_NP=16 \
+FUXI_NOVA_LOG_NAME=16p-v1.log \
+./scripts/run_one_step_mpi.sh
+```
+
+如果只想编译：
+
+```bash
+FUXI_NOVA_BUILD_APP=ON \
+FUXI_NOVA_BUILD_BENCH=OFF \
+FUXI_NOVA_ENABLE_MPI=OFF \
+./scripts/compile.sh fuxi_nova_one_step
+
+FUXI_NOVA_BUILD_APP=ON \
+FUXI_NOVA_BUILD_BENCH=OFF \
+FUXI_NOVA_ENABLE_MPI=ON \
+FUXI_NOVA_USE_MPI_CXX=1 \
+./scripts/compile.sh fuxi_nova_one_step
+```
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c src/app/fuxi_nova_one_step.cpp -o /private/tmp/fuxi_nova_one_step_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c src/app/fuxi_nova_one_step.cpp -o /private/tmp/fuxi_nova_one_step_sme_check.o
+cmake -S . -B build-one-step-local -DFUXI_NOVA_BUILD_APP=ON -DFUXI_NOVA_BUILD_BENCH=OFF -DFUXI_NOVA_BUILD_SMOKE=OFF -DFUXI_NOVA_ENABLE_SME=OFF -DFUXI_NOVA_ENABLE_MPI=OFF -DFUXI_NOVA_ENABLE_SVE=OFF
+cmake --build build-one-step-local --target fuxi_nova_one_step -j 8
+./build-one-step-local/fuxi_nova_one_step --help
+./build-one-step-local/fuxi_nova_one_step
+```
+
+结果：本地 `SME=OFF/MPI=OFF` 构建和入口检查通过；`SME=1` 语法编译通过。MPI 需要目标机上的 HPCKit/HMPI 环境验证。
+
+### 实现 Phase 1-B 第十七块：Stage10-C 端到端热路径接入 `FuxiNovaModel::run_one_step()`
+
+在前面几个小阶段中，patch/const embed、Attention pipeline、单个 SwinBlock、30 层 SwinBlock chain、final AdaLN 和 DIDA-direct deconv 都已经迁入生产层。本次不再继续在 bench 中手工串接默认 scalar 路径，而是把 Stage10-C 的完整一步推理热路径接入 `FuxiNovaModel::run_one_step()`。
+
+关键设计：
+
+- `FuxiNovaModel` 增加通用 runtime executor 绑定点：
+
+```text
+FuxiNovaModel::bind_runtime(runtime, executor)
+FuxiNovaModel::run_one_step(...) -> executor(runtime, options, input, forcing, timestamp, output)
+```
+
+- `run_one_step()` 仍只负责固定生产语义：校验 DIDA70 input/output、校验 mutable forcing、按 `RunOptions` 调用已绑定 runtime。它不负责权重加载、权重 pack 和大工作区分配。
+- SME 侧新增 `DecoderOneStepSmeWeights`、`DecoderOneStepSmeWorkspace`、`DecoderOneStepSmeRuntime` 和 `DecoderOneStepSmeTimings`，用非持有指针视图描述完整一步推理所需的权重、常量、工作区和线程 scratch。
+- 新增生产入口 `run_decoder_one_step_dida_direct()`，内部按固定顺序执行：
+
+```text
+timestep_embed
+  -> block_adaln_modulation
+  -> dida_direct_patch_embed
+  -> const_embed
+  -> h0_plus_const
+  -> token_to_window
+  -> run_swin_block_chain_window_major()
+  -> window_to_token
+  -> final_adaln_residual
+  -> upper/lower DIDA-direct deconv
+```
+
+- 新增 `bind_decoder_one_step_sme_runtime()`，bench 或未来 app 只需要完成资产装配，然后把 runtime 绑定到 `FuxiNovaModel`，即可通过 `run_one_step()` 执行完整单步推理。
+- 当前 DIDA-direct 输出只包含 DIDA70，不物化完整 Fuxi85，因此还不能从输出中安全更新 `forcing.tcw`。Stage10-C bench 明确设置 `RunOptions::update_forcing_after_run=false`；如果未来多步 rollout 需要 forcing 更新，应接入 Fuxi85-output runtime 或额外导出 forcing 所需通道。
+
+代码变更：
+
+- `include/fuxi_nova/model.h` / `src/model/fuxi_nova_model.cpp`：
+  - 增加 `RunOneStepExecutor`。
+  - 增加 `FuxiNovaModel::bind_runtime()`。
+  - `run_one_step()` 从 validate-only skeleton 变成真正调用已绑定生产 runtime。
+- `include/fuxi_nova/model_sme.h` / `src/model/sme_model.cpp`：
+  - 增加完整 one-step SME runtime、workspace、weights、timings 结构。
+  - 增加 `run_decoder_one_step_dida_direct()`。
+  - 增加 `bind_decoder_one_step_sme_runtime()`。
+- `bench/sme_attention_full_flow_bench.cpp`：
+  - Stage10-C 默认 `post=scalar` 路径改为构造 production runtime，绑定到 `FuxiNovaModel`，然后调用 `production_model.run_one_step()`。
+  - Stage10-C 的 `post=sve` fallback 保留旧 bench 手工串接路径，因为 SVE RoPE 仍是专项实验路径，没有纳入当前生产 one-step。
+  - 原有 Stage10-C timing 字段和 correctness 输出保持兼容，便于继续和 v14/v16 日志比较。
+
+设计意义：
+
+- 这是从“大 bench 修补”过渡到生产模型接口的关键一步：完整 decoder core 已经可以由 `FuxiNovaModel::run_one_step()` 驱动，而不是由 bench 直接串接各个算子。
+- 权重加载和静态 pack 仍留在 bench 资产层，生产 hot path 只看非持有指针视图。这符合后续计划：资产管理、HBM 分配、MPI rank 生命周期和模型执行可以继续分层。
+- `DecoderOneStepSmeWorkspace` 显式列出全部大 buffer，后续做 HBM placement、buffer 复用、预取或内存池化时，可以直接以这个 workspace 为基础，而不需要从 bench 局部变量里反推生命周期。
+
+本地验证：
+
+```text
+git diff --check
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/fuxi_nova_model.cpp -o /private/tmp/fuxi_nova_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude -c src/model/sme_model.cpp -o /private/tmp/fuxi_nova_sme_model_check.o
+c++ -std=c++17 -Wall -Wextra -Wpedantic -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_SVE=0 -DFUXI_NOVA_USE_OPENMP=0 -DFUXI_NOVA_ENABLE_FAST_SILU=0 -DFUXI_NOVA_ENABLE_NUMA=0 -Iinclude -c bench/sme_attention_full_flow_bench.cpp -o /private/tmp/fuxi_nova_decoder_bench_sme_check.o
+cmake --build build-phase1-local --target fuxi_nova_phase1_smoke fuxi_nova_smoke -j 8
+cmake --build build-phase1-bench-local --target decoder_full_flow_bench -j 8
+./build-phase1-local/fuxi_nova_phase1_smoke
+./build-phase1-bench-local/decoder_full_flow_bench stage10c
+```
+
+结果：本地 `SME=OFF` smoke 和 bench 入口检查通过；`SME=1` 语法编译检查通过。目标机下一轮应重点比较 Stage10-C 默认 `post=scalar` 的最终 checksum、`stage10c_dida_output_vs_py`、`stage10c_dida_direct_full_wall` 和 v14/v16 的 30-block timing 是否保持一致。
 
 ### 实现 Phase 1-B 第十六块：30 层 SwinBlock chain 迁入生产接口并取消 hidden ping-pong
 

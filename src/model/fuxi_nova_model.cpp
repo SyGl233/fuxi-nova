@@ -175,13 +175,23 @@ void FuxiNovaModel::init(ModelAssets assets, RunOptions options) {
     }
     assets_ = std::move(assets);
     options_ = std::move(options);
+    runtime_ = nullptr;
+    executor_ = nullptr;
     initialized_ = true;
+}
+
+void FuxiNovaModel::bind_runtime(void* runtime, RunOneStepExecutor executor) {
+    if (runtime == nullptr || executor == nullptr) {
+        throw std::invalid_argument("FuxiNovaModel runtime binding requires non-null runtime and executor");
+    }
+    runtime_ = runtime;
+    executor_ = executor;
 }
 
 RunSummary FuxiNovaModel::run_one_step(
     ConstF32NchwView dida_input,
     ForcingState& forcing,
-    Timestamp /*timestamp*/,
+    Timestamp timestamp,
     F32NchwView dida_output) {
     if (!initialized_) {
         throw std::logic_error("FuxiNovaModel::init must be called before run_one_step");
@@ -192,25 +202,21 @@ RunSummary FuxiNovaModel::run_one_step(
     validate_forcing_state(forcing);
 
     const auto start = std::chrono::steady_clock::now();
+    RunSummary summary;
 
     if (!options_.validate_only) {
-        // full-flow skeleton 已经固定在 full_flow_stage_order()。当前已经
-        // 抽入生产代码的 stage 包括 timestep/AdaLN、patch/const embed、
-        // final AdaLN 和 deconv；剩余最大缺口是 30 个 SwinBlock chain 以及
-        // 权重/工作区装配。这里仍然不通过 include bench 或 system() 调用旧
-        // bench，避免把临时验证代码伪装成生产实现。
-        throw std::logic_error(
-            "FuxiNovaModel full-flow skeleton is initialized, but the SwinBlock chain "
-            "and weight/workspace orchestration are not fully extracted into src/model yet. "
-            "Use validate_only for interface checks or decoder_full_flow_bench stage10c "
-            "as the current oracle.");
+        if (runtime_ == nullptr || executor_ == nullptr) {
+            throw std::logic_error(
+                "FuxiNovaModel::run_one_step requires a bound production runtime. "
+                "Use model::sme::bind_decoder_one_step_sme_runtime() for the current SME path.");
+        }
+        summary = executor_(runtime_, options_, dida_input, forcing, timestamp, dida_output);
     }
 
-    const auto end = std::chrono::steady_clock::now();
-    RunSummary summary;
-    summary.executed_model = false;
-    summary.forcing_updated = false;
-    summary.wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    if (summary.wall_ms == 0.0) {
+        const auto end = std::chrono::steady_clock::now();
+        summary.wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    }
     return summary;
 }
 

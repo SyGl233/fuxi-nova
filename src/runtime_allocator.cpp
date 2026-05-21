@@ -134,6 +134,25 @@ RuntimeAllocation allocate_runtime_bytes(
 #endif
     }
 
+#if FUXI_NOVA_ENABLE_NUMA
+    if (numa_node >= 0) {
+        if (numa_available() < 0) {
+            throw std::runtime_error("libnuma reports NUMA is unavailable");
+        }
+        void* ptr = numa_alloc_onnode(bytes, numa_node);
+        if (ptr == nullptr) {
+            throw std::bad_alloc();
+        }
+        return RuntimeAllocation(ptr, bytes, alignment, tier, numa_node, true);
+    }
+#else
+    if (numa_node >= 0) {
+        throw std::runtime_error(
+            "explicit DDR NUMA allocation requested but FUXI_NOVA_ENABLE_NUMA=OFF; "
+            "reconfigure with -DFUXI_NOVA_ENABLE_NUMA=ON");
+    }
+#endif
+
     void* ptr = nullptr;
     const int rc = posix_memalign(&ptr, alignment, bytes);
     if (rc != 0 || ptr == nullptr) {

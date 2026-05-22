@@ -15,6 +15,10 @@
 #define FUXI_NOVA_ENABLE_MPI 0
 #endif
 
+#ifndef FUXI_NOVA_ENABLE_FLASH_ATTENTION
+#define FUXI_NOVA_ENABLE_FLASH_ATTENTION 0
+#endif
+
 #if FUXI_NOVA_ENABLE_SME
 #include "fuxi_nova/kernels/sme_kernel.h"
 #endif
@@ -576,6 +580,44 @@ struct ProjectionScratch {
     }
 };
 
+struct FloatMatrixScratch {
+    std::vector<void*> raw;
+    std::vector<float*> ptrs;
+    std::size_t bytes_per_thread = 0;
+
+    FloatMatrixScratch(int threads, int rows, int cols, bool enabled) {
+        if (!enabled) {
+            return;
+        }
+        raw.resize(static_cast<std::size_t>(threads), nullptr);
+        ptrs.resize(static_cast<std::size_t>(threads), nullptr);
+        const std::size_t bytes =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(float);
+        bytes_per_thread = bytes;
+        for (int tid = 0; tid < threads; ++tid) {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 64, bytes) != 0) {
+                throw std::bad_alloc();
+            }
+            raw[static_cast<std::size_t>(tid)] = ptr;
+            ptrs[static_cast<std::size_t>(tid)] = static_cast<float*>(ptr);
+        }
+    }
+
+    FloatMatrixScratch(const FloatMatrixScratch&) = delete;
+    FloatMatrixScratch& operator=(const FloatMatrixScratch&) = delete;
+
+    ~FloatMatrixScratch() {
+        for (void* ptr : raw) {
+            std::free(ptr);
+        }
+    }
+
+    std::size_t capacity_bytes() const {
+        return raw.size() * bytes_per_thread;
+    }
+};
+
 struct RopeScratch {
     std::vector<std::uint16_t> q;
     std::vector<std::uint16_t> k;
@@ -598,6 +640,10 @@ struct AttentionScratch {
     std::vector<std::uint16_t> p;
     std::vector<std::uint16_t> p_packed;
     std::vector<float> softmax_scratch;
+    std::vector<std::uint16_t> o_partial;
+    std::vector<float> flash_row_max;
+    std::vector<float> flash_row_sum;
+    std::vector<float> flash_o_acc;
 
     AttentionScratch()
         : q_packed(static_cast<std::size_t>(StaticConfig::kWindowTokensPadded) *
@@ -610,7 +656,13 @@ struct AttentionScratch {
             StaticConfig::kWindowTokensPadded),
           p(s.size()),
           p_packed(s.size()),
-          softmax_scratch(StaticConfig::kWindowTokens) {}
+          softmax_scratch(StaticConfig::kWindowTokens),
+          o_partial(static_cast<std::size_t>(StaticConfig::kAttnTile) *
+                    StaticConfig::kHeadDim),
+          flash_row_max(StaticConfig::kAttnTile),
+          flash_row_sum(StaticConfig::kAttnTile),
+          flash_o_acc(static_cast<std::size_t>(StaticConfig::kAttnTile) *
+                      StaticConfig::kHeadDim) {}
 };
 
 struct HbmWorkspaceSlots {
@@ -619,19 +671,26 @@ struct HbmWorkspaceSlots {
     static constexpr std::size_t kSlotL1Bytes = 768ULL * kMiB;
     static constexpr std::size_t kSlotHBytes = 256ULL * kMiB;
     static constexpr std::size_t kSlotStateBytes = 256ULL * kMiB;
+    static constexpr std::size_t kSlotWeightSingleBytes = 64ULL * kMiB;
+    static constexpr std::size_t kSlotWeightDoubleBytes = 128ULL * kMiB;
 
     bool enabled = false;
     int numa_node = -1;
+    bool weight_slot_enabled = false;
+    bool weight_slot_double_buffered = false;
     fuxi_nova::RuntimeAllocation slot_l0;
     fuxi_nova::RuntimeAllocation slot_l1;
     fuxi_nova::RuntimeAllocation slot_h0;
     fuxi_nova::RuntimeAllocation slot_h1;
     fuxi_nova::RuntimeAllocation slot_h2;
     fuxi_nova::RuntimeAllocation slot_state;
+    fuxi_nova::RuntimeAllocation slot_weight;
 
-    void allocate(int node) {
+    void allocate(int node, bool allocate_weight_slot, bool double_buffer_weight_slot) {
         enabled = true;
         numa_node = node;
+        weight_slot_enabled = allocate_weight_slot;
+        weight_slot_double_buffered = allocate_weight_slot && double_buffer_weight_slot;
         slot_l0 = fuxi_nova::allocate_runtime_bytes(
             kSlotL0Bytes,
             64,
@@ -662,12 +721,22 @@ struct HbmWorkspaceSlots {
             64,
             fuxi_nova::RuntimeMemoryTier::HBM,
             node);
+        if (weight_slot_enabled) {
+            slot_weight = fuxi_nova::allocate_runtime_bytes(
+                weight_slot_double_buffered ? kSlotWeightDoubleBytes : kSlotWeightSingleBytes,
+                64,
+                fuxi_nova::RuntimeMemoryTier::HBM,
+                node);
+        }
         std::memset(slot_l0.ptr, 0, slot_l0.bytes);
         std::memset(slot_l1.ptr, 0, slot_l1.bytes);
         std::memset(slot_h0.ptr, 0, slot_h0.bytes);
         std::memset(slot_h1.ptr, 0, slot_h1.bytes);
         std::memset(slot_h2.ptr, 0, slot_h2.bytes);
         std::memset(slot_state.ptr, 0, slot_state.bytes);
+        if (weight_slot_enabled) {
+            std::memset(slot_weight.ptr, 0, slot_weight.bytes);
+        }
     }
 
     std::size_t capacity_bytes() const {
@@ -676,7 +745,8 @@ struct HbmWorkspaceSlots {
                (slot_h0.ptr == nullptr ? 0 : slot_h0.bytes) +
                (slot_h1.ptr == nullptr ? 0 : slot_h1.bytes) +
                (slot_h2.ptr == nullptr ? 0 : slot_h2.bytes) +
-               (slot_state.ptr == nullptr ? 0 : slot_state.bytes);
+               (slot_state.ptr == nullptr ? 0 : slot_state.bytes) +
+               (slot_weight.ptr == nullptr ? 0 : slot_weight.bytes);
     }
 
     std::uint16_t* u16_ptr(
@@ -709,6 +779,9 @@ struct HbmWorkspaceSlots {
         add_workspace_record(records, "slot_H1", "HBM", "H1", numa_node, 0, slot_h1.bytes);
         add_workspace_record(records, "slot_H2", "HBM", "H2", numa_node, 0, slot_h2.bytes);
         add_workspace_record(records, "slot_STATE", "HBM", "STATE", numa_node, 0, slot_state.bytes);
+        if (slot_weight.ptr != nullptr) {
+            add_workspace_record(records, "slot_WEIGHT", "HBM", "WEIGHT", numa_node, 0, slot_weight.bytes);
+        }
     }
 };
 
@@ -1057,6 +1130,11 @@ struct OneStepWorkspace {
     int lower_selected_config = 0;
     bool ffn_tiled_config = false;
     int ffn_tile_rows_config = 0;
+    bool ffn_weight_stage_config = false;
+    bool ffn_weight_prefetch_config = false;
+    bool attention_weight_stage_config = false;
+    bool patch_gemm_kblocked_config = false;
+    int patch_gemm_k_tile_config = 0;
     HbmWorkspaceSlots hbm_slots;
 
     std::vector<float> embed;
@@ -1126,9 +1204,14 @@ struct OneStepWorkspace {
     std::uint16_t* final_h_ptr = nullptr;
     std::uint16_t* upper_gemm_ptr = nullptr;
     std::uint16_t* lower_gemm_ptr = nullptr;
+    fuxi_nova::model::sme::FfnWeightStageView ffn_weight_stage_view{};
+    fuxi_nova::model::sme::FfnWeightStageView ffn_weight_stage_next_view{};
+    fuxi_nova::model::sme::AttentionWeightStageView attention_weight_stage_view{};
+    fuxi_nova::model::sme::AttentionWeightStageView attention_weight_stage_next_view{};
 
     std::vector<fuxi_nova::model::sme::SwinBlockSmeTimings> block_timings;
     ProjectionScratch gemm_scratch;
+    FloatMatrixScratch patch_gemm_accum_scratch;
     std::vector<RopeScratch> rope_scratch;
     std::vector<AttentionScratch> attention_scratch;
     std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> attention_pipeline_scratch;
@@ -1143,6 +1226,11 @@ struct OneStepWorkspace {
         int lower_selected,
         bool ffn_tiled,
         int ffn_tile_rows,
+        bool ffn_weight_stage,
+        bool ffn_weight_prefetch,
+        bool attention_weight_stage,
+        bool patch_gemm_kblocked,
+        int patch_gemm_k_tile,
         bool use_hbm_workspace,
         int requested_hbm_node)
         : hbm_workspace(use_hbm_workspace),
@@ -1153,6 +1241,11 @@ struct OneStepWorkspace {
           lower_selected_config(lower_selected),
           ffn_tiled_config(ffn_tiled),
           ffn_tile_rows_config(ffn_tile_rows),
+          ffn_weight_stage_config(ffn_weight_stage),
+          ffn_weight_prefetch_config(ffn_weight_prefetch),
+          attention_weight_stage_config(attention_weight_stage),
+          patch_gemm_kblocked_config(patch_gemm_kblocked),
+          patch_gemm_k_tile_config(patch_gemm_k_tile),
           embed(StaticConfig::kHidden),
           timestep_hidden0(StaticConfig::kHidden),
           timestep_activated(StaticConfig::kHidden),
@@ -1199,6 +1292,7 @@ struct OneStepWorkspace {
                      StaticConfig::kDeconvKernel),
           block_timings(StaticConfig::kBlocks),
           gemm_scratch(threads, m_block, std::max(patch_k, StaticConfig::kFfnHidden)),
+          patch_gemm_accum_scratch(threads, m_block, StaticConfig::kHidden, patch_gemm_kblocked),
           rope_scratch(static_cast<std::size_t>(threads)),
           attention_scratch(static_cast<std::size_t>(threads)),
           attention_pipeline_scratch(static_cast<std::size_t>(threads)),
@@ -1237,7 +1331,10 @@ struct OneStepWorkspace {
             if (hbm_node < 0) {
                 throw std::invalid_argument("HBM workspace requires a resolved HBM NUMA node");
             }
-            hbm_slots.allocate(hbm_node);
+            hbm_slots.allocate(
+                hbm_node,
+                ffn_weight_stage || attention_weight_stage,
+                ffn_weight_prefetch);
 
             const std::size_t patch_im2col_elems =
                 static_cast<std::size_t>(StaticConfig::kTokens) * patch_k;
@@ -1326,6 +1423,91 @@ struct OneStepWorkspace {
                 hbm_slots.u16_ptr(hbm_slots.slot_h2, 0, hidden_count(), "final_h");
             block_hidden_ptr =
                 hbm_slots.u16_ptr(hbm_slots.slot_state, 0, hidden_count(), "block_hidden");
+            if (ffn_weight_stage || attention_weight_stage) {
+                const std::size_t ffn_weight_elems =
+                    static_cast<std::size_t>(StaticConfig::kHidden) * StaticConfig::kFfnHidden;
+                const std::size_t ffn_weight_stride =
+                    align_up(ffn_weight_elems * sizeof(std::uint16_t), 64);
+                const std::size_t attention_qkv_elems =
+                    static_cast<std::size_t>(StaticConfig::kHidden) *
+                    3 * StaticConfig::kHidden;
+                const std::size_t attention_wo_elems =
+                    static_cast<std::size_t>(StaticConfig::kHidden) * StaticConfig::kHidden;
+                const std::size_t attention_qkv_stride =
+                    align_up(attention_qkv_elems * sizeof(std::uint16_t), 64);
+                const std::size_t attention_offset = 3 * ffn_weight_stride;
+                if (ffn_weight_stage) {
+                    ffn_weight_stage_view = fuxi_nova::model::sme::FfnWeightStageView{
+                        hbm_slots.u16_ptr(
+                            hbm_slots.slot_weight,
+                            0,
+                            ffn_weight_elems,
+                            "ffn_stage_w1_packed"),
+                        hbm_slots.u16_ptr(
+                            hbm_slots.slot_weight,
+                            ffn_weight_stride,
+                            ffn_weight_elems,
+                            "ffn_stage_w3_packed"),
+                        hbm_slots.u16_ptr(
+                            hbm_slots.slot_weight,
+                            2 * ffn_weight_stride,
+                            ffn_weight_elems,
+                            "ffn_stage_w2_packed"),
+                    };
+                    if (ffn_weight_prefetch) {
+                        const std::size_t next_buffer_offset =
+                            HbmWorkspaceSlots::kSlotWeightSingleBytes;
+                        ffn_weight_stage_next_view = fuxi_nova::model::sme::FfnWeightStageView{
+                            hbm_slots.u16_ptr(
+                                hbm_slots.slot_weight,
+                                next_buffer_offset,
+                                ffn_weight_elems,
+                                "ffn_stage_next_w1_packed"),
+                            hbm_slots.u16_ptr(
+                                hbm_slots.slot_weight,
+                                next_buffer_offset + ffn_weight_stride,
+                                ffn_weight_elems,
+                                "ffn_stage_next_w3_packed"),
+                            hbm_slots.u16_ptr(
+                                hbm_slots.slot_weight,
+                                next_buffer_offset + 2 * ffn_weight_stride,
+                                ffn_weight_elems,
+                                "ffn_stage_next_w2_packed"),
+                        };
+                    }
+                }
+                if (attention_weight_stage) {
+                    attention_weight_stage_view = fuxi_nova::model::sme::AttentionWeightStageView{
+                        hbm_slots.u16_ptr(
+                            hbm_slots.slot_weight,
+                            attention_offset,
+                            attention_qkv_elems,
+                            "attention_stage_qkv_packed"),
+                        hbm_slots.u16_ptr(
+                            hbm_slots.slot_weight,
+                            attention_offset + attention_qkv_stride,
+                            attention_wo_elems,
+                            "attention_stage_wo_packed"),
+                    };
+                    if (ffn_weight_prefetch) {
+                        const std::size_t next_buffer_offset =
+                            HbmWorkspaceSlots::kSlotWeightSingleBytes;
+                        attention_weight_stage_next_view =
+                            fuxi_nova::model::sme::AttentionWeightStageView{
+                                hbm_slots.u16_ptr(
+                                    hbm_slots.slot_weight,
+                                    next_buffer_offset + attention_offset,
+                                    attention_qkv_elems,
+                                    "attention_stage_next_qkv_packed"),
+                                hbm_slots.u16_ptr(
+                                    hbm_slots.slot_weight,
+                                    next_buffer_offset + attention_offset + attention_qkv_stride,
+                                    attention_wo_elems,
+                                    "attention_stage_next_wo_packed"),
+                            };
+                    }
+                }
+            }
         }
 
         for (int tid = 0; tid < threads; ++tid) {
@@ -1347,6 +1529,10 @@ struct OneStepWorkspace {
                         attn.p.data(),
                         attn.p_packed.data(),
                         attn.softmax_scratch.data(),
+                        attn.o_partial.data(),
+                        attn.flash_row_max.data(),
+                        attn.flash_row_sum.data(),
+                        attn.flash_o_acc.data(),
                     },
                 };
             if (ffn_tiled) {
@@ -1413,6 +1599,16 @@ struct OneStepWorkspace {
             -1,
             gemm_scratch.capacity_bytes(),
             gemm_scratch.capacity_bytes());
+        if (patch_gemm_accum_scratch.capacity_bytes() > 0) {
+            add_workspace_record(
+                records,
+                "patch_gemm_accum_scratch_raw",
+                "DDR",
+                "-",
+                -1,
+                patch_gemm_accum_scratch.capacity_bytes(),
+                patch_gemm_accum_scratch.capacity_bytes());
+        }
 
         std::size_t rope_bytes = 0;
         for (const RopeScratch& scratch : rope_scratch) {
@@ -1432,6 +1628,10 @@ struct OneStepWorkspace {
             attention_bytes += scratch.p.capacity() * sizeof(std::uint16_t);
             attention_bytes += scratch.p_packed.capacity() * sizeof(std::uint16_t);
             attention_bytes += scratch.softmax_scratch.capacity() * sizeof(float);
+            attention_bytes += scratch.o_partial.capacity() * sizeof(std::uint16_t);
+            attention_bytes += scratch.flash_row_max.capacity() * sizeof(float);
+            attention_bytes += scratch.flash_row_sum.capacity() * sizeof(float);
+            attention_bytes += scratch.flash_o_acc.capacity() * sizeof(float);
         }
         add_workspace_record(records, "attention_core_scratch_vectors", "DDR", "-", -1, attention_bytes, attention_bytes);
 
@@ -1446,6 +1646,18 @@ struct OneStepWorkspace {
             const std::size_t ffn_tile_bytes =
                 ffn_tile_count(threads_config, ffn_tile_rows_config) * sizeof(std::uint16_t);
             const std::size_t hidden_bytes = hidden_count() * sizeof(std::uint16_t);
+            const std::size_t ffn_weight_stage_bytes =
+                static_cast<std::size_t>(StaticConfig::kHidden) *
+                StaticConfig::kFfnHidden *
+                sizeof(std::uint16_t);
+            const std::size_t attention_qkv_weight_stage_bytes =
+                static_cast<std::size_t>(StaticConfig::kHidden) *
+                3 * StaticConfig::kHidden *
+                sizeof(std::uint16_t);
+            const std::size_t attention_wo_weight_stage_bytes =
+                static_cast<std::size_t>(StaticConfig::kHidden) *
+                StaticConfig::kHidden *
+                sizeof(std::uint16_t);
             const std::size_t upper_gemm_bytes =
                 static_cast<std::size_t>(StaticConfig::kTokens) *
                 upper_selected_config *
@@ -1488,6 +1700,24 @@ struct OneStepWorkspace {
             add_workspace_record(records, "after_attn_hbm_tensor", "HBM", "H2", hbm_node, hidden_bytes, 0);
             add_workspace_record(records, "final_h_hbm_tensor", "HBM", "H2", hbm_node, hidden_bytes, 0);
             add_workspace_record(records, "block_hidden_hbm_tensor", "HBM", "STATE", hbm_node, hidden_count() * sizeof(std::uint16_t), 0);
+            if (ffn_weight_stage_config) {
+                add_workspace_record(records, "ffn_stage_w1_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                add_workspace_record(records, "ffn_stage_w3_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                add_workspace_record(records, "ffn_stage_w2_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                if (ffn_weight_prefetch_config) {
+                    add_workspace_record(records, "ffn_stage_next_w1_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                    add_workspace_record(records, "ffn_stage_next_w3_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                    add_workspace_record(records, "ffn_stage_next_w2_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, ffn_weight_stage_bytes, 0);
+                }
+            }
+            if (attention_weight_stage_config) {
+                add_workspace_record(records, "attention_stage_qkv_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, attention_qkv_weight_stage_bytes, 0);
+                add_workspace_record(records, "attention_stage_wo_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, attention_wo_weight_stage_bytes, 0);
+                if (ffn_weight_prefetch_config) {
+                    add_workspace_record(records, "attention_stage_next_qkv_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, attention_qkv_weight_stage_bytes, 0);
+                    add_workspace_record(records, "attention_stage_next_wo_packed_hbm_tensor", "HBM", "WEIGHT", hbm_node, attention_wo_weight_stage_bytes, 0);
+                }
+            }
             add_workspace_record(records, "upper_gemm_hbm_tensor", "HBM", "L0", hbm_node, upper_gemm_bytes, 0);
             add_workspace_record(records, "lower_gemm_hbm_tensor", "HBM", "L1", hbm_node, lower_gemm_bytes, 0);
             hbm_slots.append_records(records);
@@ -1507,7 +1737,18 @@ struct OneStepWorkspace {
     fuxi_nova::ThreadTeam& team,
     int m_block,
     bool ffn_tiled,
-    int ffn_tile_rows) {
+    int ffn_tile_rows,
+    bool ffn_gate_pack,
+    bool ffn_weight_stage,
+    bool ffn_weight_prefetch,
+    bool ffn_weight_prefetch_async,
+    bool attention_weight_stage,
+    bool flash_attention,
+    bool flash_qkv_prepack,
+    bool flash_kv_cache,
+    bool attention_core_detail_timing,
+    bool patch_gemm_kblocked,
+    int patch_gemm_k_tile) {
     static fuxi_nova::model::sme::DecoderOneStepSmeWeights weights;
     weights = {};
     weights.model_buffers =
@@ -1594,8 +1835,12 @@ struct OneStepWorkspace {
             workspace.w1_gate_ptr,
             workspace.w3_out_ptr,
             workspace.ffn_output_ptr,
-        };
+    };
     runtime.workspace.block_timings = workspace.block_timings.data();
+    runtime.workspace.ffn_weight_stage = workspace.ffn_weight_stage_view;
+    runtime.workspace.ffn_weight_stage_next = workspace.ffn_weight_stage_next_view;
+    runtime.workspace.attention_weight_stage = workspace.attention_weight_stage_view;
+    runtime.workspace.attention_weight_stage_next = workspace.attention_weight_stage_next_view;
     runtime.workspace.final_block_token_major = workspace.final_block_token_major_ptr;
     runtime.workspace.final_h = workspace.final_h_ptr;
     runtime.workspace.final_modulation = workspace.final_modulation.data();
@@ -1603,6 +1848,8 @@ struct OneStepWorkspace {
     runtime.workspace.upper_deconv_gemm = workspace.upper_gemm_ptr;
     runtime.workspace.lower_deconv_gemm = workspace.lower_gemm_ptr;
     runtime.workspace.gemm_scratch_by_thread = workspace.gemm_scratch.ptrs.data();
+    runtime.workspace.patch_gemm_accum_by_thread =
+        patch_gemm_kblocked ? workspace.patch_gemm_accum_scratch.ptrs.data() : nullptr;
     runtime.workspace.attention_scratch_by_thread = workspace.attention_pipeline_scratch.data();
     runtime.workspace.ffn_tile_scratch_by_thread =
         ffn_tiled ? workspace.ffn_tile_scratch.data() : nullptr;
@@ -1611,6 +1858,17 @@ struct OneStepWorkspace {
     runtime.measure_projection_pack_only = true;
     runtime.use_tiled_ffn = ffn_tiled;
     runtime.ffn_tile_rows = ffn_tiled ? ffn_tile_rows : 0;
+    runtime.use_ffn_gate_pack_fusion = ffn_tiled && ffn_gate_pack;
+    runtime.use_ffn_weight_hbm_stage = ffn_weight_stage;
+    runtime.use_ffn_weight_prefetch = ffn_weight_prefetch;
+    runtime.use_ffn_weight_prefetch_async = ffn_weight_prefetch_async;
+    runtime.use_attention_weight_hbm_stage = attention_weight_stage;
+    runtime.use_flash_attention = flash_attention;
+    runtime.use_flash_qkv_prepack = flash_qkv_prepack;
+    runtime.use_flash_kv_cache = flash_kv_cache;
+    runtime.use_attention_core_detail_timing = attention_core_detail_timing;
+    runtime.use_patch_gemm_kblocked = patch_gemm_kblocked;
+    runtime.patch_gemm_k_tile = patch_gemm_k_tile;
     runtime.can_update_forcing = false;
     return runtime;
 }
@@ -1642,8 +1900,20 @@ struct AppConfig {
     bool progress = false;
     bool block_summary = false;
     bool block_detail = false;
+    bool patch_embed_detail = false;
     bool print_affinity = false;
     bool ffn_tiled = true;
+    bool ffn_gate_pack = false;
+    bool ffn_weight_stage = false;
+    bool ffn_weight_prefetch = false;
+    bool ffn_weight_prefetch_async = false;
+    bool attention_weight_stage = false;
+    bool flash_attention = false;
+    bool flash_qkv_prepack = false;
+    bool flash_kv_cache = false;
+    bool attention_core_detail_timing = false;
+    bool patch_gemm_kblocked = false;
+    int patch_gemm_k_tile = 1024;
     bool hbm_workspace = false;
     bool memory_report = false;
     bool memory_detail = false;
@@ -1907,6 +2177,7 @@ void print_usage(const char* argv0) {
         << "  --progress 0|1          print per-rank lifecycle progress; default: 0\n"
         << "  --block-summary 0|1     print per-rank 30-block timing summary; default: 0\n"
         << "  --block-detail 0|1      print every block timing; default: 0\n"
+        << "  --patch-embed-detail 0|1 Phase4B: split Patch/Const Embed timing; default: 0\n"
         << "  --print-affinity 0|1    print Linux CPU affinity; default: 0\n"
         << "  --repeat N              default: 1\n"
         << "  --warmup N              default: 0\n"
@@ -1915,6 +2186,17 @@ void print_usage(const char* argv0) {
         << "  --ffn-tiled 0|1         Phase2A tiled FFN; default: 1\n"
         << "  --ffn-tile-rows N       tiled FFN row tile, m-block aligned; default: "
         << kDefaultFfnTileRows << "\n"
+        << "  --ffn-gate-pack 0|1     Phase3B: write SiLU gate directly into W2 A-pack scratch; default: 0\n"
+        << "  --ffn-weight-stage 0|1  Phase3C: stage current block packed FFN weights in HBM; default: 0\n"
+        << "  --ffn-weight-prefetch 0|1 Phase3D-A: double-buffer FFN weight prefetch mock; default: 0\n"
+        << "  --ffn-weight-prefetch-async 0|1 Phase3D-B: async worker backend for FFN weight prefetch; default: 0\n"
+        << "  --attention-weight-stage 0|1 Phase3E-A: stage current block packed QKV/Wo weights in HBM; default: 0\n"
+        << "  --flash-attention 0|1   Phase2D FlashAttention core path; requires build option; default: 0\n"
+        << "  --flash-qkv-prepack 0|1 Phase2D-B2 RoPE emits Flash-packed Q/K/V; default: 0\n"
+        << "  --flash-kv-cache 0|1    Phase2D-B3 cache packed K/V tiles inside Flash core; default: 0\n"
+        << "  --attention-core-detail-timing 0|1 Phase4A: split Flash core timing; default: 0\n"
+        << "  --patch-gemm-kblocked 0|1 Phase4C-A: K-blocked Patch Embed GEMM; default: 0\n"
+        << "  --patch-gemm-k-tile N  Phase4C-A K tile for Patch GEMM; default: 1024\n"
         << "  --hbm-workspace 0|1     Phase2B HBM workspace slots; default: 0\n"
         << "  --hbm-node N            HBM NUMA node; default: -1 auto from CPU affinity\n"
         << "  --hbm-node-base N       default: " << kHbmNodeBase << "\n"
@@ -1972,6 +2254,9 @@ AppConfig parse_args(int argc, char** argv) {
             if (cfg.block_detail) {
                 cfg.block_summary = true;
             }
+        } else if (key == "--patch-embed-detail") {
+            cfg.patch_embed_detail =
+                parse_int(require_value("--patch-embed-detail"), "--patch-embed-detail") != 0;
         } else if (key == "--print-affinity") {
             cfg.print_affinity = parse_int(require_value("--print-affinity"), "--print-affinity") != 0;
         } else if (key == "--repeat") {
@@ -1987,6 +2272,39 @@ AppConfig parse_args(int argc, char** argv) {
         } else if (key == "--ffn-tile-rows") {
             cfg.ffn_tile_rows =
                 std::max(1, parse_int(require_value("--ffn-tile-rows"), "--ffn-tile-rows"));
+        } else if (key == "--ffn-gate-pack") {
+            cfg.ffn_gate_pack = parse_int(require_value("--ffn-gate-pack"), "--ffn-gate-pack") != 0;
+        } else if (key == "--ffn-weight-stage") {
+            cfg.ffn_weight_stage =
+                parse_int(require_value("--ffn-weight-stage"), "--ffn-weight-stage") != 0;
+        } else if (key == "--ffn-weight-prefetch") {
+            cfg.ffn_weight_prefetch =
+                parse_int(require_value("--ffn-weight-prefetch"), "--ffn-weight-prefetch") != 0;
+        } else if (key == "--ffn-weight-prefetch-async") {
+            cfg.ffn_weight_prefetch_async =
+                parse_int(require_value("--ffn-weight-prefetch-async"), "--ffn-weight-prefetch-async") != 0;
+        } else if (key == "--attention-weight-stage") {
+            cfg.attention_weight_stage =
+                parse_int(require_value("--attention-weight-stage"), "--attention-weight-stage") != 0;
+        } else if (key == "--flash-attention") {
+            cfg.flash_attention =
+                parse_int(require_value("--flash-attention"), "--flash-attention") != 0;
+        } else if (key == "--flash-qkv-prepack") {
+            cfg.flash_qkv_prepack =
+                parse_int(require_value("--flash-qkv-prepack"), "--flash-qkv-prepack") != 0;
+        } else if (key == "--flash-kv-cache") {
+            cfg.flash_kv_cache =
+                parse_int(require_value("--flash-kv-cache"), "--flash-kv-cache") != 0;
+        } else if (key == "--attention-core-detail-timing") {
+            cfg.attention_core_detail_timing =
+                parse_int(require_value("--attention-core-detail-timing"),
+                          "--attention-core-detail-timing") != 0;
+        } else if (key == "--patch-gemm-kblocked") {
+            cfg.patch_gemm_kblocked =
+                parse_int(require_value("--patch-gemm-kblocked"), "--patch-gemm-kblocked") != 0;
+        } else if (key == "--patch-gemm-k-tile") {
+            cfg.patch_gemm_k_tile =
+                std::max(1, parse_int(require_value("--patch-gemm-k-tile"), "--patch-gemm-k-tile"));
         } else if (key == "--hbm-workspace") {
             cfg.hbm_workspace = parse_int(require_value("--hbm-workspace"), "--hbm-workspace") != 0;
         } else if (key == "--hbm-node") {
@@ -2141,6 +2459,258 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
               << "\n";
 }
 
+[[maybe_unused]] void print_ffn_timing_summary(
+    int rank,
+    int iter,
+    const fuxi_nova::model::sme::SwinBlockSmeTimings* timings,
+    int count,
+    bool ffn_tiled,
+    int ffn_tile_rows,
+    bool ffn_gate_pack,
+    bool ffn_weight_stage,
+    bool ffn_weight_prefetch,
+    bool ffn_weight_prefetch_async) {
+    if (timings == nullptr || count <= 0) {
+        return;
+    }
+
+    std::vector<double> totals;
+    totals.reserve(static_cast<std::size_t>(count));
+
+    double total_sum = 0.0;
+    double w1_sum = 0.0;
+    double w3_sum = 0.0;
+    double gate_sum = 0.0;
+    double w2_sum = 0.0;
+    int slowest_block = 0;
+    double slowest_ms = timings[0].ffn.total_ms;
+
+    for (int block = 0; block < count; ++block) {
+        const auto& ffn = timings[block].ffn;
+        totals.push_back(ffn.total_ms);
+        total_sum += ffn.total_ms;
+        w1_sum += ffn.w1_ms;
+        w3_sum += ffn.w3_ms;
+        gate_sum += ffn.gate_ms;
+        w2_sum += ffn.w2_ms;
+        if (ffn.total_ms > slowest_ms) {
+            slowest_ms = ffn.total_ms;
+            slowest_block = block;
+        }
+    }
+
+    std::sort(totals.begin(), totals.end());
+    const auto percentile = [&](double q) {
+        if (totals.empty()) {
+            return 0.0;
+        }
+        const double raw = q * static_cast<double>(totals.size() - 1);
+        const auto index = static_cast<std::size_t>(std::llround(raw));
+        return totals[std::min(index, totals.size() - 1)];
+    };
+
+    const double inv = 1.0 / static_cast<double>(count);
+    const double ffn_avg = total_sum * inv;
+    const double w1_avg = w1_sum * inv;
+    const double w3_avg = w3_sum * inv;
+    const double gate_avg = gate_sum * inv;
+    const double w2_avg = w2_sum * inv;
+    const double component_sum = w1_avg + w3_avg + gate_avg + w2_avg;
+    const double w2_share = component_sum > 0.0 ? w2_avg / component_sum : 0.0;
+
+    std::ostringstream line;
+    line << "rank=" << rank
+         << " ffn_timing_summary iter=" << iter
+         << " blocks=" << count
+         << " ffn_tiled=" << (ffn_tiled ? 1 : 0)
+         << " ffn_tile_rows=" << ffn_tile_rows
+         << " ffn_avg_ms=" << std::fixed << std::setprecision(6) << ffn_avg
+         << " ffn_min_ms=" << totals.front()
+         << " ffn_p50_ms=" << percentile(0.50)
+         << " ffn_p95_ms=" << percentile(0.95)
+         << " ffn_max_ms=" << totals.back()
+         << " ffn_slowest_block=" << slowest_block
+         << " ffn_w1_avg_ms=" << w1_avg
+         << " ffn_w3_avg_ms=" << w3_avg
+         << " ffn_gate_avg_ms=" << gate_avg
+         << " ffn_w2_avg_ms=" << w2_avg
+         << " ffn_component_sum_avg_ms=" << component_sum
+         << " ffn_w2_component_share=" << w2_share
+         << " ffn_gate_pack=" << (ffn_gate_pack ? 1 : 0)
+         << " ffn_weight_stage=" << (ffn_weight_stage ? 1 : 0)
+         << " ffn_weight_prefetch=" << (ffn_weight_prefetch ? 1 : 0)
+         << " ffn_weight_prefetch_async=" << (ffn_weight_prefetch_async ? 1 : 0);
+    std::cout << line.str() << "\n";
+}
+
+[[maybe_unused]] void print_attention_timing_summary(
+    int rank,
+    int iter,
+    const fuxi_nova::model::sme::SwinBlockSmeTimings* timings,
+    int count,
+    bool attention_weight_stage) {
+    if (timings == nullptr || count <= 0) {
+        return;
+    }
+
+    double total_sum = 0.0;
+    double projection_sum = 0.0;
+    double rope_pack_sum = 0.0;
+    double core_wall_sum = 0.0;
+    double wo_layout_sum = 0.0;
+    double wo_projection_sum = 0.0;
+    double wo_total_sum = 0.0;
+    int slowest_block = 0;
+    double slowest_ms = timings[0].attention.total_ms;
+
+    for (int block = 0; block < count; ++block) {
+        const auto& attn = timings[block].attention;
+        total_sum += attn.total_ms;
+        projection_sum += attn.projection_ms;
+        rope_pack_sum += attn.rope_pack_ms;
+        core_wall_sum += attn.attention.wall_ms;
+        wo_layout_sum += attn.wo.input_layout_ms;
+        wo_projection_sum += attn.wo.projection_ms;
+        wo_total_sum += attn.wo.total_ms;
+        if (attn.total_ms > slowest_ms) {
+            slowest_ms = attn.total_ms;
+            slowest_block = block;
+        }
+    }
+
+    const double inv = 1.0 / static_cast<double>(count);
+    std::cout << "rank=" << rank
+              << " attention_timing_summary iter=" << iter
+              << " blocks=" << count
+              << " attention_avg_ms=" << std::fixed << std::setprecision(6)
+              << total_sum * inv
+              << " attention_projection_avg_ms=" << projection_sum * inv
+              << " attention_rope_pack_avg_ms=" << rope_pack_sum * inv
+              << " attention_core_wall_avg_ms=" << core_wall_sum * inv
+              << " attention_wo_layout_avg_ms=" << wo_layout_sum * inv
+              << " attention_wo_projection_avg_ms=" << wo_projection_sum * inv
+              << " attention_wo_total_avg_ms=" << wo_total_sum * inv
+              << " attention_slowest_block=" << slowest_block
+              << " attention_slowest_ms=" << slowest_ms
+              << " attention_weight_stage=" << (attention_weight_stage ? 1 : 0)
+              << "\n";
+}
+
+[[maybe_unused]] void print_attention_core_timing_summary(
+    int rank,
+    int iter,
+    const fuxi_nova::model::sme::SwinBlockSmeTimings* timings,
+    int count) {
+    if (timings == nullptr || count <= 0) {
+        return;
+    }
+
+    struct CoreAccum {
+        double wall_ms = 0.0;
+        double input_pack_ms = 0.0;
+        double q_pack_ms = 0.0;
+        double kv_pack_ms = 0.0;
+        double qk_ms = 0.0;
+        double p_zero_ms = 0.0;
+        double online_softmax_ms = 0.0;
+        double softmax_ms = 0.0;
+        double p_pack_ms = 0.0;
+        double pv_gemm_ms = 0.0;
+        double pv_accumulate_ms = 0.0;
+        double finalize_ms = 0.0;
+        double pv_ms = 0.0;
+        double worker_total_ms = 0.0;
+        double softmax_thread_max_ms = 0.0;
+        double softmax_thread_min_ms = 0.0;
+        int blocks = 0;
+        int masked_slices = 0;
+        int flash_q_tiles = 0;
+        int flash_kv_tiles = 0;
+        int flash_active_pv_tiles = 0;
+        int flash_skipped_pv_tiles = 0;
+    };
+
+    const auto add_core = [](CoreAccum& acc, const fuxi_nova::model::sme::AttentionCoreSmeTimings& core) {
+        acc.wall_ms += core.wall_ms;
+        acc.input_pack_ms += core.input_pack_thread_avg_ms;
+        acc.q_pack_ms += core.q_pack_thread_avg_ms;
+        acc.kv_pack_ms += core.kv_pack_thread_avg_ms;
+        acc.qk_ms += core.qk_thread_avg_ms;
+        acc.p_zero_ms += core.p_zero_thread_avg_ms;
+        acc.online_softmax_ms += core.online_softmax_thread_avg_ms;
+        acc.softmax_ms += core.softmax_thread_avg_ms;
+        acc.p_pack_ms += core.p_pack_thread_avg_ms;
+        acc.pv_gemm_ms += core.pv_gemm_thread_avg_ms;
+        acc.pv_accumulate_ms += core.pv_accumulate_thread_avg_ms;
+        acc.finalize_ms += core.finalize_thread_avg_ms;
+        acc.pv_ms += core.pv_thread_avg_ms;
+        acc.worker_total_ms += core.worker_thread_avg_total_ms;
+        acc.softmax_thread_max_ms += core.softmax_thread_max_ms;
+        acc.softmax_thread_min_ms += core.softmax_thread_min_ms;
+        acc.masked_slices += core.masked_slices;
+        acc.flash_q_tiles += core.flash_q_tiles;
+        acc.flash_kv_tiles += core.flash_kv_tiles;
+        acc.flash_active_pv_tiles += core.flash_active_pv_tiles;
+        acc.flash_skipped_pv_tiles += core.flash_skipped_pv_tiles;
+        ++acc.blocks;
+    };
+
+    CoreAccum all;
+    CoreAccum even;
+    CoreAccum odd;
+    int slowest_block = 0;
+    double slowest_wall_ms = timings[0].attention.attention.wall_ms;
+    for (int block = 0; block < count; ++block) {
+        const auto& core = timings[block].attention.attention;
+        add_core(all, core);
+        add_core((block % 2) == 0 ? even : odd, core);
+        if (core.wall_ms > slowest_wall_ms) {
+            slowest_wall_ms = core.wall_ms;
+            slowest_block = block;
+        }
+    }
+
+    const auto avg = [](double value, int n) {
+        return n > 0 ? value / static_cast<double>(n) : 0.0;
+    };
+    const auto avg_i = [](int value, int n) {
+        return n > 0 ? static_cast<double>(value) / static_cast<double>(n) : 0.0;
+    };
+
+    std::cout << "rank=" << rank
+              << " attention_core_timing_summary iter=" << iter
+              << " blocks=" << count
+              << " core_wall_avg_ms=" << std::fixed << std::setprecision(6)
+              << avg(all.wall_ms, all.blocks)
+              << " core_even_wall_avg_ms=" << avg(even.wall_ms, even.blocks)
+              << " core_odd_wall_avg_ms=" << avg(odd.wall_ms, odd.blocks)
+              << " input_pack_thread_avg_ms=" << avg(all.input_pack_ms, all.blocks)
+              << " q_pack_thread_avg_ms=" << avg(all.q_pack_ms, all.blocks)
+              << " kv_pack_thread_avg_ms=" << avg(all.kv_pack_ms, all.blocks)
+              << " qk_thread_avg_ms=" << avg(all.qk_ms, all.blocks)
+              << " p_zero_thread_avg_ms=" << avg(all.p_zero_ms, all.blocks)
+              << " online_softmax_thread_avg_ms=" << avg(all.online_softmax_ms, all.blocks)
+              << " softmax_thread_avg_ms=" << avg(all.softmax_ms, all.blocks)
+              << " softmax_even_thread_avg_ms=" << avg(even.softmax_ms, even.blocks)
+              << " softmax_odd_thread_avg_ms=" << avg(odd.softmax_ms, odd.blocks)
+              << " softmax_thread_min_avg_ms=" << avg(all.softmax_thread_min_ms, all.blocks)
+              << " softmax_thread_max_avg_ms=" << avg(all.softmax_thread_max_ms, all.blocks)
+              << " p_pack_thread_avg_ms=" << avg(all.p_pack_ms, all.blocks)
+              << " pv_gemm_thread_avg_ms=" << avg(all.pv_gemm_ms, all.blocks)
+              << " pv_accumulate_thread_avg_ms=" << avg(all.pv_accumulate_ms, all.blocks)
+              << " finalize_thread_avg_ms=" << avg(all.finalize_ms, all.blocks)
+              << " pv_thread_avg_ms=" << avg(all.pv_ms, all.blocks)
+              << " worker_thread_avg_total_ms=" << avg(all.worker_total_ms, all.blocks)
+              << " masked_slices_avg=" << avg_i(all.masked_slices, all.blocks)
+              << " flash_q_tiles_avg=" << avg_i(all.flash_q_tiles, all.blocks)
+              << " flash_kv_tiles_avg=" << avg_i(all.flash_kv_tiles, all.blocks)
+              << " flash_active_pv_tiles_avg=" << avg_i(all.flash_active_pv_tiles, all.blocks)
+              << " flash_skipped_pv_tiles_avg=" << avg_i(all.flash_skipped_pv_tiles, all.blocks)
+              << " slowest_core_block=" << slowest_block
+              << " slowest_core_wall_ms=" << slowest_wall_ms
+              << "\n";
+}
+
 [[maybe_unused]] void print_block_timing_detail(
     int rank,
     int iter,
@@ -2180,14 +2750,25 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
                   << " attn_rope_pack_ms=" << attn.rope_pack_ms
                   << " attn_core_wall_ms=" << core.wall_ms
                   << " attn_core_input_pack_thread_avg_ms=" << core.input_pack_thread_avg_ms
+                  << " attn_core_q_pack_thread_avg_ms=" << core.q_pack_thread_avg_ms
+                  << " attn_core_kv_pack_thread_avg_ms=" << core.kv_pack_thread_avg_ms
                   << " attn_core_qk_thread_avg_ms=" << core.qk_thread_avg_ms
+                  << " attn_core_p_zero_thread_avg_ms=" << core.p_zero_thread_avg_ms
+                  << " attn_core_online_softmax_thread_avg_ms=" << core.online_softmax_thread_avg_ms
                   << " attn_core_softmax_thread_avg_ms=" << core.softmax_thread_avg_ms
                   << " attn_core_softmax_thread_min_ms=" << core.softmax_thread_min_ms
                   << " attn_core_softmax_thread_max_ms=" << core.softmax_thread_max_ms
                   << " attn_core_p_pack_thread_avg_ms=" << core.p_pack_thread_avg_ms
+                  << " attn_core_pv_gemm_thread_avg_ms=" << core.pv_gemm_thread_avg_ms
+                  << " attn_core_pv_accumulate_thread_avg_ms=" << core.pv_accumulate_thread_avg_ms
+                  << " attn_core_finalize_thread_avg_ms=" << core.finalize_thread_avg_ms
                   << " attn_core_pv_thread_avg_ms=" << core.pv_thread_avg_ms
                   << " attn_core_worker_thread_avg_total_ms=" << core.worker_thread_avg_total_ms
                   << " attn_core_masked_slices=" << core.masked_slices
+                  << " attn_core_flash_q_tiles=" << core.flash_q_tiles
+                  << " attn_core_flash_kv_tiles=" << core.flash_kv_tiles
+                  << " attn_core_flash_active_pv_tiles=" << core.flash_active_pv_tiles
+                  << " attn_core_flash_skipped_pv_tiles=" << core.flash_skipped_pv_tiles
                   << " attn_wo_input_layout_ms=" << wo.input_layout_ms
                   << " attn_wo_projection_ms=" << wo.projection_ms
                   << " attn_wo_total_ms=" << wo.total_ms
@@ -2207,6 +2788,77 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
                   << " softmax_diag_max_arg=" << softmax_diag.max_arg
                   << "\n";
     }
+}
+
+[[maybe_unused]] void print_patch_embed_timing_summary(
+    int rank,
+    int iter,
+    const fuxi_nova::model::sme::DecoderOneStepSmeTimings& timings,
+    int patch_k,
+    int const_k,
+    int m_block,
+    bool patch_gemm_kblocked,
+    int patch_gemm_k_tile) {
+    const auto print_one = [&](const char* label,
+                               const fuxi_nova::model::sme::PatchEmbedSmeTimings& item,
+                               int k) {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        const double m = static_cast<double>(StaticConfig::kTokens);
+        const double n = static_cast<double>(StaticConfig::kHidden);
+        const double kk = static_cast<double>(k);
+        const double gemm_gflop = 2.0 * m * n * kk / 1.0e9;
+        const double gemm_gflops =
+            item.gemm_ms > 0.0 ? gemm_gflop * 1000.0 / item.gemm_ms : 0.0;
+        const double im2col_mib =
+            static_cast<double>(StaticConfig::kTokens) *
+            static_cast<double>(k) *
+            static_cast<double>(sizeof(std::uint16_t)) / kMiB;
+        const double hidden_mib =
+            static_cast<double>(StaticConfig::kTokens) *
+            static_cast<double>(StaticConfig::kHidden) *
+            static_cast<double>(sizeof(std::uint16_t)) / kMiB;
+        const double scratch_kib =
+            static_cast<double>(m_block) *
+            static_cast<double>(k) *
+            static_cast<double>(sizeof(std::uint16_t)) / 1024.0;
+        const double component_sum =
+            item.im2col_ms + item.gemm_ms + item.bias_ms + item.layernorm_ms;
+        const double im2col_share =
+            component_sum > 0.0 ? item.im2col_ms / component_sum : 0.0;
+        const double gemm_share =
+            component_sum > 0.0 ? item.gemm_ms / component_sum : 0.0;
+        const double layernorm_share =
+            component_sum > 0.0 ? item.layernorm_ms / component_sum : 0.0;
+
+        std::cout << "rank=" << rank
+                  << " patch_embed_timing_summary iter=" << iter
+                  << " label=" << label
+                  << " total_ms=" << std::fixed << std::setprecision(6) << item.total_ms()
+                  << " im2col_ms=" << item.im2col_ms
+                  << " gemm_ms=" << item.gemm_ms
+                  << " bias_ms=" << item.bias_ms
+                  << " layernorm_ms=" << item.layernorm_ms
+                  << " component_sum_ms=" << component_sum
+                  << " im2col_share=" << im2col_share
+                  << " gemm_share=" << gemm_share
+                  << " layernorm_share=" << layernorm_share
+                  << " tokens=" << StaticConfig::kTokens
+                  << " hidden=" << StaticConfig::kHidden
+                  << " k_padded=" << k
+                  << " m_block=" << m_block
+                  << " patch_gemm_kblocked=" << (patch_gemm_kblocked ? 1 : 0)
+                  << " patch_gemm_k_tile=" << (patch_gemm_kblocked ? patch_gemm_k_tile : 0)
+                  << " gemm_gflop=" << gemm_gflop
+                  << " gemm_gflops=" << gemm_gflops
+                  << " im2col_write_mib=" << im2col_mib
+                  << " hidden_tensor_mib=" << hidden_mib
+                  << " a_pack_scratch_kib=" << scratch_kib
+                  << " private_l2_kib=768"
+                  << "\n";
+    };
+
+    print_one("patch_dida_direct", timings.patch, patch_k);
+    print_one("const_nchw", timings.const_embed, const_k);
 }
 #endif
 
@@ -2466,11 +3118,25 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
     }
     std::cout << "FuxiNova one-step production runner\n";
     std::cout << "build: SME=" << (FUXI_NOVA_ENABLE_SME ? "ON" : "OFF")
-              << " MPI=" << (FUXI_NOVA_ENABLE_MPI ? "ON" : "OFF") << "\n";
+              << " MPI=" << (FUXI_NOVA_ENABLE_MPI ? "ON" : "OFF")
+              << " FLASH_ATTENTION="
+              << (FUXI_NOVA_ENABLE_FLASH_ATTENTION ? "ON" : "OFF") << "\n";
     std::cout << "mpi_size=" << mpi.size << " threads=" << cfg.threads
               << " m_block=" << cfg.m_block
               << " ffn_tiled=" << (cfg.ffn_tiled ? 1 : 0)
               << " ffn_tile_rows=" << cfg.ffn_tile_rows
+              << " ffn_gate_pack=" << (cfg.ffn_gate_pack ? 1 : 0)
+              << " ffn_weight_stage=" << (cfg.ffn_weight_stage ? 1 : 0)
+              << " ffn_weight_prefetch=" << (cfg.ffn_weight_prefetch ? 1 : 0)
+              << " ffn_weight_prefetch_async=" << (cfg.ffn_weight_prefetch_async ? 1 : 0)
+              << " attention_weight_stage=" << (cfg.attention_weight_stage ? 1 : 0)
+              << " flash_attention=" << (cfg.flash_attention ? 1 : 0)
+              << " flash_qkv_prepack=" << (cfg.flash_qkv_prepack ? 1 : 0)
+              << " flash_kv_cache=" << (cfg.flash_kv_cache ? 1 : 0)
+              << " attention_core_detail_timing="
+              << (cfg.attention_core_detail_timing ? 1 : 0)
+              << " patch_gemm_kblocked=" << (cfg.patch_gemm_kblocked ? 1 : 0)
+              << " patch_gemm_k_tile=" << cfg.patch_gemm_k_tile
               << " repeat=" << cfg.repeat
               << " warmup=" << cfg.warmup << "\n";
     std::cout << "dida_input=" << cfg.dida_input_path
@@ -2486,6 +3152,7 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " progress=" << (cfg.progress ? 1 : 0) << "\n";
     std::cout << "block_summary=" << (cfg.block_summary ? 1 : 0)
               << " block_detail=" << (cfg.block_detail ? 1 : 0)
+              << " patch_embed_detail=" << (cfg.patch_embed_detail ? 1 : 0)
               << " print_affinity=" << (cfg.print_affinity ? 1 : 0) << "\n";
     std::cout << "hbm_workspace=" << (cfg.hbm_workspace ? 1 : 0)
               << " hbm_node=" << cfg.hbm_node
@@ -2522,6 +3189,11 @@ int main(int argc, char** argv) {
     try {
         AppConfig cfg = resolve_rank_asset_paths(parse_args(argc, argv));
         const auto app_begin = Clock::now();
+        if (cfg.flash_attention && !FUXI_NOVA_ENABLE_FLASH_ATTENTION) {
+            throw std::logic_error(
+                "--flash-attention 1 requires a binary built with "
+                "-DFUXI_NOVA_ENABLE_FLASH_ATTENTION=ON");
+        }
         if (cfg.hbm_workspace && cfg.hbm_node < 0) {
             cfg.hbm_node =
                 resolve_hbm_node_from_affinity(cfg.cpu_stride, cfg.hbm_node_base, cfg.hbm_node_map);
@@ -2571,6 +3243,21 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "ffn_tile_rows must be >= m_block, <= token count, and divisible by m_block");
         }
+        if (cfg.ffn_gate_pack && !cfg.ffn_tiled) {
+            throw std::invalid_argument("ffn_gate_pack requires ffn_tiled=1");
+        }
+        if (cfg.ffn_weight_stage && !cfg.hbm_workspace) {
+            throw std::invalid_argument("ffn_weight_stage requires hbm_workspace=1");
+        }
+        if (cfg.attention_weight_stage && !cfg.hbm_workspace) {
+            throw std::invalid_argument("attention_weight_stage requires hbm_workspace=1");
+        }
+        if (cfg.ffn_weight_prefetch && !cfg.ffn_weight_stage) {
+            throw std::invalid_argument("ffn_weight_prefetch requires ffn_weight_stage=1");
+        }
+        if (cfg.ffn_weight_prefetch_async && !cfg.ffn_weight_prefetch) {
+            throw std::invalid_argument("ffn_weight_prefetch_async requires ffn_weight_prefetch=1");
+        }
 
         const std::size_t dida_count =
             static_cast<std::size_t>(StaticConfig::kDidaChannels) * plane_size();
@@ -2580,6 +3267,13 @@ int main(int argc, char** argv) {
             (StaticConfig::kInputChannels * StaticConfig::kPatch * StaticConfig::kPatch + 1) & ~1;
         const int const_k =
             StaticConfig::kConstChannels * StaticConfig::kPatch * StaticConfig::kPatch;
+        if (cfg.patch_gemm_kblocked &&
+            (cfg.patch_gemm_k_tile <= 0 ||
+             cfg.patch_gemm_k_tile > patch_k ||
+             (cfg.patch_gemm_k_tile % 2) != 0)) {
+            throw std::invalid_argument(
+                "patch_gemm_k_tile must be positive, even, and <= patch K");
+        }
 
         const auto input_begin = Clock::now();
         if (cfg.progress) {
@@ -2631,6 +3325,11 @@ int main(int argc, char** argv) {
             static_cast<int>(assets.lower_selected.size()),
             cfg.ffn_tiled,
             cfg.ffn_tile_rows,
+            cfg.ffn_weight_stage,
+            cfg.ffn_weight_prefetch,
+            cfg.attention_weight_stage,
+            cfg.patch_gemm_kblocked,
+            cfg.patch_gemm_k_tile,
             cfg.hbm_workspace,
             cfg.hbm_node);
         std::vector<float> dida_output(dida_count, 0.0f);
@@ -2644,7 +3343,24 @@ int main(int argc, char** argv) {
         }
 
         fuxi_nova::model::sme::DecoderOneStepSmeRuntime runtime =
-            make_runtime(assets, workspace, team, cfg.m_block, cfg.ffn_tiled, cfg.ffn_tile_rows);
+            make_runtime(
+                assets,
+                workspace,
+                team,
+                cfg.m_block,
+                cfg.ffn_tiled,
+                cfg.ffn_tile_rows,
+                cfg.ffn_gate_pack,
+                cfg.ffn_weight_stage,
+                cfg.ffn_weight_prefetch,
+                cfg.ffn_weight_prefetch_async,
+                cfg.attention_weight_stage,
+                cfg.flash_attention,
+                cfg.flash_qkv_prepack,
+                cfg.flash_kv_cache,
+                cfg.attention_core_detail_timing,
+                cfg.patch_gemm_kblocked,
+                cfg.patch_gemm_k_tile);
         runtime.can_update_forcing = false;
         RuntimeProgressContext runtime_progress{mpi.rank, app_begin, &team, 3500.0};
         if (cfg.progress) {
@@ -2721,6 +3437,18 @@ int main(int argc, char** argv) {
                       << " wall_ms=" << std::fixed << std::setprecision(6)
                       << summary.wall_ms
                       << " block_chain_ms=" << runtime.last_timings.block_chain.total_ms
+                      << " attention_weight_stage_ms="
+                      << runtime.last_timings.block_chain.attention_weight_stage_ms
+                      << " ffn_weight_stage_ms="
+                      << runtime.last_timings.block_chain.ffn_weight_stage_ms
+                      << " ffn_weight_prefetch_submit_ms="
+                      << runtime.last_timings.block_chain.ffn_weight_prefetch_submit_ms
+                      << " ffn_weight_prefetch_wait_ms="
+                      << runtime.last_timings.block_chain.ffn_weight_prefetch_wait_ms
+                      << " ffn_weight_prefetch_sync_copy_ms="
+                      << runtime.last_timings.block_chain.ffn_weight_prefetch_sync_copy_ms
+                      << " ffn_weight_prefetch_async_copy_ms="
+                      << runtime.last_timings.block_chain.ffn_weight_prefetch_async_copy_ms
                       << " final_ms=" << runtime.last_timings.final_adaln.total_ms
                       << "\n";
             if (cfg.block_summary) {
@@ -2729,6 +3457,39 @@ int main(int argc, char** argv) {
                     iter,
                     workspace.block_timings.data(),
                     StaticConfig::kBlocks);
+                print_attention_timing_summary(
+                    mpi.rank,
+                    iter,
+                    workspace.block_timings.data(),
+                    StaticConfig::kBlocks,
+                    cfg.attention_weight_stage);
+                print_attention_core_timing_summary(
+                    mpi.rank,
+                    iter,
+                    workspace.block_timings.data(),
+                    StaticConfig::kBlocks);
+                print_ffn_timing_summary(
+                    mpi.rank,
+                    iter,
+                    workspace.block_timings.data(),
+                    StaticConfig::kBlocks,
+                    cfg.ffn_tiled,
+                    cfg.ffn_tiled ? cfg.ffn_tile_rows : 0,
+                    cfg.ffn_gate_pack,
+                    cfg.ffn_weight_stage,
+                    cfg.ffn_weight_prefetch,
+                    cfg.ffn_weight_prefetch_async);
+            }
+            if (cfg.patch_embed_detail) {
+                print_patch_embed_timing_summary(
+                    mpi.rank,
+                    iter,
+                    runtime.last_timings,
+                    patch_k,
+                    const_k,
+                    cfg.m_block,
+                    cfg.patch_gemm_kblocked,
+                    cfg.patch_gemm_k_tile);
             }
             if (cfg.block_detail) {
                 print_block_timing_detail(

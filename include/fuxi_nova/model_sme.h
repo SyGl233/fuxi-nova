@@ -31,6 +31,21 @@ void gemm_4za_scratch_packed_b_range(
     int ldc,
     std::uint16_t* scratch);
 
+void gemm_4za_kblocked_accum_packed_b_range(
+    int m_begin,
+    int m_end,
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_rowmajor,
+    int lda,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    std::uint16_t* scratch,
+    float* c_accum);
+
 struct PatchEmbedSmeArgs {
     ConstF32NchwView dida_input{};
     const ForcingState* forcing = nullptr;
@@ -48,6 +63,8 @@ struct PatchEmbedSmeArgs {
 
     int m_block = 64;
     int hidden = StaticConfig::kHidden;
+    bool use_kblocked_gemm = false;
+    int k_tile = 1024;
 };
 
 struct ConvEmbedSmeArgs {
@@ -116,6 +133,7 @@ struct FfnSmeArgs {
     bool tiled = false;
     int tile_rows = 0; // 0 means m_block; must be m_block-aligned when tiled
     FfnTileScratchView* tile_scratch_by_thread = nullptr; // [ThreadTeam::size()]
+    bool gate_pack_fusion = false; // tiled path: write SiLU(w1)*w3 directly into W2 A-pack scratch
 };
 
 struct SoftmaxDiagStats {
@@ -132,15 +150,26 @@ struct SoftmaxDiagStats {
 
 struct AttentionCoreSmeTimings {
     double input_pack_thread_avg_ms = 0.0;
+    double q_pack_thread_avg_ms = 0.0;
+    double kv_pack_thread_avg_ms = 0.0;
     double qk_thread_avg_ms = 0.0;
+    double p_zero_thread_avg_ms = 0.0;
+    double online_softmax_thread_avg_ms = 0.0;
     double softmax_thread_avg_ms = 0.0;
     double softmax_thread_min_ms = 0.0;
     double softmax_thread_max_ms = 0.0;
     double p_pack_thread_avg_ms = 0.0;
+    double pv_gemm_thread_avg_ms = 0.0;
+    double pv_accumulate_thread_avg_ms = 0.0;
+    double finalize_thread_avg_ms = 0.0;
     double pv_thread_avg_ms = 0.0;
     double worker_thread_avg_total_ms = 0.0;
     double wall_ms = 0.0;
     int masked_slices = 0;
+    int flash_q_tiles = 0;
+    int flash_kv_tiles = 0;
+    int flash_active_pv_tiles = 0;
+    int flash_skipped_pv_tiles = 0;
     SoftmaxDiagStats softmax_diag{};
 };
 
@@ -153,17 +182,28 @@ struct AttentionCoreScratchView {
     std::uint16_t* p = nullptr;           // [padded_tokens, padded_tokens]
     std::uint16_t* p_packed = nullptr;    // packed [padded_tokens, padded_tokens]
     float* softmax_scratch = nullptr;     // [valid_tokens]
+
+    // Phase2D FlashAttention v0 scratch. 这些 buffer 只在 use_flash_attention
+    // 时使用；默认 materialized core 仍只需要上面的 S/P/P_packed scratch。
+    std::uint16_t* o_partial = nullptr;   // [flash_q_tile, head_dim]
+    float* flash_row_max = nullptr;       // [flash_q_tile]
+    float* flash_row_sum = nullptr;       // [flash_q_tile]
+    float* flash_o_acc = nullptr;         // [flash_q_tile, head_dim]
 };
 
 struct AttentionCoreSmeArgs {
-    const std::uint16_t* q = nullptr; // [windows, heads, padded_tokens, head_dim]
-    const std::uint16_t* k = nullptr; // [windows, heads, padded_tokens, head_dim]
-    const std::uint16_t* v = nullptr; // [windows, heads, padded_tokens, head_dim]
+    const std::uint16_t* q = nullptr; // canonical row-major, or Flash tile-packed when qkv_flash_packed
+    const std::uint16_t* k = nullptr; // canonical row-major, or Flash tile-packed when qkv_flash_packed
+    const std::uint16_t* v = nullptr; // canonical row-major, or Flash tile-packed when qkv_flash_packed
     std::uint16_t* output = nullptr;  // [windows, heads, padded_tokens, head_dim]
 
     const float* shifted_last_row_mask = nullptr; // [padded_tokens, padded_tokens]
     bool odd_last_row_mask = false;
     int windows = StaticConfig::kWindows;
+    bool use_flash_attention = false;
+    bool qkv_flash_packed = false;
+    bool use_flash_kv_cache = false;
+    bool detail_timing = false;
 };
 
 struct AttentionWoSmeTimings {
@@ -190,7 +230,7 @@ struct AttentionPipelineSmeArgs {
     const std::uint16_t* hidden = nullptr;          // [windows * valid_tokens, hidden]
     const std::uint16_t* qkv_weight_packed = nullptr; // packed [hidden, 3 * hidden]
     std::uint16_t* fused_qkv = nullptr;             // [windows * valid_tokens, 3 * hidden]
-    PackedQkvView packed_qkv{};                     // [windows, heads, padded_tokens, head_dim]
+    PackedQkvView packed_qkv{};                     // canonical or Flash tile-packed Q/K/V workspace
     std::uint16_t* output_packed = nullptr;         // [windows, heads, padded_tokens, head_dim]
 
     const std::uint16_t* wo_weight_packed = nullptr; // packed [hidden, hidden]
@@ -207,6 +247,10 @@ struct AttentionPipelineSmeArgs {
     int windows = StaticConfig::kWindows;
     int m_block = 64;
     bool measure_projection_pack_only = true;
+    bool use_flash_attention = false;
+    bool use_flash_qkv_prepack = false;
+    bool use_flash_kv_cache = false;
+    bool attention_core_detail_timing = false;
 };
 
 struct SwinBlockSmeTimings {
@@ -268,6 +312,11 @@ struct SwinBlockSmeArgs {
     bool ffn_tiled = false;
     int ffn_tile_rows = 0;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
+    bool use_flash_attention = false;
+    bool use_flash_qkv_prepack = false;
+    bool use_flash_kv_cache = false;
+    bool attention_core_detail_timing = false;
+    bool ffn_gate_pack_fusion = false;
 };
 
 struct SwinBlockParameterView {
@@ -279,6 +328,17 @@ struct SwinBlockParameterView {
     const std::uint16_t* w1_packed = nullptr;
     const std::uint16_t* w3_packed = nullptr;
     const std::uint16_t* w2_packed = nullptr;
+};
+
+struct FfnWeightStageView {
+    std::uint16_t* w1_packed = nullptr; // packed [hidden, ffn_hidden]
+    std::uint16_t* w3_packed = nullptr; // packed [hidden, ffn_hidden]
+    std::uint16_t* w2_packed = nullptr; // packed [ffn_hidden, hidden]
+};
+
+struct AttentionWeightStageView {
+    std::uint16_t* qkv_weight_packed = nullptr; // packed [hidden, 3 * hidden]
+    std::uint16_t* wo_weight_packed = nullptr;  // packed [hidden, hidden]
 };
 
 using SwinBlockProgressCallback = void (*)(
@@ -294,6 +354,12 @@ using DecoderOneStepProgressCallback = void (*)(
 
 struct SwinBlockChainSmeTimings {
     double total_ms = 0.0;
+    double attention_weight_stage_ms = 0.0;
+    double ffn_weight_stage_ms = 0.0;
+    double ffn_weight_prefetch_submit_ms = 0.0;
+    double ffn_weight_prefetch_wait_ms = 0.0;
+    double ffn_weight_prefetch_sync_copy_ms = 0.0;
+    double ffn_weight_prefetch_async_copy_ms = 0.0;
 };
 
 struct SwinBlockChainSmeArgs {
@@ -321,6 +387,19 @@ struct SwinBlockChainSmeArgs {
     bool ffn_tiled = false;
     int ffn_tile_rows = 0;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
+    bool use_flash_attention = false;
+    bool use_flash_qkv_prepack = false;
+    bool use_flash_kv_cache = false;
+    bool attention_core_detail_timing = false;
+    bool ffn_gate_pack_fusion = false;
+    bool ffn_weight_hbm_stage = false;
+    FfnWeightStageView ffn_weight_stage{};
+    bool ffn_weight_prefetch = false;
+    bool ffn_weight_prefetch_async = false;
+    FfnWeightStageView ffn_weight_stage_next{};
+    bool attention_weight_hbm_stage = false;
+    AttentionWeightStageView attention_weight_stage{};
+    AttentionWeightStageView attention_weight_stage_next{};
 };
 
 struct DeconvHeadSmeArgs {
@@ -417,6 +496,10 @@ struct DecoderOneStepSmeWorkspace {
 
     SwinBlockWorkspaceView block{};
     SwinBlockSmeTimings* block_timings = nullptr; // optional [blocks]
+    FfnWeightStageView ffn_weight_stage{};
+    FfnWeightStageView ffn_weight_stage_next{};
+    AttentionWeightStageView attention_weight_stage{};
+    AttentionWeightStageView attention_weight_stage_next{};
 
     std::uint16_t* final_block_token_major = nullptr;
     std::uint16_t* final_h = nullptr;
@@ -427,6 +510,7 @@ struct DecoderOneStepSmeWorkspace {
     std::uint16_t* lower_deconv_gemm = nullptr;
 
     std::uint16_t* const* gemm_scratch_by_thread = nullptr;
+    float* const* patch_gemm_accum_by_thread = nullptr;
     AttentionPipelineScratchView* attention_scratch_by_thread = nullptr;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
 };
@@ -454,6 +538,17 @@ struct DecoderOneStepSmeRuntime {
     bool measure_projection_pack_only = true;
     bool use_tiled_ffn = false;
     int ffn_tile_rows = 0;
+    bool use_flash_attention = false;
+    bool use_flash_qkv_prepack = false;
+    bool use_flash_kv_cache = false;
+    bool use_attention_core_detail_timing = false;
+    bool use_ffn_gate_pack_fusion = false;
+    bool use_ffn_weight_hbm_stage = false;
+    bool use_ffn_weight_prefetch = false;
+    bool use_ffn_weight_prefetch_async = false;
+    bool use_attention_weight_hbm_stage = false;
+    bool use_patch_gemm_kblocked = false;
+    int patch_gemm_k_tile = 1024;
     bool can_update_forcing = false;
 
     SwinBlockProgressCallback progress_callback = nullptr;
@@ -480,7 +575,8 @@ void run_patch_embed_from_dida_direct_range(
 PatchEmbedSmeTimings run_patch_embed_from_dida_direct(
     const PatchEmbedSmeArgs& args,
     ThreadTeam& team,
-    std::uint16_t* const* scratch_by_thread);
+    std::uint16_t* const* scratch_by_thread,
+    float* const* accum_by_thread = nullptr);
 
 // 通用 NCHW patch/const embed 生产入口：
 //   NCHW f32 -> patch im2col -> SME GEMM -> bias -> LayerNorm

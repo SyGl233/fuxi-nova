@@ -26,6 +26,7 @@ Environment overrides:
   FUXI_NOVA_PROGRESS           default: 1
   FUXI_NOVA_BLOCK_SUMMARY      default: 0
   FUXI_NOVA_BLOCK_DETAIL       default: 0
+  FUXI_NOVA_PATCH_EMBED_DETAIL default: 0; Phase4B split Patch/Const Embed timing
   FUXI_NOVA_PRINT_AFFINITY     default: 1
   FUXI_NOVA_PIN_WORKERS        default: 1; pin persistent worker threads inside current CPU affinity
   FUXI_NOVA_PIN_CPU_OFFSET     default: 0; offset inside current affinity, e.g. 1 with 35 threads skips first CPU
@@ -36,6 +37,17 @@ Environment overrides:
   FUXI_NOVA_M_BLOCK            default: 64
   FUXI_NOVA_FFN_TILED          default: 1; Phase2A tiled FFN
   FUXI_NOVA_FFN_TILE_ROWS      default: 512
+  FUXI_NOVA_FFN_GATE_PACK      default: 0; Phase3B direct SiLU gate -> W2 A-pack scratch
+  FUXI_NOVA_FFN_WEIGHT_STAGE   default: 0; Phase3C copy current block packed FFN weights to HBM
+  FUXI_NOVA_FFN_WEIGHT_PREFETCH default: 0; Phase3D-A double-buffer prefetch mock for staged FFN weights
+  FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC default: 0; Phase3D-B async worker backend for FFN weight prefetch
+  FUXI_NOVA_ATTENTION_WEIGHT_STAGE default: 0; Phase3E-A copy current block packed QKV/Wo weights to HBM
+  FUXI_NOVA_FLASH_ATTENTION    default: 0; Phase2D FlashAttention core, auto-enables build option
+  FUXI_NOVA_FLASH_QKV_PREPACK  default: 0; Phase2D-B2 RoPE emits Flash-packed Q/K/V
+  FUXI_NOVA_FLASH_KV_CACHE     default: 0; Phase2D-B3 cache packed K/V tiles inside Flash core
+  FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING default: 0; Phase4A split Flash core timing
+  FUXI_NOVA_PATCH_GEMM_KBLOCKED default: 0; Phase4C-A K-blocked Patch Embed GEMM
+  FUXI_NOVA_PATCH_GEMM_K_TILE  default: 1024
   FUXI_NOVA_HBM_WORKSPACE      default: 0; Phase2B HBM workspace slots
   FUXI_NOVA_HBM_NODE           default: -1; auto from current CPU affinity
   FUXI_NOVA_HBM_NODE_BASE      default: 16
@@ -46,8 +58,9 @@ Environment overrides:
   FUXI_NOVA_HOUR               default: 0.0
   FUXI_NOVA_DOY                default: 0.7013698630136986
   FUXI_NOVA_STEP               default: 0.0
-  FUXI_NOVA_CPU_BIND           default: 0-35
+  FUXI_NOVA_CPU_BIND           default: 304-339; NUMA8 first 36 CPUs
   FUXI_NOVA_USE_NUMACTL=0      run without numactl binding
+  FUXI_NOVA_LOG_PATH           optional full log path; overrides LOG_DIR/LOG_NAME
   FUXI_NOVA_LOG_DIR            default: <repo>/../logs_nova/one-step
   FUXI_NOVA_LOG_NAME           default: v1.log
 
@@ -72,6 +85,7 @@ CHECK_ALL_RANKS="${FUXI_NOVA_CHECK_ALL_RANKS:-0}"
 PROGRESS="${FUXI_NOVA_PROGRESS:-1}"
 BLOCK_SUMMARY="${FUXI_NOVA_BLOCK_SUMMARY:-0}"
 BLOCK_DETAIL="${FUXI_NOVA_BLOCK_DETAIL:-0}"
+PATCH_EMBED_DETAIL="${FUXI_NOVA_PATCH_EMBED_DETAIL:-0}"
 PRINT_AFFINITY="${FUXI_NOVA_PRINT_AFFINITY:-1}"
 PIN_WORKERS="${FUXI_NOVA_PIN_WORKERS:-1}"
 PIN_CPU_OFFSET="${FUXI_NOVA_PIN_CPU_OFFSET:-0}"
@@ -82,6 +96,17 @@ THREADS="${FUXI_NOVA_THREADS:-36}"
 M_BLOCK="${FUXI_NOVA_M_BLOCK:-64}"
 FFN_TILED="${FUXI_NOVA_FFN_TILED:-1}"
 FFN_TILE_ROWS="${FUXI_NOVA_FFN_TILE_ROWS:-512}"
+FFN_GATE_PACK="${FUXI_NOVA_FFN_GATE_PACK:-0}"
+FFN_WEIGHT_STAGE="${FUXI_NOVA_FFN_WEIGHT_STAGE:-0}"
+FFN_WEIGHT_PREFETCH="${FUXI_NOVA_FFN_WEIGHT_PREFETCH:-0}"
+FFN_WEIGHT_PREFETCH_ASYNC="${FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC:-0}"
+ATTENTION_WEIGHT_STAGE="${FUXI_NOVA_ATTENTION_WEIGHT_STAGE:-0}"
+FLASH_ATTENTION="${FUXI_NOVA_FLASH_ATTENTION:-0}"
+FLASH_QKV_PREPACK="${FUXI_NOVA_FLASH_QKV_PREPACK:-0}"
+FLASH_KV_CACHE="${FUXI_NOVA_FLASH_KV_CACHE:-0}"
+ATTENTION_CORE_DETAIL_TIMING="${FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING:-0}"
+PATCH_GEMM_KBLOCKED="${FUXI_NOVA_PATCH_GEMM_KBLOCKED:-0}"
+PATCH_GEMM_K_TILE="${FUXI_NOVA_PATCH_GEMM_K_TILE:-1024}"
 HBM_WORKSPACE="${FUXI_NOVA_HBM_WORKSPACE:-0}"
 HBM_NODE="${FUXI_NOVA_HBM_NODE:--1}"
 HBM_NODE_BASE="${FUXI_NOVA_HBM_NODE_BASE:-16}"
@@ -92,9 +117,9 @@ MEMORY_DETAIL="${FUXI_NOVA_MEMORY_DETAIL:-0}"
 HOUR="${FUXI_NOVA_HOUR:-0.0}"
 DOY="${FUXI_NOVA_DOY:-0.7013698630136986}"
 STEP="${FUXI_NOVA_STEP:-0.0}"
-CPU_BIND="${FUXI_NOVA_CPU_BIND:-0-35}"
+CPU_BIND="${FUXI_NOVA_CPU_BIND:-304-339}"
 USE_NUMACTL="${FUXI_NOVA_USE_NUMACTL:-1}"
-LOG_PATH="${FUXI_NOVA_LOG_DIR}/${FUXI_NOVA_LOG_NAME}"
+LOG_PATH="${FUXI_NOVA_LOG_PATH:-${FUXI_NOVA_LOG_DIR}/${FUXI_NOVA_LOG_NAME}}"
 
 normalize_flag() {
     case "$1" in
@@ -105,10 +130,21 @@ normalize_flag() {
 }
 
 HBM_WORKSPACE="$(normalize_flag "${HBM_WORKSPACE}")"
+FLASH_ATTENTION="$(normalize_flag "${FLASH_ATTENTION}")"
+FLASH_QKV_PREPACK="$(normalize_flag "${FLASH_QKV_PREPACK}")"
+FLASH_KV_CACHE="$(normalize_flag "${FLASH_KV_CACHE}")"
+ATTENTION_CORE_DETAIL_TIMING="$(normalize_flag "${ATTENTION_CORE_DETAIL_TIMING}")"
+PATCH_GEMM_KBLOCKED="$(normalize_flag "${PATCH_GEMM_KBLOCKED}")"
+FFN_GATE_PACK="$(normalize_flag "${FFN_GATE_PACK}")"
+FFN_WEIGHT_STAGE="$(normalize_flag "${FFN_WEIGHT_STAGE}")"
+FFN_WEIGHT_PREFETCH="$(normalize_flag "${FFN_WEIGHT_PREFETCH}")"
+FFN_WEIGHT_PREFETCH_ASYNC="$(normalize_flag "${FFN_WEIGHT_PREFETCH_ASYNC}")"
+ATTENTION_WEIGHT_STAGE="$(normalize_flag "${ATTENTION_WEIGHT_STAGE}")"
 MEMORY_REPORT="$(normalize_flag "${MEMORY_REPORT}")"
 MEMORY_DETAIL="$(normalize_flag "${MEMORY_DETAIL}")"
+PATCH_EMBED_DETAIL="$(normalize_flag "${PATCH_EMBED_DETAIL}")"
 
-mkdir -p "${FUXI_NOVA_LOG_DIR}"
+mkdir -p "$(dirname "${LOG_PATH}")"
 
 run_one_step() {
     cd "${PROJECT_DIR}"
@@ -122,8 +158,8 @@ run_one_step() {
     echo "weight_root=${WEIGHT_ROOT}"
     echo "output=${OUTPUT}"
     echo "reference_output=${REFERENCE_OUTPUT} check=${CHECK} check_all_ranks=${CHECK_ALL_RANKS} progress=${PROGRESS}"
-    echo "block_summary=${BLOCK_SUMMARY} block_detail=${BLOCK_DETAIL} print_affinity=${PRINT_AFFINITY} pin_workers=${PIN_WORKERS} pin_cpu_offset=${PIN_CPU_OFFSET} thread_timing=${THREAD_TIMING}"
-    echo "repeat=${REPEAT} warmup=${WARMUP} threads=${THREADS} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS}"
+    echo "block_summary=${BLOCK_SUMMARY} block_detail=${BLOCK_DETAIL} patch_embed_detail=${PATCH_EMBED_DETAIL} print_affinity=${PRINT_AFFINITY} pin_workers=${PIN_WORKERS} pin_cpu_offset=${PIN_CPU_OFFSET} thread_timing=${THREAD_TIMING}"
+    echo "repeat=${REPEAT} warmup=${WARMUP} threads=${THREADS} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS} ffn_gate_pack=${FFN_GATE_PACK} ffn_weight_stage=${FFN_WEIGHT_STAGE} ffn_weight_prefetch=${FFN_WEIGHT_PREFETCH} ffn_weight_prefetch_async=${FFN_WEIGHT_PREFETCH_ASYNC} attention_weight_stage=${ATTENTION_WEIGHT_STAGE} flash_attention=${FLASH_ATTENTION} flash_qkv_prepack=${FLASH_QKV_PREPACK} flash_kv_cache=${FLASH_KV_CACHE} attention_core_detail_timing=${ATTENTION_CORE_DETAIL_TIMING} patch_gemm_kblocked=${PATCH_GEMM_KBLOCKED} patch_gemm_k_tile=${PATCH_GEMM_K_TILE}"
     echo "hbm_workspace=${HBM_WORKSPACE} hbm_node=${HBM_NODE} hbm_node_base=${HBM_NODE_BASE} hbm_node_map=${HBM_NODE_MAP:-<none>} cpu_stride=${CPU_STRIDE} memory_report=${MEMORY_REPORT} memory_detail=${MEMORY_DETAIL}"
     echo "hour=${HOUR} doy=${DOY} step=${STEP}"
     echo "cpu_bind=${CPU_BIND} use_numactl=${USE_NUMACTL}"
@@ -135,10 +171,15 @@ run_one_step() {
         case "${HBM_WORKSPACE}" in
             1|ON|on|true|TRUE|yes|YES) enable_numa_for_build="ON" ;;
         esac
+        local enable_flash_for_build="${FUXI_NOVA_ENABLE_FLASH_ATTENTION:-OFF}"
+        case "${FLASH_ATTENTION}" in
+            1|ON|on|true|TRUE|yes|YES) enable_flash_for_build="ON" ;;
+        esac
         FUXI_NOVA_BUILD_APP=ON \
         FUXI_NOVA_BUILD_BENCH=OFF \
         FUXI_NOVA_ENABLE_MPI=OFF \
         FUXI_NOVA_ENABLE_NUMA="${enable_numa_for_build}" \
+        FUXI_NOVA_ENABLE_FLASH_ATTENTION="${enable_flash_for_build}" \
             "${PROJECT_DIR}/scripts/compile.sh" fuxi_nova_one_step
     fi
 
@@ -167,6 +208,7 @@ run_one_step() {
         --progress "${PROGRESS}"
         --block-summary "${BLOCK_SUMMARY}"
         --block-detail "${BLOCK_DETAIL}"
+        --patch-embed-detail "${PATCH_EMBED_DETAIL}"
         --print-affinity "${PRINT_AFFINITY}"
         --repeat "${REPEAT}"
         --warmup "${WARMUP}"
@@ -174,6 +216,17 @@ run_one_step() {
         --m-block "${M_BLOCK}"
         --ffn-tiled "${FFN_TILED}"
         --ffn-tile-rows "${FFN_TILE_ROWS}"
+        --ffn-gate-pack "${FFN_GATE_PACK}"
+        --ffn-weight-stage "${FFN_WEIGHT_STAGE}"
+        --ffn-weight-prefetch "${FFN_WEIGHT_PREFETCH}"
+        --ffn-weight-prefetch-async "${FFN_WEIGHT_PREFETCH_ASYNC}"
+        --attention-weight-stage "${ATTENTION_WEIGHT_STAGE}"
+        --flash-attention "${FLASH_ATTENTION}"
+        --flash-qkv-prepack "${FLASH_QKV_PREPACK}"
+        --flash-kv-cache "${FLASH_KV_CACHE}"
+        --attention-core-detail-timing "${ATTENTION_CORE_DETAIL_TIMING}"
+        --patch-gemm-kblocked "${PATCH_GEMM_KBLOCKED}"
+        --patch-gemm-k-tile "${PATCH_GEMM_K_TILE}"
         --hbm-workspace "${HBM_WORKSPACE}"
         --hbm-node "${HBM_NODE}"
         --hbm-node-base "${HBM_NODE_BASE}"

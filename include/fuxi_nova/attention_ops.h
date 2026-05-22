@@ -15,12 +15,19 @@ constexpr int kAttentionRopePackTileTokens = 32;
 std::size_t attention_packed_elements(int windows);
 std::size_t attention_fused_index(int window, int token, int qkv_offset, int head, int dim);
 std::size_t attention_packed_index(int window, int head, int token, int dim);
+std::size_t attention_flash_qk_packed_index(int window, int head, int token, int dim);
+std::size_t attention_flash_v_packed_index(int window, int head, int token, int dim);
 std::size_t attention_rope_scratch_index(int head, int token_in_tile, int dim);
 
 struct PackedQkvView {
-    std::uint16_t* q = nullptr; // [windows, heads, padded_tokens, head_dim]
-    std::uint16_t* k = nullptr; // [windows, heads, padded_tokens, head_dim]
-    std::uint16_t* v = nullptr; // [windows, heads, padded_tokens, head_dim]
+    // 默认 materialized attention 使用 canonical row-major:
+    //   [windows, heads, padded_tokens, head_dim]
+    //
+    // FlashAttention B2 路径复用同样大小的 buffer，但 RoPE 阶段会直接写成
+    // tile-packed layout；具体索引见 attention_flash_*_packed_index()。
+    std::uint16_t* q = nullptr;
+    std::uint16_t* k = nullptr;
+    std::uint16_t* v = nullptr;
     int windows = StaticConfig::kWindows;
 };
 
@@ -44,6 +51,11 @@ void direct_rope_pack_from_fused_scalar_range(
     int window_end);
 
 double direct_rope_pack_from_fused_scalar(
+    const RopePackArgs& args,
+    ThreadTeam& team,
+    RopePackScratchView* scratch_by_thread);
+
+double direct_rope_pack_from_fused_scalar_flash(
     const RopePackArgs& args,
     ThreadTeam& team,
     RopePackScratchView* scratch_by_thread);

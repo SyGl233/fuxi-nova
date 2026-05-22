@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="820" viewBox="0 0 1360 820">
+<defs>
+<style>
+.title{font:700 24px sans-serif;fill:#172033}
+.subtitle{font:13px sans-serif;fill:#475569}
+.axis{stroke:#334155;stroke-width:1.2}
+.grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}
+.label{font:12px sans-serif;fill:#334155}
+.small{font:11px sans-serif;fill:#64748b}
+.legend{font:12px sans-serif;fill:#243044}
+</style>
+</defs>
+<text class="title" x="36.0" y="42.0" text-anchor="start">Phase 4B Patch Embed Detail</text>
+<text class="subtitle" x="36.0" y="66.0" text-anchor="start">Nova Patch Embed is GEMM-dominated; 8p sharply reduces Patch GEMM throughput.</text>
+<line x1="92.0" y1="120.0" x2="92.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="480.0" x2="93.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="480.0" x2="98.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="480.0" x2="612.0" y2="480.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="484.0" text-anchor="end">0ms</text>
+<line x1="92.0" y1="408.0" x2="98.0" y2="408.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="408.0" x2="612.0" y2="408.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="412.0" text-anchor="end">1200ms</text>
+<line x1="92.0" y1="336.0" x2="98.0" y2="336.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="336.0" x2="612.0" y2="336.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="340.0" text-anchor="end">2400ms</text>
+<line x1="92.0" y1="264.0" x2="98.0" y2="264.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="264.0" x2="612.0" y2="264.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="268.0" text-anchor="end">3600ms</text>
+<line x1="92.0" y1="192.0" x2="98.0" y2="192.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="192.0" x2="612.0" y2="192.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="196.0" text-anchor="end">4800ms</text>
+<line x1="92.0" y1="120.0" x2="98.0" y2="120.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="120.0" x2="612.0" y2="120.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="124.0" text-anchor="end">6000ms</text>
+<line x1="92.0" y1="480.0" x2="612.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<rect x="172.0" y="478.7" width="92.0" height="1.3" fill="#0f766e"/>
+<rect x="172.0" y="478.2" width="92.0" height="0.5" fill="#f59e0b"/>
+<rect x="172.0" y="457.9" width="92.0" height="20.3" fill="#2563eb"/>
+<rect x="172.0" y="401.2" width="92.0" height="56.8" fill="#dc2626"/>
+<text class="small" x="218.0" y="393.2" text-anchor="middle">1314</text>
+<text class="label" x="218.0" y="502.0" text-anchor="middle">Nova 1p</text>
+<rect x="432.0" y="478.7" width="92.0" height="1.3" fill="#0f766e"/>
+<rect x="432.0" y="478.0" width="92.0" height="0.6" fill="#f59e0b"/>
+<rect x="432.0" y="440.2" width="92.0" height="37.8" fill="#2563eb"/>
+<rect x="432.0" y="165.6" width="92.0" height="274.6" fill="#dc2626"/>
+<text class="small" x="478.0" y="157.6" text-anchor="middle">5240</text>
+<text class="label" x="478.0" y="502.0" text-anchor="middle">Nova 8p</text>
+<line x1="92.0" y1="456.8" x2="612.0" y2="456.8" stroke="#111827" stroke-width="1.8" stroke-dasharray="6 5"/>
+<text class="small" x="608.0" y="450.8" text-anchor="end">FuxiCpp17A 1p Patch 386 ms</text>
+<line x1="92.0" y1="420.1" x2="612.0" y2="420.1" stroke="#64748b" stroke-width="1.4" stroke-dasharray="3 5"/>
+<text class="small" x="608.0" y="434.1" text-anchor="end">FuxiCpp17A 16p Patch 998 ms</text>
+<text class="label" x="352.0" y="92.0" text-anchor="middle">Patch DIDA-direct components</text>
+<rect x="134.0" y="530.0" width="14.0" height="14.0" fill="#dc2626"/>
+<text class="legend" x="154.0" y="542.0" text-anchor="start">GEMM</text>
+<rect x="254.0" y="530.0" width="14.0" height="14.0" fill="#2563eb"/>
+<text class="legend" x="274.0" y="542.0" text-anchor="start">im2col/preprocess</text>
+<rect x="374.0" y="530.0" width="14.0" height="14.0" fill="#f59e0b"/>
+<text class="legend" x="394.0" y="542.0" text-anchor="start">bias</text>
+<rect x="494.0" y="530.0" width="14.0" height="14.0" fill="#0f766e"/>
+<text class="legend" x="514.0" y="542.0" text-anchor="start">LayerNorm</text>
+<line x1="760.0" y1="120.0" x2="760.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="760.0" y1="480.0" x2="761.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="760.0" y1="480.0" x2="766.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="480.0" x2="1240.0" y2="480.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="484.0" text-anchor="end">0GF/s</text>
+<line x1="760.0" y1="408.0" x2="766.0" y2="408.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="408.0" x2="1240.0" y2="408.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="412.0" text-anchor="end">1800GF/s</text>
+<line x1="760.0" y1="336.0" x2="766.0" y2="336.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="336.0" x2="1240.0" y2="336.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="340.0" text-anchor="end">3600GF/s</text>
+<line x1="760.0" y1="264.0" x2="766.0" y2="264.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="264.0" x2="1240.0" y2="264.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="268.0" text-anchor="end">5400GF/s</text>
+<line x1="760.0" y1="192.0" x2="766.0" y2="192.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="192.0" x2="1240.0" y2="192.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="196.0" text-anchor="end">7200GF/s</text>
+<line x1="760.0" y1="120.0" x2="766.0" y2="120.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="766.0" y1="120.0" x2="1240.0" y2="120.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="752.0" y="124.0" text-anchor="end">9000GF/s</text>
+<line x1="760.0" y1="480.0" x2="1240.0" y2="480.0" stroke="#334155" stroke-width="1.4"/>
+<rect x="830.0" y="408.4" width="34.0" height="71.6" fill="#dc2626"/>
+<text class="small" x="847.0" y="400.4" text-anchor="middle">1.79T</text>
+<rect x="874.0" y="148.6" width="34.0" height="331.4" fill="#2563eb"/>
+<text class="small" x="891.0" y="140.6" text-anchor="middle">8.29T</text>
+<text class="label" x="869.0" y="502.0" text-anchor="middle">Nova 1p</text>
+<rect x="1070.0" y="465.2" width="34.0" height="14.8" fill="#dc2626"/>
+<text class="small" x="1087.0" y="457.2" text-anchor="middle">0.37T</text>
+<rect x="1114.0" y="278.5" width="34.0" height="201.5" fill="#2563eb"/>
+<text class="small" x="1131.0" y="270.5" text-anchor="middle">5.04T</text>
+<text class="label" x="1109.0" y="502.0" text-anchor="middle">Nova 8p</text>
+<text class="label" x="1000.0" y="92.0" text-anchor="middle">SME GEMM throughput</text>
+<rect x="910.0" y="530.0" width="14.0" height="14.0" fill="#dc2626"/>
+<text class="legend" x="930.0" y="542.0" text-anchor="start">patch K=6886</text>
+<rect x="1050.0" y="530.0" width="14.0" height="14.0" fill="#2563eb"/>
+<text class="legend" x="1070.0" y="542.0" text-anchor="start">const K=486</text>
+<line x1="92.0" y1="620.0" x2="92.0" y2="740.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="740.0" x2="93.0" y2="740.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="740.0" x2="98.0" y2="740.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="740.0" x2="1240.0" y2="740.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="744.0" text-anchor="end">0s</text>
+<line x1="92.0" y1="680.0" x2="98.0" y2="680.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="680.0" x2="1240.0" y2="680.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="684.0" text-anchor="end">25s</text>
+<line x1="92.0" y1="620.0" x2="98.0" y2="620.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="620.0" x2="1240.0" y2="620.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="624.0" text-anchor="end">50s</text>
+<line x1="92.0" y1="740.0" x2="1240.0" y2="740.0" stroke="#334155" stroke-width="1.4"/>
+<rect x="192.0" y="646.2" width="80.0" height="93.8" fill="#0f766e"/>
+<text class="small" x="232.0" y="638.2" text-anchor="middle">39.1s</text>
+<text class="label" x="232.0" y="762.0" text-anchor="middle">Nova 1p</text>
+<text class="small" x="232.0" y="780.0" text-anchor="middle">block 37.2s</text>
+<rect x="766.0" y="627.8" width="80.0" height="112.2" fill="#0f766e"/>
+<text class="small" x="806.0" y="619.8" text-anchor="middle">46.7s</text>
+<text class="label" x="806.0" y="762.0" text-anchor="middle">Nova 8p</text>
+<text class="small" x="806.0" y="780.0" text-anchor="middle">block 40.8s</text>
+<text class="label" x="666.0" y="592.0" text-anchor="middle">whole-step context</text>
+<text class="label" x="92.0" y="794.0" text-anchor="start">Patch GEMM: 1p 946 ms (1.79 TF/s) -&gt; 8p 4577 ms (0.37 TF/s).</text>
+<text class="label" x="750.0" y="794.0" text-anchor="start">8p per-rank Patch GEMM is 4.8x slower; throughput drops 4.8x. A-pack scratch is 860.8 KiB &gt; 768 KiB L2.</text>
+</svg>

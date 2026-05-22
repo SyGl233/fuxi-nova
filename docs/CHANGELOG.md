@@ -10,7 +10,2488 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-22
+
+### Phase 4C-A：Patch GEMM K-blocking 纯 SME 实验入口
+
+根据 Phase 4B 结果，Patch Embed 的主要慢项是 `Patch GEMM`：
+
+```text
+Nova 1p Patch GEMM = 945.955ms, 1.789 TF/s
+Nova 8p Patch GEMM = 4577.098ms, 0.370 TF/s/rank
+```
+
+本次不引入 KBLAS fallback，而是新增 pure SME 的 K-blocked Patch GEMM 路径，用于验证 full-K A-pack 是否是主要瓶颈。
+
+新增 SME kernel：
+
+```text
+fuxi_nova::kernels::sme::gemm_4za_kblocked_accum_packed_b_range()
+fuxi_nova::model::sme::gemm_4za_kblocked_accum_packed_b_range()
+```
+
+算法结构：
+
+```text
+for each M block [m0, m0+64):
+    zero fp32 C_acc[64,1536]
+    for each K tile:
+        pack A[m0:m0+64, k0:k0+K_TILE] -> A_scratch
+        SME ZA partial = A_panel x B_panel
+        C_acc += ZA partial
+    bf16 C = convert(C_acc)
+```
+
+设计意义：
+
+- 原 full-K A-pack scratch 为 `64*6886*2 = 860.75KiB`，超过单核私有 L2 `768KiB`。
+- `K_TILE=1024` 时，A scratch 约 `128KiB`，C_acc 约 `384KiB`，当前 B j-tile 约 `32KiB`，核心活跃集约 `544KiB`，更符合 Flash/SME kernel 希望保活跃数据在 L2 的设计目标。
+- 第一版仍然读取物化后的 `patch_im2col`，不融合 DIDA-direct im2col；这样可以把变量控制在 GEMM kernel 本身。
+
+新增运行开关：
+
+```text
+--patch-gemm-kblocked 0|1
+--patch-gemm-k-tile N
+
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=0|1
+FUXI_NOVA_PATCH_GEMM_K_TILE=N
+```
+
+新增 workspace：
+
+```text
+patch_gemm_accum_scratch_raw = threads * m_block * hidden * sizeof(float)
+```
+
+默认 `36t, m_block=64, hidden=1536` 时约 `13.5MiB` DDR scratch，仅在 `patch_gemm_kblocked=1` 时分配。
+
+新增脚本：
+
+```text
+scripts/run_phase4c_patch_gemm_kblocked.sh
+```
+
+默认 sweep：
+
+```text
+baseline full-K
+K_TILE = 512, 768, 1024, 1536, 2048
+1p + 8p
+```
+
+目标机推荐先跑最小验证：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_PHASE4C_RUN_8P=0 \
+FUXI_NOVA_PHASE4C_K_TILES="1024" \
+./scripts/run_phase4c_patch_gemm_kblocked.sh
+```
+
+完整 sweep：
+
+```bash
+./scripts/run_phase4c_patch_gemm_kblocked.sh
+```
+
+详细说明：
+
+```text
+docs/phase4c_patch_gemm_kblocked.md
+```
+
 ## 2026-05-21
+
+### Phase 4B 结果分析：Patch Embed 慢项确认在 Patch GEMM
+
+用户已拉取 Phase 4B 日志：
+
+```text
+logs_nova/phase4-b/main-hbm-tile512-1p.log
+logs_nova/phase4-b/main-hbm-tile512-8p.log
+```
+
+主路径整体结果：
+
+```text
+Nova 1p wall_avg = 39.080s
+Nova 1p block_chain = 37.222s
+Nova 1p attention_avg = 721.878ms/block
+Nova 1p ffn_avg = 459.642ms/block
+
+Nova 8p wall_avg = 46.738s
+Nova 8p wall_min = 46.158s
+Nova 8p wall_max = 47.069s
+Nova 8p block_chain = 40.790s
+Nova 8p attention_avg = 772.363ms/block
+Nova 8p ffn_avg = 523.538ms/block
+```
+
+与 Phase 4A 相比，8p wall 从 `46.935s` 到 `46.738s`，基本处于同一水平；说明 `patch_embed_detail` 输出没有明显扰动主路径。1p patch 从 Phase 4A 的 `1568ms` 到本轮 `1314ms`，更像机器状态/运行抖动差异，不能视作代码收益。
+
+Patch DIDA-direct 分项：
+
+```text
+Nova 1p patch_total = 1313.988ms
+Nova 1p patch_im2col = 338.282ms
+Nova 1p patch_gemm = 945.955ms
+Nova 1p patch_bias = 8.664ms
+Nova 1p patch_layernorm = 21.086ms
+Nova 1p patch_gemm_share = 72.0%
+Nova 1p patch_gemm_gflops = 1789.0 GF/s
+
+Nova 8p patch_total = 5239.651ms
+Nova 8p patch_im2col = 629.926ms
+Nova 8p patch_gemm = 4577.098ms
+Nova 8p patch_bias = 10.421ms
+Nova 8p patch_layernorm = 22.207ms
+Nova 8p patch_gemm_share = 87.4%
+Nova 8p patch_gemm_gflops = 369.8 GF/s
+```
+
+Const Embed 对照：
+
+```text
+Nova 1p const_total = 47.354ms
+Nova 1p const_gemm = 14.416ms
+Nova 1p const_gemm_gflops = 8285.2 GF/s
+
+Nova 8p const_total = 60.856ms
+Nova 8p const_gemm = 23.842ms
+Nova 8p const_gemm_gflops = 5036.9 GF/s
+```
+
+判断：
+
+- Patch Embed 慢项已经确认是 `Patch GEMM`，不是 LayerNorm，也不是 bias。
+- DIDA-direct im2col/preprocess 在 1p 为 `338ms`，8p 为 `630ms`，确实有优化空间，但不是主要瓶颈。
+- `const_nchw` 的 GEMM 形状 `K=486`，1p 可达到 `8.29TF/s`，8p 仍有 `5.04TF/s`；同一 SME kernel 在小 K 下表现正常。
+- `patch_dida_direct` 的 GEMM 形状 `K=6886`，1p 只有 `1.79TF/s`，8p 降到 `0.37TF/s/rank`。这说明问题高度集中在大 K Patch GEMM 与当前通用 SME kernel 的匹配性。
+- 当前 `m_block=64` 时 A-pack scratch 为 `860.75KiB`，超过单核私有 L2 `768KiB`；Phase 4B 结果与此前“Patch GEMM K 过大、当前 kernel 无 K-blocking、A-pack/权重读取不友好”的判断一致。
+
+与 FuxiCpp Stage17 对比：
+
+```text
+FuxiCpp17A 1p Patch Embed = 386.000ms
+FuxiCpp17B 1p Patch Embed = 384.000ms
+Nova 1p Patch Embed = 1313.988ms
+
+FuxiCpp17A 16p Patch Embed = 997.750ms
+FuxiCpp17B 16p Patch Embed = 973.062ms
+Nova 8p Patch Embed = 5239.651ms
+```
+
+这说明 Patch Embed 是 Nova 当前相对 FuxiCpp 最薄弱的非 block 段。若 1p Patch Embed 能接近 FuxiCpp 的 `~386ms`，理论上可节省约 `0.93s`；若 8p Patch Embed 能接近 FuxiCpp 16p 的 `~1.0s`，可节省约 `4.2s`。
+
+图表：
+
+```text
+docs/figures/phase4b_patch_embed_detail.svg
+```
+
+后续建议：
+
+- 短期工程优先级：给 Patch Embed 做可选 KBLAS fallback，对比 `SME Patch GEMM` 与 `KBLAS Patch GEMM`。如果 KBLAS 能接近 FuxiCpp Stage17，先保留 fallback 作为生产路径，论文中解释为“对不适合当前手写 SME microkernel 的超大 K 卷积使用库 fallback”。
+- 中期 SME 优化方向：做 Patch-specific K-blocked GEMM。当前通用 kernel 以 full-K A-pack 为前提，`K=6886` 会让 A scratch 超 L2；真正的 SME 解法需要重构为 K panel / N panel / FP32 partial accumulation 的 blocked kernel，而不是简单改 `m_block`。
+- 低优先级优化：DIDA-direct im2col/preprocess 可继续优化，但即使 1p 完全消掉 `338ms`，也不如解决 `946ms` Patch GEMM 重要；8p 下同理。
+
+### Phase 4B：Patch Embed detail 诊断入口
+
+根据 Phase 4A 与 FuxiCpp Stage17 对比，Nova 当前 `Patch Embed` 是明显薄弱项：
+
+```text
+Nova Phase4A 1p Patch Embed = 1568.243ms
+FuxiCpp Stage17A 1p Patch Embed = 386.000ms
+FuxiCpp Stage17B 1p Patch Embed = 384.000ms
+```
+
+本次新增 Patch/Const Embed 分段输出，目标是确认 Nova 慢在：
+
+```text
+DIDA-direct im2col/preprocess
+SME GEMM
+bias
+LayerNorm
+```
+
+新增运行时开关：
+
+```text
+--patch-embed-detail 0|1
+FUXI_NOVA_PATCH_EMBED_DETAIL=0|1
+```
+
+开启后每轮输出两行：
+
+```text
+rank=<r> patch_embed_timing_summary iter=<i> label=patch_dida_direct ...
+rank=<r> patch_embed_timing_summary iter=<i> label=const_nchw ...
+```
+
+关键字段：
+
+```text
+total_ms
+im2col_ms
+gemm_ms
+bias_ms
+layernorm_ms
+im2col_share
+gemm_share
+layernorm_share
+tokens
+hidden
+k_padded
+m_block
+gemm_gflop
+gemm_gflops
+im2col_write_mib
+hidden_tensor_mib
+a_pack_scratch_kib
+private_l2_kib
+```
+
+对比实现差异：
+
+- FuxiCpp 的 Stage17 `Patch Embed` 计时从 `Transformer::forward()` 中的 `patch_embed_->forward(input, h0, stream)` 开始，输入已经是模型内部输入张量。
+- FuxiCpp `CubeEmbed/PatchEmbed` 内部调用 GEMM-based `Conv2d`：`im2col_cpu<bf16>() -> cblas_bgemm() -> add_bias_and_format() -> reorder -> LayerNorm`。
+- Nova 的 `run_patch_embed_from_dida_direct()` 计时包含 `DIDA70 + forcing -> Fuxi85 channel mapping -> q/tp/ws10m 处理 -> mean/std normalize -> channel_mask reset -> bf16 im2col -> SME GEMM -> bias -> LayerNorm`。
+- 因此 Nova 的 `patch_embed` 口径天然更重，但 `1568ms` 对 `384~386ms` 的差距仍然过大，需要拆分后判断是否有实现级瓶颈。
+
+当前重点怀疑：
+
+- Nova Patch GEMM 的形状是 `[80000,6886] x [6886,1536]`，默认 `m_block=64` 时每线程 A-pack scratch 约 `64*6886*2 = 881KiB`，已经超过单核私有 L2 `768KiB`。
+- FuxiCpp 使用 KBLAS `cblas_bgemm`，库内部很可能对大 K 维做了 blocking；Nova 当前通用 SME GEMM 没有 K-blocking，所以 Patch Embed 可能是当前 GEMM kernel 最不友好的形状之一。
+- 当前 4ZA SME kernel 的基本行 tile 是 `4*VL`，920F 上通常对应 64 行，因此不能简单把 `m_block` 改成 32；如果 detail 证明 GEMM 是主因，后续应做 patch-specific K-blocked kernel 或 KBLAS fallback。
+
+新增脚本：
+
+```text
+scripts/run_phase4b_patch_embed_detail.sh
+```
+
+推荐目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+./scripts/run_phase4b_patch_embed_detail.sh
+```
+
+可选 DDR workspace 对照：
+
+```bash
+FUXI_NOVA_PHASE4B_RUN_DDR=1 \
+./scripts/run_phase4b_patch_embed_detail.sh
+```
+
+详细说明见：
+
+```text
+docs/phase4b_patch_embed_detail.md
+```
+
+### Phase 4A 结果分析：Attention core 主要瓶颈是 online softmax，Nova 相比 FuxiCpp 的薄弱项转向 FFN 与 Patch Embed
+
+用户已拉取 Phase 4A 主路径日志：
+
+```text
+logs_nova/phase4-a/main-tile512-1p.log
+logs_nova/phase4-a/main-tile512-8p.log
+```
+
+本次对比同时参考 FuxiCpp Stage17：
+
+```text
+logs/stage17a/9km-1p-rankfile-bf16.log
+logs/stage17a/9km-16p-rankfile-bf16.log
+logs/stage17b/9km-1p-rankfile-bf16.log
+logs/stage17b/9km-16p-rankfile-bf16.log
+```
+
+Nova Phase 4A 主路径结果：
+
+```text
+Nova 1p wall_avg = 39.606s
+Nova 1p block_chain = 37.471s
+Nova 1p attention_avg = 726.788ms/block
+Nova 1p attention_core_wall = 557.065ms/block
+Nova 1p ffn_avg = 462.333ms/block
+Nova 1p patch_embed = 1568.243ms
+Nova 1p deconv_total = 439.896ms
+
+Nova 8p wall_avg = 46.935s
+Nova 8p wall_min = 46.236s
+Nova 8p wall_max = 47.686s
+Nova 8p block_chain = 41.014s
+Nova 8p attention_avg = 772.266ms/block
+Nova 8p attention_core_wall = 569.548ms/block
+Nova 8p ffn_avg = 531.611ms/block
+Nova 8p patch_embed = 5211.086ms
+Nova 8p deconv_total = 534.141ms
+```
+
+Attention core deep-detail 结论：
+
+```text
+Nova 1p attention_core_wall = 557.065ms/block
+Nova 1p input_pack = 10.294ms
+Nova 1p qk = 11.301ms
+Nova 1p softmax_total = 499.399ms
+Nova 1p pv_total = 19.753ms
+Nova 1p softmax/core_wall = 89.6%
+
+Nova 8p attention_core_wall = 569.548ms/block
+Nova 8p input_pack = 9.583ms
+Nova 8p qk = 10.749ms
+Nova 8p softmax_total = 510.482ms
+Nova 8p pv_total = 19.576ms
+Nova 8p softmax/core_wall = 89.6%
+```
+
+判断：
+
+- 当前 FlashAttention core 的主要瓶颈已经非常明确：不是 QK SME GEMM、PV SME GEMM，也不是 Q/K/V packing，而是 online softmax 的 max/sum/update、指数计算和 P-packed 写入路径。
+- 继续优化 QK/PV kernel 或 Q/K/V packing 的收益上限较低；即使完全消掉 `qk + pv + input_pack`，1p 每个 block 也只释放约 `41ms`，而 softmax 单项接近 `500ms/block`。
+- 这说明 Phase 2D/Phase 4A 的 FlashAttention 路径已经把 GEMM 部分压得足够低，后续 Attention 继续优化应优先考虑 softmax 向量化、mask 专门化、P materialization 消除或更激进的 streaming PV 设计。
+
+与 FuxiCpp Stage17 的对比：
+
+```text
+FuxiCpp17A 1p run_time = 38.096s
+FuxiCpp17B 1p run_time = 38.307s
+Nova 1p wall_avg = 39.606s
+
+FuxiCpp17A 1p Attention = 728.867ms/block
+FuxiCpp17B 1p Attention = 731.767ms/block
+Nova 1p Attention = 726.788ms/block
+
+FuxiCpp17A 1p Attention Tiling = 563.667ms/block
+FuxiCpp17B 1p Attention Tiling = 565.667ms/block
+Nova 1p Attention Core = 557.065ms/block
+
+FuxiCpp17A 1p MLP = 253.833ms/block
+FuxiCpp17B 1p MLP = 255.300ms/block
+Nova 1p FFN = 462.333ms/block
+
+FuxiCpp17A 1p Patch Embed = 386.000ms
+FuxiCpp17B 1p Patch Embed = 384.000ms
+Nova 1p Patch Embed = 1568.243ms
+
+FuxiCpp17A 1p Pred Layer = 1318.000ms
+FuxiCpp17B 1p Pred Layer = 1313.000ms
+Nova 1p Deconv Total = 439.896ms
+```
+
+对比结论：
+
+- Nova 的 Attention 已经与 FuxiCpp Stage17 持平，甚至在 1p 上略快：`726.788ms/block` 对 `728.867~731.767ms/block`。
+- Nova 的 Attention Core 也略快于 FuxiCpp 的 Attention Tiling：`557.065ms/block` 对 `563.667~565.667ms/block`。
+- Nova 当前最明显薄弱项是 FFN：`462.333ms/block` 对 FuxiCpp `253.833~255.300ms/block`，单 block 慢约 `207~209ms`，30 个 block 约损失 `6.2s`。
+- Nova 第二个明显薄弱项是 Patch Embed：`1568ms` 对 FuxiCpp `384~386ms`，单次前处理约损失 `1.18s`；8p 下 Nova Patch Embed 达到 `5211ms`，也明显偏高。
+- Nova 的反卷积/预测层明显优于 FuxiCpp：`upper_deconv + lower_deconv = 439.896ms`，而 FuxiCpp `Pred Layer` 约 `1.31s`。
+- Nova 8p 与 FuxiCpp 16p 不能直接当成同进程数对比；但在当前稳定的 NUMA8-15 8p 策略下，Nova `46.935s` 已明显低于 FuxiCpp Stage17 16p 的 `59.4s` 左右。
+
+图表：
+
+```text
+docs/figures/phase4a_attention_core_detail.svg
+```
+
+后续建议：
+
+- 如果目标是缩小与 FuxiCpp Stage17 的差距，优先做 Patch Embed detail 与 FFN gap diagnosis，而不是继续深挖 QK/PV。
+- Patch Embed 是一个孤立阶段，`1.57s` 对 `0.38s` 的差距非常异常，适合先拆 `im2col/GEMM/reorder/output cast` 细项，确认是否存在实现路径或 layout 选择问题。
+- FFN 是 block 内最大的结构性差距，应对照 FuxiCpp Stage17 与 Op_new 的 FFN 路径，重点检查 W1/W3/W2 SME kernel 形状、packed weight layout、HBM staging、gate/SILU 写回与 W2 输入 layout。
+- Attention 的下一步优化应作为独立论文点推进，方向是 softmax，而不是当前已经很小的 SME GEMM 部分。
+
+### Phase 4A：Attention core deep-detail 诊断入口
+
+根据 Phase 3E-A 结果，当前主路径中 `attention_core_wall` 约 `563ms/block`，已经成为与 FFN 同等级的主要瓶颈。Phase 4A 不改变默认计算语义，目标是先把 FlashAttention core 内部拆开计时，避免继续把 `attention_core_wall` 当成一个黑盒。
+
+设计决策：
+
+- 新增运行时开关：
+
+```text
+--attention-core-detail-timing 0|1
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=0|1
+```
+
+- 默认值为 `0`，普通性能路径不启用新增细粒度计时，避免额外 `Clock::now()` 干扰默认性能测试。
+- Phase 4A 脚本会显式设置 `FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1`。
+- 原有 `attention_timing_summary` 保持兼容；新增独立聚合行：
+
+```text
+rank=<r> attention_core_timing_summary iter=<i> ...
+```
+
+新增/细化的 Flash core 统计：
+
+```text
+core_wall_avg_ms
+core_even_wall_avg_ms
+core_odd_wall_avg_ms
+input_pack_thread_avg_ms
+q_pack_thread_avg_ms
+kv_pack_thread_avg_ms
+qk_thread_avg_ms
+p_zero_thread_avg_ms
+online_softmax_thread_avg_ms
+softmax_thread_avg_ms
+softmax_even_thread_avg_ms
+softmax_odd_thread_avg_ms
+p_pack_thread_avg_ms
+pv_gemm_thread_avg_ms
+pv_accumulate_thread_avg_ms
+finalize_thread_avg_ms
+pv_thread_avg_ms
+worker_thread_avg_total_ms
+masked_slices_avg
+flash_q_tiles_avg
+flash_kv_tiles_avg
+flash_active_pv_tiles_avg
+flash_skipped_pv_tiles_avg
+slowest_core_block
+slowest_core_wall_ms
+```
+
+字段解释：
+
+- `q_pack_thread_avg_ms`: canonical Q tile 到 SME A-pack 的时间；若未来启用 QKV prepack，该项应趋近 0。
+- `kv_pack_thread_avg_ms`: B3 KV cache 中 K/V tile pack 时间，或非 cache 路径中的逐 tile K/V pack 时间。
+- `qk_thread_avg_ms`: QK tile GEMM 时间。
+- `p_zero_thread_avg_ms`: 每个 QK tile 前清零 `P packed tile` 的时间。
+- `online_softmax_thread_avg_ms`: online softmax 的 max/sum/update、exp 和 P-packed 写入时间。
+- `softmax_thread_avg_ms`: `p_zero + online_softmax`，用于兼容此前 softmax 口径。
+- `pv_gemm_thread_avg_ms`: P tile 乘 V tile 的 SME GEMM 时间。
+- `pv_accumulate_thread_avg_ms`: PV partial 结果累加到 `flash_o_acc` 的时间。
+- `finalize_thread_avg_ms`: 每个 Q tile 最后除以 row sum 并写回 bf16 O 的时间。
+- `pv_thread_avg_ms`: `pv_gemm + pv_accumulate + finalize`，用于兼容此前 PV 口径。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`
+  - `AttentionCoreSmeTimings` 增加 Flash core 细分字段和 tile 计数。
+  - `AttentionCoreSmeArgs`、`AttentionPipelineSmeArgs`、`SwinBlockSmeArgs`、`SwinBlockChainSmeArgs`、`DecoderOneStepSmeRuntime` 增加 detail timing 开关传递字段。
+- `src/model/sme_model.cpp`
+  - FlashAttention core 内部将 `input_pack` 拆为 `q_pack/kv_pack`。
+  - 将 softmax 拆为 `p_zero/online_softmax`。
+  - 将 PV 拆为 `pv_gemm/pv_accumulate/finalize`。
+  - 这些新增分段只在 `detail_timing=1` 时启用；默认路径仍只保留原有大项计时。
+- `src/app/fuxi_nova_one_step.cpp`
+  - CLI 支持 `--attention-core-detail-timing`。
+  - `block_summary=1` 时新增 `attention_core_timing_summary`。
+  - `block_detail=1` 的 `block_timing_deep` 也追加对应细分字段。
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh`
+  - 支持 `FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING` 并传递到生产入口。
+- 新增 `scripts/run_phase4a_attention_core_detail.sh`，默认运行当前推荐主路径：
+
+```text
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_weight_stage=1
+attention_weight_stage=0
+flash_attention=1
+flash_qkv_prepack=0
+flash_kv_cache=1
+hbm_workspace=1
+attention_core_detail_timing=1
+```
+
+推荐目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_PHASE4A_RUN_1P=1 \
+FUXI_NOVA_PHASE4A_RUN_8P=1 \
+./scripts/run_phase4a_attention_core_detail.sh
+```
+
+只跑 8p 可用：
+
+```bash
+FUXI_NOVA_PHASE4A_RUN_1P=0 \
+FUXI_NOVA_PHASE4A_RUN_8P=1 \
+./scripts/run_phase4a_attention_core_detail.sh
+```
+
+如需同时观察 Phase 3E 的 combo 路径：
+
+```bash
+FUXI_NOVA_PHASE4A_RUN_COMBO=1 \
+./scripts/run_phase4a_attention_core_detail.sh
+```
+
+预期输出日志：
+
+```text
+logs_nova/phase4-a/main-tile512-1p.log
+logs_nova/phase4-a/main-tile512-8p.log
+logs_nova/phase4-a/combo-tile512-1p.log   # optional
+logs_nova/phase4-a/combo-tile512-8p.log   # optional
+```
+
+本地验证：
+
+```text
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=1 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=1 -DFUXI_NOVA_ENABLE_NUMA=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase4a_attention_core_detail.sh
+```
+
+均通过。尚未在本地运行目标 SME/MPI 性能测试，等待目标机拉取日志后再做 Phase 4A 结果分析和图表。
+
+### Phase 3E-A 结果分析：Attention staging 子段有效，但端到端增量较小
+
+用户拉取 `logs_nova/phase3-e/` 四组 8p NUMA8-15 结果：
+
+```text
+baseline-tile512-8p.log
+ffnstage-tile512-8p.log
+attnstage-tile512-8p.log
+combo-tile512-8p.log
+```
+
+四组均使用：
+
+```text
+ffn_tiled=1
+ffn_tile_rows=512
+flash_attention=1
+flash_kv_cache=1
+8p NUMA8-15
+```
+
+关键结果汇总：
+
+```text
+case       HBM MiB  wall avg/max ms        block_chain avg ms  attn_stage ms  ffn_stage ms
+baseline   3328.0  60445.545 / 61587.664  54752.869          0.000          0.000
+ffnstage   3392.0  45363.925 / 45731.076  39657.052          0.000          139.333
+attnstage  3392.0  55251.333 / 57220.995  49546.895          89.260         0.000
+combo      3392.0  44511.810 / 45531.593  38812.208          73.988         132.186
+```
+
+Attention 子段：
+
+```text
+case       attn avg  QKV proj  rope_pack  core_wall  Wo proj  Wo total  (ms/block)
+baseline   778.741   145.406   18.795     561.126    51.680   53.381
+ffnstage   757.374   125.939   18.930     562.977    47.862   49.499
+attnstage  695.645   82.976    19.036     561.882    29.959   31.720
+combo      698.565   83.949    19.248     563.781    29.885   31.558
+```
+
+FFN 子段：
+
+```text
+case       ffn avg  W1       W3       gate     W2       (ms/block)
+baseline   989.029  197.997  188.636  166.836  456.193
+ffnstage   502.609  98.765   95.609   168.838  155.803
+attnstage  895.680  185.276  173.420  166.724  391.842
+combo      530.958  98.215   96.197   169.063  183.761
+```
+
+判断：
+
+- 单独开启 `attention_weight_stage` 时，端到端 `wall avg` 从 `60.446s` 降到 `55.251s`，有约 `8.6%` 收益；但这不是最终主路径，因为 FFN 权重仍在 DDR。
+- 更关键的口径是 `combo` 对比 `ffnstage`：`wall avg` 从 `45.364s` 降到 `44.512s`，收益约 `0.852s / 1.9%`；`rank max` 只从 `45.731s` 降到 `45.532s`，收益约 `0.199s / 0.4%`。
+- `attention_weight_stage` 对 attention projection 本身是有效的：在最终主路径口径下，`QKV projection` 从 `125.939ms/block` 降到 `83.949ms/block`，`Wo projection` 从 `47.862ms/block` 降到 `29.885ms/block`，合计每层节省约 `59.97ms`，30 层约 `1.80s`。
+- `attention_core_wall` 基本不变，始终约 `562-564ms/block`；这说明当前 staging 只解决 QKV/Wo 权重读取，不会改善 softmax/Flash attention core。
+- `combo` 中 FFN 反而从 `502.609ms/block` 退化到 `530.958ms/block`，约增加 `28.35ms/block`，30 层约 `0.85s`，几乎抵消了一半 attention projection 收益。这很可能来自额外 attention 权重同步 copy 对内存系统、cache 或 HBM/DDR 路径的扰动，也可能包含 8p 运行波动。
+- HBM 容量没有增加：`ffnstage/attnstage/combo` 都是 `3392 MiB`，说明 64 MiB `WEIGHT` slot 复用设计正确。
+
+阶段结论：
+
+- `attention_weight_stage` 可以保留为 ablation 开关，它证明 attention QKV/Wo packed weights 也存在权重读取带宽敏感性。
+- 当前不建议把 `attention_weight_stage=1` 作为默认性能路径，因为对 MPI 同步场景更重要的 `rank max` 收益只有约 `0.4%`。
+- 如果继续沿 staging 路线推进，下一步更适合接入 KUPL/DMA 异步预取，而不是继续增加 CPU 同步 copy；同步 attention staging 的子段收益明确，但端到端收益被 copy 干扰和 FFN 退化压缩。
+- 默认主路径暂定仍为 `ffn_weight_stage=1`、`attention_weight_stage=0`；论文中可把 attention staging 写成“子段有效但端到端受剩余瓶颈和同步搬运干扰限制”的 ablation。
+
+补充生成图表：
+
+```text
+docs/figures/phase3e_attention_weight_stage_8p.svg
+```
+
+图中同时展示：
+
+- 8p one-step wall time 的 rank avg/min/max。
+- Attention per-block 子段拆分：stage copy、QKV projection、RoPE pack、attention core、Wo。
+- FFN per-block 子段拆分：stage copy、W1、W3、gate、W2。
+- `ffnstage -> combo` 的关键 delta：端到端平均提升 `0.852s`，rank max 仅提升 `0.199s`；Attention projection 每层节省约 `60.0ms`，但 FFN 每层退化约 `28.3ms`。
+
+### Phase 3E-A：Attention packed weight 同步 HBM staging
+
+本阶段实现 attention packed 权重同步搬入 HBM 的 ablation 路径，用于验证 `QKV projection` 和 `Wo projection` 是否受 DDR 权重读取带宽限制。当前只做同步 staging，不做 CPU worker async，也不接 KUPL/DMA。
+
+设计决策：
+
+- 新增运行时开关：
+
+```text
+--attention-weight-stage 0|1
+FUXI_NOVA_ATTENTION_WEIGHT_STAGE=0|1
+```
+
+- 该开关要求同时开启 `--hbm-workspace 1`。
+- 当前不新增额外 HBM slot，而是复用已有 `WEIGHT` slot。
+- 单个 64 MiB `WEIGHT` buffer 的布局为：
+
+```text
+offset 0 MiB:
+  FFN W1 packed     12.0 MiB
+  FFN W3 packed     12.0 MiB
+  FFN W2 packed     12.0 MiB
+
+offset 36 MiB:
+  Attention QKV packed 13.5 MiB
+  Attention Wo packed   4.5 MiB
+
+total used: 54.0 MiB < 64 MiB
+```
+
+- 因此 `ffn_weight_stage=1 + attention_weight_stage=1` 仍只需要单个 64 MiB `WEIGHT` slot，不增加 HBM physical capacity。
+- 若未来同时使用 FFN double-buffer prefetch，则每个 64 MiB slice 内都保留同样布局：当前 block 用当前 slice，下一 block 的 FFN prefetch 写另一个 slice；attention staging 写当前 slice 的 attention offset，不覆盖当前 FFN staged weights。
+
+代码变更：
+
+- `include/fuxi_nova/model_sme.h`
+  - 新增 `AttentionWeightStageView`。
+  - `SwinBlockChainSmeTimings` 新增 `attention_weight_stage_ms`。
+  - `SwinBlockChainSmeArgs` 和 `DecoderOneStepSmeRuntime` 新增 attention weight staging 配置和 HBM 指针。
+- `src/model/sme_model.cpp`
+  - 新增 `copy_attention_packed_weights_to_stage()`。
+  - 在每个 SwinBlock 进入 attention 前，同步复制当前 block 的 `qkv_weight_packed/wo_weight_packed` 到 HBM staged view，并把 staged pointer 传给 `run_swin_block_window_major()`。
+  - 保持默认路径完全不变。
+- `src/app/fuxi_nova_one_step.cpp`
+  - `OneStepWorkspace` 在 `attention_weight_stage=1` 时分配/绑定 `WEIGHT` slot 中的 attention staging 区域。
+  - 输出新增：
+
+```text
+attention_weight_stage_ms
+attention_timing_summary
+```
+
+其中 `attention_timing_summary` 包含：
+
+```text
+attention_avg_ms
+attention_projection_avg_ms
+attention_rope_pack_avg_ms
+attention_core_wall_avg_ms
+attention_wo_layout_avg_ms
+attention_wo_projection_avg_ms
+attention_wo_total_avg_ms
+```
+
+脚本变更：
+
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 支持 `FUXI_NOVA_ATTENTION_WEIGHT_STAGE`。
+- 新增 `scripts/run_phase3e_attention_weight_stage.sh`，默认跑 8p NUMA8-15，并生成：
+
+```text
+logs_nova/phase3-e/baseline-tile512-8p.log
+logs_nova/phase3-e/ffnstage-tile512-8p.log
+logs_nova/phase3-e/attnstage-tile512-8p.log
+logs_nova/phase3-e/combo-tile512-8p.log
+```
+
+推荐目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_PHASE3E_RUN_8P=1 \
+FUXI_NOVA_PHASE3E_RUN_1P=0 \
+FUXI_NOVA_PHASE3E_TILE_ROWS=512 \
+./scripts/run_phase3e_attention_weight_stage.sh
+```
+
+如果只跑 combo 单项，可直接使用：
+
+```bash
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_FFN_TILED=1 \
+FUXI_NOVA_FFN_TILE_ROWS=512 \
+FUXI_NOVA_FFN_WEIGHT_STAGE=1 \
+FUXI_NOVA_ATTENTION_WEIGHT_STAGE=1 \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_BLOCK_SUMMARY=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase3-e/combo-manual-8p.log \
+./scripts/run_one_step_mpi.sh
+```
+
+预期判断方式：
+
+- 如果 `attention_weight_stage_ms` 明显小于 `attention_projection_avg_ms + attention_wo_projection_avg_ms` 的下降量，说明 attention 权重读取是有效瓶颈，后续可以考虑 KUPL/DMA prefetch。
+- 如果 `attention_projection_avg_ms` 和 `attention_wo_projection_avg_ms` 基本不变，说明 attention 权重 staging 无收益，后续不应继续在 attention 权重 prefetch 上投入。
+- `combo` 与 `ffnstage` 的差异是最关键口径，因为当前默认性能路径已经证明 FFN weight staging 有收益；attention staging 应该在这个路径上验证增量收益。
+
+本地验证：
+
+```text
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -DFUXI_NOVA_ENABLE_NUMA=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase3e_attention_weight_stage.sh
+```
+
+均通过。尚未在本地运行目标 SME/MPI 性能测试，等待目标机验证。
+
+### Phase 3D-B 补充：37 CPU async prefetch 未带来可见收益
+
+用户补充拉取：
+
+```text
+logs_nova/phase3-d/prefetchasync-37cpu-tile512-8p.log
+```
+
+运行口径：
+
+```text
+8p NUMA8-15
+cpus_per_rank=37
+threads=36
+ffn_weight_stage=1
+ffn_weight_prefetch=1
+ffn_weight_prefetch_async=1
+```
+
+关键观察：
+
+- rankfile 每个 rank 的 affinity 扩到 37 个 CPU，例如 rank0 为 `304-340`。
+- 计算 worker 仍然只绑定 36 个 CPU，例如 rank0 的 worker pin map 为 `304-339`，留下 `340` 未被计算 worker 使用。
+- 当前 async prefetch 线程没有显式 pin 到第 37 个 CPU；因此这次实验不是“预取线程独占 spare CPU”，而是“调度器可以把预取线程调度到 affinity 中的额外 CPU”。
+
+结果对比：
+
+| 版本 | wall avg/min/max (s) | block_chain avg (s) | FFN avg (ms) | stage / submit / wait / async_copy (ms/step) |
+| --- | ---: | ---: | ---: | ---: |
+| prefetchasync 36CPU | 45.493 / 44.635 / 45.955 | 39.771 | 505.9 | 131.7 / 127.7 / 3.970 / 133.0 |
+| prefetchasync 37CPU | 45.614 / 44.767 / 46.083 | 39.910 | 511.4 | 137.3 / 133.2 / 4.080 / 139.3 |
+| syncstage 36CPU | 45.229 / 44.687 / 45.769 | 39.521 | 501.5 | 133.7 / 0 / 0 / 0 |
+
+结论：
+
+- 37CPU async 相比 36CPU async 没有提升：wall avg 从 `45.493s` 变为 `45.614s`，慢约 `0.12s`；rank max 从 `45.955s` 变为 `46.083s`。
+- 37CPU async 仍慢于更简单的 syncstage：wall avg 慢约 `0.39s`，FFN avg 慢约 `9.8ms/block`。
+- `submit_ms` 没有下降，反而从 `127.7ms` 增加到 `133.2ms`；`wait_ms` 基本不变；`async_copy_ms` 从 `133.0ms` 增加到 `139.3ms`。
+- 这说明额外 CPU 没有解决当前 CPU worker prefetch 的核心问题。原因可能有两层：一是 prefetch 线程没有显式 pin 到 spare CPU；二是 CPU `memcpy` 搬运本身仍然消耗 DDR/HBM 带宽、cache 和互连资源，单纯多给一个 CPU 并不能消除与 SME 计算路径的资源竞争。
+
+后续判断：
+
+- 不建议把 CPU worker async 作为默认路径；当前默认仍应使用 `syncstage`。
+- 如果继续研究 CPU worker，需要先实现 async prefetch 线程显式绑核，例如把它 pin 到当前 rank affinity mask 的最后一个 CPU，再重新测 37CPU。
+- 更有论文价值和工程价值的方向仍然是 KUPL/DMA backend：让搬运脱离计算 CPU，目标是保留小 `wait_ms`，同时让 `submit_ms` 接近 0，并且 wall 稳定优于 syncstage。
+
+### Phase 3D-B 结果：CPU worker 异步 prefetch 能 overlap，但端到端收益不稳定
+
+用户拉取：
+
+```text
+logs_nova/phase3-d/baseline-tile512-8p.log
+logs_nova/phase3-d/syncstage-tile512-8p.log
+logs_nova/phase3-d/prefetchsync-tile512-8p.log
+logs_nova/phase3-d/prefetchasync-tile512-8p.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase3d_ffn_weight_prefetch_8p.svg
+```
+
+运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_gate_pack=0
+```
+
+结果汇总：
+
+| 版本 | stage | prefetch | async | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) | FFN p95 (ms) | W1/W3/gate/W2 avg (ms) | stage / submit / wait / sync_copy / async_copy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 0 | 0 | 60.599 / 59.271 / 62.160 | 1826.3 | 779.7 | 989.8 | 1150.6 | 196.3 / 186.7 / 166.8 / 461.9 | 0 / 0 / 0 / 0 / 0 |
+| syncstage | 1 | 0 | 0 | 45.229 / 44.687 / 45.769 | 1311.3 | 754.1 | 501.5 | 539.0 | 97.2 / 97.0 / 168.0 / 155.8 | 133.7 / 0 / 0 / 0 / 0 |
+| prefetchsync | 1 | 1 | 0 | 45.678 / 45.275 / 45.939 | 1326.2 | 759.2 | 510.2 | 558.8 | 99.3 / 99.2 / 169.5 / 159.8 | 146.5 / 146.5 / 0.002 / 146.5 / 0 |
+| prefetchasync | 1 | 1 | 1 | 45.493 / 44.635 / 45.955 | 1320.6 | 757.5 | 505.9 | 545.6 | 98.9 / 97.5 / 171.0 / 156.5 | 131.7 / 127.7 / 3.970 / 0 / 133.0 |
+
+正确性：
+
+- 四组均有 `nonfinite_dida_output=0`。
+- 可见 checksum 均为 `3247774071.250635`。
+- 因此 CPU worker async prefetch 不改变数值路径。
+
+结论：
+
+- HBM staging 的收益依然显著：本轮 baseline `60.599s`，syncstage `45.229s`，减少 `15.37s`，约 `25.4%`。
+- `prefetchsync` 比 `syncstage` 慢约 `0.45s`，属于同步 mock 版本的调度/运行波动成本；它没有 overlap，主要作为生命周期对照。
+- `prefetchasync` 比 `prefetchsync` 快约 `0.19s`，但比 `syncstage` 慢约 `0.26s`。因此当前 CPU worker async 不是一个稳定优于 syncstage 的优化。
+- `prefetchasync` 的 `async_copy_ms=133.0ms/step`，`wait_ms=3.97ms/step`。这说明后台 copy 绝大部分确实被 block compute 覆盖，主线程真正等待的 copy 剩余时间很小。
+- 但 `prefetchasync` 的 `submit_ms=127.7ms/step` 异常偏大。理论上 submit 只应设置任务并唤醒后台线程，应该接近 0；现在它接近 copy 总时间，说明 CPU worker 唤醒后很可能导致主线程被调度延迟，或者与 36 个计算 worker 争抢同一 NUMA affinity 内的 CPU/内存资源。
+- 所以本轮实验支持“异步搬运有 overlap 空间”，但不支持“CPU memcpy worker 是最终方案”。真正值得继续的是 KUPL/DMA 异步预取，或者至少给 CPU prefetch worker 单独绑定一个不参与计算的 spare CPU。
+
+对论文/优化路线的意义：
+
+- 可以把 Phase3D-B 写成负/中性结果：CPU worker 方案证明了调度框架和 overlap 空间，但由于占用 CPU 资源，端到端收益不稳定。
+- 这反而强化了使用 DMA/KUPL 的动机：如果搬运由 DMA engine 完成，理论上可以保留 `wait_ms` 很小的优点，同时避免 CPU worker 对 SME 计算线程的干扰。
+- 在提交期限内，如果不继续接 KUPL，可以保留 `syncstage` 作为默认 FFN HBM weight staging 路径；`prefetchasync` 作为 ablation，不建议默认开启。
+
+后续建议：
+
+- 短期：默认使用 `FUXI_NOVA_FFN_WEIGHT_STAGE=1`，保持 `FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC=0`。
+- 如果继续研究 CPU worker：把 MPI rankfile 的 `CPUS_PER_RANK` 扩到 37 或 38，并把 async copy thread 显式 pin 到每个 NUMA 下未参与 SME 计算的 spare CPU，再测一次。
+- 更推荐：接 KUPL/DMA backend。目标指标是 `submit_ms≈0`，`wait_ms` 明显小于 `async_copy_ms`，且 wall 稳定低于 syncstage。
+
+图表脚本修正：
+
+- 本轮 `syncstage` 的 `one_step_wall_avg_ms` 行被 MPI stdout 交织破坏，脚本已改成在 summary 行不可解析时，回退到每 rank 的 `iter=0 measured=yes wall_ms` 计算 avg/min/max。
+- `progress` 行也继续跳过坏浮点数字段，避免 MPI 输出交织导致画图失败。
+
+### Phase 3D-B：FFN packed weight 异步 prefetch（CPU worker 后端）
+
+用户拉取 Phase3D-A 结果：
+
+```text
+logs_nova/phase3-d/baseline-tile512-8p.log
+logs_nova/phase3-d/syncstage-tile512-8p.log
+logs_nova/phase3-d/prefetchsync-tile512-8p.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase3d_ffn_weight_prefetch_8p.svg
+```
+
+运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_gate_pack=0
+```
+
+Phase3D-A 结果汇总：
+
+| 版本 | weight_stage | prefetch | async | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) | FFN p95 (ms) | W1/W3/gate/W2 avg (ms) | stage/copy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 0 | 0 | 63.987 / 63.690 / 64.319 | 1942.1 | 774.1 | 1111.0 | 1235.9 | 213.1 / 207.8 / 168.3 / 542.3 | 0 |
+| syncstage | 1 | 0 | 0 | 45.887 / 45.485 / 46.144 | 1333.9 | 761.5 | 515.2 | 550.8 | 99.8 / 99.9 / 171.8 / 162.0 | 138.9 ms/step |
+| prefetchsync | 1 | 1 | 0 | 45.995 / 44.966 / 46.343 | 1337.4 | 762.8 | 518.1 | 560.9 | 99.8 / 97.7 / 171.4 / 168.0 | submit/sync_copy 138.3 ms/step, wait 0.003 ms/step |
+
+结果判断：
+
+- Phase3D-A 行为符合预期：`syncstage` 和 `prefetchsync` 几乎等价，二者都显著快于 baseline。
+- baseline 到 syncstage：wall `63.987s -> 45.887s`，减少 `18.10s`，约 `28.3%`。
+- baseline 到 prefetchsync：wall `63.987s -> 45.995s`，减少 `17.99s`，约 `28.1%`。
+- syncstage 与 prefetchsync 只差 `0.108s`，说明双缓冲调度本身没有引入明显额外开销。
+- prefetchsync 的 `wait=0.003ms/step`，`submit=sync_copy=138.3ms/step`，说明 Phase3D-A 的 submit/wait 计时口径正确：当前版本 submit 仍然同步做 memcpy，因此没有 overlap。
+- HBM 占用符合设计：baseline `3328 MiB`，syncstage `3392 MiB`，prefetchsync `3456 MiB`。双缓冲相比单缓冲多 `64 MiB`，正好是一套 `W1/W3/W2` staging slot。
+- 三组都有 `nonfinite_dida_output=0` 且 checksum 为 `3247774071.250635`，说明 HBM staging 和 double-buffer prefetch 不改变数值路径。
+
+Phase3D-B 实现：
+
+- 保留 Phase3D-A 的 `prefetchsync` 作为对照。
+- 新增 `prefetchasync` 路径：仍然使用 stage0/stage1 两套 HBM buffer，但 `submit` 只向后台 worker 线程提交拷贝任务，主线程随后进入当前 block 计算；下一个 block 使用权重前调用 `wait`。
+- 当前 Phase3D-B 后端仍然是 CPU `memcpy`，不是 KUPL DMA。它能验证软件层的 overlap 上限，但可能因为额外 CPU copy 线程与 36 个计算 worker 争抢 CPU 而低估真正 DMA 方案。
+- 以后接入 KUPL 时，目标是替换 `FfnWeightAsyncPrefetcher::submit()/wait()` 的内部实现；`run_swin_block_chain_window_major()` 的整体调度不需要重写。
+
+Phase3D-B 调度：
+
+```text
+submit_async(block 0)                       // block0 无法被上一层计算隐藏
+for block in 0..29:
+  wait(block)                               // 只等待未被隐藏的剩余部分
+  submit_async(block + 1) if exists         // 与当前 block 计算重叠
+  run block with staged W1/W3/W2
+```
+
+计时口径：
+
+- `ffn_weight_prefetch_submit_ms`：主线程提交任务的耗时。async 模式下预期很小。
+- `ffn_weight_prefetch_wait_ms`：主线程真正等待当前 block 权重可用的耗时。真实 overlap 是否有效主要看这个字段。
+- `ffn_weight_prefetch_sync_copy_ms`：同步 mock 后端的拷贝耗时。async 模式下应为 0。
+- `ffn_weight_prefetch_async_copy_ms`：后台 worker 实际执行 memcpy 的总耗时。这个表示搬运总工作量，不等于关键路径等待时间。
+- `ffn_weight_stage_ms`：在 async 模式下表示 submit + wait 的关键路径开销；在 sync 模式下仍约等于同步 copy 耗时。
+
+新增运行参数：
+
+```bash
+--ffn-weight-prefetch-async 0|1
+```
+
+新增环境变量：
+
+```bash
+FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC=0|1
+```
+
+开启异步 prefetch 必须同时开启：
+
+```bash
+FUXI_NOVA_FFN_WEIGHT_STAGE=1
+FUXI_NOVA_FFN_WEIGHT_PREFETCH=1
+FUXI_NOVA_HBM_WORKSPACE=1
+```
+
+否则程序会直接报错，避免误测。
+
+Phase3D 脚本更新：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/run_phase3d_ffn_weight_prefetch.sh
+```
+
+现在默认输出四组：
+
+```text
+../logs_nova/phase3-d/baseline-tile512-8p.log
+../logs_nova/phase3-d/syncstage-tile512-8p.log
+../logs_nova/phase3-d/prefetchsync-tile512-8p.log
+../logs_nova/phase3-d/prefetchasync-tile512-8p.log
+```
+
+预期判断：
+
+- 如果 `prefetchasync` 的 `ffn_weight_prefetch_wait_ms` 明显小于 `ffn_weight_prefetch_async_copy_ms`，说明拷贝确实被 block compute 隐藏。
+- 如果 wall 明显优于 `syncstage`，说明 CPU worker 方案已经能带来真实收益。
+- 如果 `wait_ms` 下降但 wall 不降甚至变慢，通常说明后台 CPU memcpy 线程抢占了计算核；这种情况下仍然支持 KUPL DMA 方案，因为 DMA 不应消耗计算线程。
+- 如果 `wait_ms` 接近 `async_copy_ms`，说明 block 计算没有足够长的重叠窗口，或者后台线程没有及时调度。
+
+图表脚本修正：
+
+- `scripts/plot_perf_charts.py` 现在会跳过 MPI stdout 交织造成的坏 `progress` 数字行，例如两个 rank 同时打印导致的 `18885.69118885.668`。
+- Phase3D 图表解析新增 `prefetchasync`、`ffn_weight_prefetch_async`、`ffn_weight_prefetch_async_copy_ms`。
+
+本地验证：
+
+```bash
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase3d_ffn_weight_prefetch.sh
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_nova_pycache python3 -m py_compile scripts/plot_perf_charts.py
+python3 scripts/plot_perf_charts.py --logs-root ../logs_nova --output-dir docs/figures
+```
+
+均通过。尚未在本机运行目标 SME/MPI 性能测试，等待目标机验证 `prefetchasync`。
+
+### Phase 3D-A：FFN packed weight 双缓冲 prefetch 框架（同步 mock 后端）
+
+本阶段先实现 FFN packed weight prefetch 的生产代码骨架，但暂不接入真实 KUPL/DMA 异步后端。核心目标不是立即提速，而是把后续异步预取需要的执行结构、双缓冲生命周期和计时口径先固定下来。
+
+背景：
+
+- Phase3C 稳定结果显示，FFN 的 `W1/W3/W2` packed-B 权重从 DDR 读取是 8p 下的重要瓶颈。
+- 当前同步 HBM staging 每步需要约 `131.4ms/step` 的拷贝成本，但带来的 FFN GEMM 收益远大于拷贝成本。
+- 下一步真正有价值的是异步预取：在 `block i` 计算时搬运 `block i+1` 的 FFN packed weights，把同步拷贝隐藏到 block 计算后面。
+
+Phase3D-A 设计：
+
+```text
+stage0: HBM buffer for even blocks
+stage1: HBM buffer for odd blocks
+
+submit(block 0)                       // 目前是同步 memcpy
+for block in 0..29:
+  wait(block)                          // 目前只是一个计时点，几乎为 0
+  submit(block + 1) if exists          // 目前仍是同步 memcpy，后续替换为 KUPL async submit
+  run block with staged W1/W3/W2
+```
+
+说明：
+
+- 当前 `submit` 仍然立刻执行三次 `memcpy`，因此 Phase3D-A 不应该期待显著快于 Phase3C。
+- `wait` 当前没有真实异步任务可等，预期接近 `0ms`。
+- 这一路径的意义是让真实 KUPL 后端只需要替换 `submit/wait` 内部实现，而不需要重写 `run_swin_block_chain_window_major()` 的整体调度。
+
+代码变更：
+
+- `SwinBlockChainSmeTimings` 新增：
+
+```cpp
+double ffn_weight_prefetch_submit_ms;
+double ffn_weight_prefetch_wait_ms;
+double ffn_weight_prefetch_sync_copy_ms;
+```
+
+- `SwinBlockChainSmeArgs` 与 `DecoderOneStepSmeRuntime` 新增 `ffn_weight_prefetch` 和第二个 `FfnWeightStageView`。
+- `OneStepWorkspace` 在开启 prefetch 时把 HBM `WEIGHT` slot 从 `64 MiB` 扩展为 `128 MiB`，分别承载 stage0/stage1 两套 FFN packed weight staging buffer。
+- `fuxi_nova_one_step` 新增参数：
+
+```bash
+--ffn-weight-prefetch 0|1
+```
+
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 新增环境变量：
+
+```bash
+FUXI_NOVA_FFN_WEIGHT_PREFETCH=0|1
+```
+
+- `ffn_weight_prefetch=1` 要求同时开启：
+
+```bash
+FUXI_NOVA_FFN_WEIGHT_STAGE=1
+FUXI_NOVA_HBM_WORKSPACE=1
+```
+
+否则程序会直接报错，避免误测。
+
+新增 Phase3D-A 对比脚本：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/run_phase3d_ffn_weight_prefetch.sh
+```
+
+默认运行：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_gate_pack=0
+```
+
+默认输出：
+
+```text
+../logs_nova/phase3-d/baseline-tile512-8p.log
+../logs_nova/phase3-d/syncstage-tile512-8p.log
+../logs_nova/phase3-d/prefetchsync-tile512-8p.log
+```
+
+图表支持：
+
+- `scripts/plot_perf_charts.py` 支持解析 `ffn_weight_prefetch`、`ffn_weight_prefetch_submit_ms`、`ffn_weight_prefetch_wait_ms`、`ffn_weight_prefetch_sync_copy_ms`。
+- 拉取 Phase3D 日志后会生成：
+
+```text
+docs/figures/phase3d_ffn_weight_prefetch_8p.svg
+```
+
+预期判断：
+
+- Phase3D-A `prefetchsync` 的 `submit_ms` 和 `sync_copy_ms` 应基本等于总 staging copy；`wait_ms` 应接近 0。
+- 如果 `prefetchsync` 比 `syncstage` 略慢，通常是双缓冲调度和计时增加导致，不代表真实 async 路径无效。
+- 真正的 Phase3D-B 应接入 KUPL async 后端，并观察 `wait_ms` 是否显著小于当前 `sync_copy_ms`；如果是，说明拷贝被 block compute 有效隐藏。
+
+本地验证：
+
+```bash
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase3c_ffn_weight_hbm_stage.sh scripts/run_phase3d_ffn_weight_prefetch.sh
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_nova_pycache python3 -m py_compile scripts/plot_perf_charts.py
+git diff --check
+```
+
+均通过。尚未在本机运行目标 SME/MPI 性能测试，等待目标机拉取后运行 Phase3D-A。
+
+### Phase 3C 结果更新：baseline 恢复稳定，HBM staging 仍显著有效
+
+用户拉取：
+
+```text
+logs_nova/phase3-c/baseline-tile512-8p.log
+logs_nova/phase3-c/weightstage-tile512-8p.log
+```
+
+说明：上一轮 Phase3C baseline 曾出现 `75.941s` 的异常慢结果。用户重新运行后，baseline 恢复到 `63.064s`，与 Phase3B baseline 的 `61.038s` 同量级。因此上一轮应判定为机器运行环境突变/系统状态异常样本，不再作为 Phase3C 的稳定 baseline 使用。
+
+补充图表：
+
+```text
+docs/figures/phase3c_ffn_weight_hbm_stage_8p.svg
+```
+
+运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_gate_pack=0
+baseline:    ffn_weight_stage=0
+weightstage: ffn_weight_stage=1
+```
+
+结果汇总：
+
+| 版本 | weight_stage | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) | FFN p95 (ms) | W1/W3/gate/W2 avg (ms) | staging copy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase3B baseline | 0 | 61.038 / 59.464 / 61.754 | 1843.7 | 783.8 | 1002.9 | 1183.7 | 204.4 / 194.2 / 167.8 / 461.7 | 0 |
+| Phase3C baseline | 0 | 63.064 / 62.454 / 63.626 | 1910.6 | 769.5 | 1083.9 | 1189.2 | 212.1 / 206.2 / 167.9 / 515.4 | 0 |
+| Phase3C weightstage | 1 | 45.515 / 44.575 / 45.971 | 1321.2 | 759.2 | 505.6 | 543.5 | 99.3 / 95.8 / 169.4 / 158.9 | 131.4 ms/step |
+
+正确性观察：
+
+- Phase3C baseline 与 weightstage 都有 `nonfinite_dida_output=0`。
+- 两者 checksum 均为 `3247774071.250635`，与 Phase2D/Phase3B 一致。
+- staging 不改变数值路径，只改变 FFN packed-B 权重的读取 tier。
+
+对上一轮异常 baseline 的修正：
+
+- 配置没有跑错。Phase3C baseline 日志明确为 `ffn_weight_stage=0`，`hbm_workspace=1`，`flash_attention=1`，`flash_kv_cache=1`，`tile_rows=512`；rankfile 仍是 NUMA8-15，worker pinning 也正常。
+- 新 baseline 结果中，rank wall 为 `62.45s ~ 63.63s`，spread 约 `1.17s`，没有上一轮多数 block 后半段整体升到 `2.5s~2.6s/block` 的异常现象。
+- 新 baseline 的 attention 为 `769.5ms/block`，甚至略低于 Phase3B baseline 的 `783.8ms/block`；说明上一轮 attention 退化不是 Phase3C 代码必然导致。
+- 新 baseline 的 FFN 为 `1083.9ms/block`，比 Phase3B baseline 的 `1002.9ms/block` 慢约 `81.0ms/block`，但仍属于同量级波动，不再是上一轮的异常 `1215.1ms/block`。
+- 因此，上一轮 `75.941s` baseline 应当视为机器运行环境突变导致的异常样本。Phase3C 的稳定对比应使用本轮 `63.064s` baseline。
+
+分段趋势：
+
+| 版本 | block 0-4 | block 5-14 | block 15-24 | block 25-29 |
+| --- | ---: | ---: | ---: | ---: |
+| Phase3B baseline block/attn/ffn | 1938.7 / 766.8 / 1114.2 | 1819.9 / 784.9 / 978.3 | 1821.3 / 777.6 / 987.0 | 1843.6 / 810.7 / 976.1 |
+| Phase3C baseline block/attn/ffn | 1936.3 / 766.1 / 1112.2 | 1912.3 / 768.8 / 1086.6 | 1884.0 / 765.7 / 1061.4 | 1934.5 / 782.3 / 1095.1 |
+| Phase3C weightstage block/attn/ffn | 1331.2 / 758.7 / 515.3 | 1327.1 / 756.9 / 513.5 | 1307.6 / 755.2 / 495.9 | 1327.4 / 773.1 / 497.1 |
+
+判断：
+
+- Phase3C baseline 恢复稳定后，HBM staging 仍然带来非常明确的收益：wall 从 `63.064s` 降到 `45.515s`，减少 `17.55s`，约 `27.8%`。
+- block 平均从 `1910.6ms` 降到 `1321.2ms`，主要来自 FFN：`1083.9ms/block -> 505.6ms/block`，减少约 `578.3ms/block`。
+- `W1/W3/W2` 是主要收益来源：`W1 212.1 -> 99.3ms`，`W3 206.2 -> 95.8ms`，`W2 515.4 -> 158.9ms`。这说明 packed-B 权重读 HBM 对三个 FFN GEMM 都有效。
+- gate 分项几乎不受益，`167.9 -> 169.4ms`，符合预期：gate 是激活/逐元素计算，不读取 packed-B 权重。
+- staging 同步拷贝成本约 `131.4ms/step`，折合 `4.4ms/block`，远小于 FFN GEMM 节省的约 `578ms/block`。
+- attention 基本持平，`769.5 -> 759.2ms/block`，说明这次收益主要来自 FFN，不需要再把 attention 改善作为 Phase3C 的核心论据。
+
+当前结论：
+
+- Phase3C 的核心假设成立：FFN packed-B 权重读取是 8p 下的重要瓶颈，把当前 block 的 packed weights staging 到 HBM 可以显著提升 FFN GEMM。
+- 上一轮 baseline 异常慢应从稳定结论中剔除，但它仍提示 baseline 对机器状态可能敏感。论文中不应使用异常样本作为主对比，只可作为“系统噪声/运行环境”备注。
+- 稳定样本下，Phase3C weightstage 的 `45.515s` 仍明显优于 Phase3A/Phase3B 的约 `59s~63s`，是目前最有效的 FFN 优化结果。
+- 这一路径值得保留为默认候选，后续可以继续做异步 prefetch/双缓冲，把 `131.4ms/step` 的同步拷贝进一步隐藏。
+
+后续需要补的验证：
+
+- 对最终论文数据，建议每个配置至少跑 `3` 次，记录均值、最好值和 rank max，避免单次机器状态异常污染结论。
+- 下一步优化方向是异步 HBM staging/prefetch：`block i` 计算时预取 `block i+1` 的 `W1/W3/W2`，把当前 `131.4ms/step` 的同步拷贝隐藏掉。
+- 另一个方向是把 QKV/WO 等 attention packed 权重也做类似 staging，但从本轮数据看，优先级低于 FFN，因为 attention 在 baseline 与 staging 间基本持平。
+
+### Phase 3C：FFN packed weight HBM staging 实验路径
+
+本阶段实现同步版 FFN packed weight HBM staging，目标是验证 FFN 的 `W1/W3/W2` packed-B 权重读取是否受 DDR 带宽影响。这里先不做异步 DMA/prefetch，只做最小可控 ablation：
+
+```text
+for block in 0..29:
+  memcpy W1_packed[block] from DDR assets to HBM staging buffer
+  memcpy W3_packed[block] from DDR assets to HBM staging buffer
+  memcpy W2_packed[block] from DDR assets to HBM staging buffer
+  run SwinBlock with staged W1/W3/W2 packed pointers
+```
+
+设计参数：
+
+- 每个 packed FFN 权重大小为 `1536 * 4096 * sizeof(bf16) = 12 MiB`。
+- 每个 block 需要 staging `W1/W3/W2` 共约 `36 MiB`。
+- `OneStepWorkspace` 在 HBM workspace 下新增可选 `WEIGHT` slot，容量 `64 MiB`，只在开启 `ffn_weight_stage` 时分配。
+- staging buffer 与 `L0/L1/H0/H1/H2/STATE` 分离，避免和 attention scratch、FFN tile scratch、hidden state 的生命周期重叠。
+- `SwinBlockChainSmeTimings` 新增 `ffn_weight_stage_ms`，统计 30 个 block 的同步拷贝总耗时；`block_chain_ms` 仍包含这部分耗时。
+
+代码变更：
+
+- `model_sme.h` 新增 `FfnWeightStageView`。
+- `SwinBlockChainSmeArgs` 新增：
+
+```cpp
+bool ffn_weight_hbm_stage;
+FfnWeightStageView ffn_weight_stage;
+```
+
+- `DecoderOneStepSmeRuntime` 新增 `use_ffn_weight_hbm_stage`，并从 one-step runner 透传到 30-block chain。
+- `run_swin_block_chain_window_major()` 在每个 block 进入 `run_swin_block_window_major()` 前执行三次 `memcpy`，然后把 staged `W1/W3/W2` 指针传给 FFN。
+- `fuxi_nova_one_step` 新增参数：
+
+```bash
+--ffn-weight-stage 0|1
+```
+
+- `scripts/run_one_step.sh` 与 `scripts/run_one_step_mpi.sh` 新增环境变量：
+
+```bash
+FUXI_NOVA_FFN_WEIGHT_STAGE=0|1
+```
+
+- 开启 staging 必须同时开启：
+
+```bash
+FUXI_NOVA_HBM_WORKSPACE=1
+```
+
+否则程序会直接报错，避免误以为 staging 已生效。
+
+新增 Phase3C 对比脚本：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/run_phase3c_ffn_weight_hbm_stage.sh
+```
+
+默认运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+ffn_gate_pack=0
+baseline vs weightstage
+```
+
+默认输出：
+
+```text
+../logs_nova/phase3-c/baseline-tile512-8p.log
+../logs_nova/phase3-c/weightstage-tile512-8p.log
+```
+
+如需同步跑 1p：
+
+```bash
+FUXI_NOVA_PHASE3C_RUN_1P=1 ./scripts/run_phase3c_ffn_weight_hbm_stage.sh
+```
+
+图表支持：
+
+- `scripts/plot_perf_charts.py` 新增 Phase3C 解析逻辑。
+- 拉取 Phase3C 日志后运行：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/plot_perf_charts.py
+```
+
+会生成：
+
+```text
+docs/figures/phase3c_ffn_weight_hbm_stage_8p.svg
+```
+
+预期判断标准：
+
+- 如果 `W1/W3/W2` 分项下降幅度明显大于 `ffn_weight_stage_ms / 30`，说明 FFN packed-B 权重读取确实受 DDR 带宽限制，后续值得做异步 HBM prefetch。
+- 如果 `W1/W3/W2` 基本不变或变慢，说明当前 FFN 更可能受 SME kernel compute/locality、A-pack 或调度影响，而不是 packed 权重所在 tier 主导。
+- 如果 wall 改善但 `ffn_weight_stage_ms` 较大，下一步应把同步 staging 改成跨 block 异步预取：`block i` 计算时预取 `block i+1` 的 FFN packed weights。
+
+本地验证：
+
+```bash
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase3b_w2_gate_pack.sh scripts/run_phase3c_ffn_weight_hbm_stage.sh
+PYTHONPYCACHEPREFIX=/private/tmp/fuxi_nova_pycache python3 -m py_compile scripts/plot_perf_charts.py
+```
+
+均通过。目标机需要验证 Phase3C 两组日志的正确性、`ffn_weight_stage_ms`、FFN 分项和 8p wall time。
+
+### Phase 3B 结果分析：gate-pack 正确但平均性能收益很小
+
+用户拉取：
+
+```text
+logs_nova/phase3-b/baseline-tile512-8p.log
+logs_nova/phase3-b/gatepack-tile512-8p.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase3b_w2_gate_pack_8p.svg
+```
+
+运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+baseline vs gatepack
+check=0
+```
+
+结果汇总：
+
+| 版本 | gate_pack | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) | FFN p95 (ms) | W1/W3/gate/W2 avg (ms) | W2 share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 61.038 / 59.464 / 61.754 | 1843.7 | 783.8 | 1002.9 | 1183.7 | 204.4 / 194.2 / 167.8 / 461.7 | 44.9% |
+| gatepack | 1 | 60.730 / 60.426 / 60.920 | 1833.2 | 786.1 | 990.0 | 1100.0 | 207.0 / 205.3 / 135.8 / 468.1 | 46.1% |
+
+正确性观察：
+
+- 可见输出中 `nonfinite_dida_output=0`。
+- `checksum_dida_output=3247774071.250635` 与 baseline/Phase2D B3 一致。
+- 部分 checksum 行受 MPI stdout 交织影响被截断，但没有观察到数值异常。
+
+性能判断：
+
+- gate-pack 的平均 wall 只从 `61.038s` 降到 `60.730s`，收益约 `0.31s`，不到 `1%`，可以认为平均性能基本没有实质提升。
+- FFN 平均从 `1002.9ms/block` 降到 `990.0ms/block`，约 `12.9ms/block`；30 个 block 累计约 `0.39s`，与全流程 wall 的 `0.31s` 改善量级一致。
+- gate 分项从 `167.8ms/block` 降到 `135.8ms/block`，说明“直接写 W2 A-pack scratch”确实减少了 gate/pack 侧开销。
+- 但是 W2 分项从 `461.7ms/block` 升到 `468.1ms/block`，W1/W3 也略升，因此 gate 侧节省被 W2 调用粒度和运行波动抵消。
+- tail 指标有改善：FFN p95 从 `1183.7ms` 降到 `1100.0ms`，FFN max 从 `1214.9ms` 降到 `1119.0ms`，rank wall spread 从约 `2.29s` 降到约 `0.49s`。这说明 gatepack 可能改善了局部尾部波动，但不是主导瓶颈。
+
+原因分析：
+
+- 当前 Phase3B 实现为了不新增大 buffer，只能按 `m_block=64` 生成一块 W2 A-packed scratch，然后调用一次 `gemm_4za_packed()`。
+- 这样确实省掉了 row-major gated 写回和 W2 内部 A-pack，但也把 W2 从“每个 `tile_rows` 范围内一个 streaming worker 调用”拆成了“每个 `m_block` 一次 packed GEMM 调用”。
+- `tile_rows=512` 时，每个 tile 内有 8 个 `m_block`。W2 kernel 入口次数增加，且每次都重新进入/退出 SME streaming/ZA 路径，抵消了 pack 访存节省。
+- W2 的主要成本仍然是 `M=80000, K=4096, N=1536` GEMM 自身和权重 B 的反复流式读取。gate-pack 只减少 gated 中间数据流，不能减少 W2 flops，也没有减少 W2 packed weight 的读取。
+
+结论：
+
+- Phase3B 当前版本可以保留为 ablation：它证明局部 layout fusion 能减少 gate/pack 侧开销，但单独做不够改变 FFN 总体瓶颈。
+- 不建议把当前 `FUXI_NOVA_FFN_GATE_PACK=1` 作为默认路径。
+- 如果继续沿这个方向，应做 `Phase3B2`：增加一个 full-tile packed gate buffer，把整个 `tile_rows` 的 gated 输出一次性写成 A-packed layout，然后对整个 tile 调一次 `gemm_4za_packed(current_rows, hidden, ffn_hidden, ...)`，避免 per-`m_block` kernel 入口开销。代价是每线程多一个 `tile_rows * ffn_hidden * sizeof(bf16)` scratch，`tile_rows=512, threads=36` 时约 `144MiB` 额外 HBM。
+- 从性价比看，下一步更建议优先做 FFN packed weights 的 HBM staging。当前 W2 仍是最大分项，而 W1/W3/W2 的 packed B 权重在每个 m_block 反复读取，8p 下更可能受 die 内 DDR 带宽约束。
+
+### Phase 3B：W2 gate-pack fusion 实验路径
+
+本阶段实现 FFN 局部 producer-consumer layout fusion，目标是减少 gated 中间结果到 W2 之间的冗余访存和 A-pack。
+
+原 tiled FFN 路径：
+
+```text
+for each thread-owned row tile:
+  W1: norm2_out[tile] @ w1 -> w1_gate row-major [tile_rows, 4096]
+  W3: norm2_out[tile] @ w3 -> w3_out  row-major [tile_rows, 4096]
+  gate: w1_gate = bf16(SiLU(w1_gate) * w3_out)
+  W2:  pack row-major w1_gate by m_block -> W2 SME GEMM
+```
+
+Phase3B gate-pack fusion 路径：
+
+```text
+for each thread-owned row tile:
+  W1/W3 仍输出 row-major tile scratch
+  for each m_block inside tile:
+    gate_pack:
+      read W1/W3 row-major
+      compute bf16(SiLU(W1) * W3)
+      directly write W2 A-packed layout into existing per-thread GEMM scratch
+    W2:
+      call packed-A + packed-B SME GEMM for this m_block
+```
+
+设计取舍：
+
+- 不新增第三个 `tile_rows * ffn_hidden * threads` 大 buffer，直接复用已有 `gemm_scratch_by_thread[tid]` 作为 W2 的 A-packed scratch，因此 workspace 内存占用不增加。
+- 节省的部分是 gated row-major 写回、W2 A-pack 对 gated row-major 的再读取，以及 W2 A-pack 的重排循环。
+- 代价是 W2 从“每个 tile 调一次 range GEMM”变为“每个 `m_block` 调一次 packed GEMM”，会增加 SME kernel 入口次数。这个代价是否小于 pack 访存节省，需要以目标机实测为准。
+- 数值上应与旧路径 bit-level 接近：二者都先把 `SiLU(W1_bf16) * W3_bf16` 转成 bf16，再作为 W2 输入；区别只是写入 row-major 还是 packed layout。
+
+代码变更：
+
+- `FfnSmeArgs` 新增 `gate_pack_fusion`。
+- `SwinBlockSmeArgs`、`SwinBlockChainSmeArgs`、`DecoderOneStepSmeRuntime` 增加对应开关并向 FFN 生产路径透传。
+- `src/model/sme_model.cpp` 新增 `silu_gate_pack_a_2way_bf16()`，按 SME A-pack layout 直接生成 W2 输入。
+- `fuxi_nova_one_step` 新增运行参数：
+
+```bash
+--ffn-gate-pack 0|1
+```
+
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 新增环境变量：
+
+```bash
+FUXI_NOVA_FFN_GATE_PACK=0|1
+```
+
+- 新增 Phase3B 对比脚本：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/run_phase3b_w2_gate_pack.sh
+```
+
+默认运行口径：
+
+```text
+8p NUMA8-15
+B3 FlashAttention
+HBM workspace
+ffn_tiled=1
+ffn_tile_rows=512
+baseline vs gatepack
+```
+
+默认输出：
+
+```text
+../logs_nova/phase3-b/baseline-tile512-8p.log
+../logs_nova/phase3-b/gatepack-tile512-8p.log
+```
+
+可选同时跑 1p：
+
+```bash
+FUXI_NOVA_PHASE3B_RUN_1P=1 ./scripts/run_phase3b_w2_gate_pack.sh
+```
+
+可选测试 `tile_rows=768`：
+
+```bash
+FUXI_NOVA_PHASE3B_TILE_ROWS=768 ./scripts/run_phase3b_w2_gate_pack.sh
+```
+
+本地验证：
+
+```text
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/model/sme_model.cpp
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase3b_w2_gate_pack.sh
+```
+
+### Phase 3A 结果分析：FFN `tile_rows` sweep 与性能图表
+
+用户拉取：
+
+```text
+logs_nova/phase3-a/tile256-8p.log
+logs_nova/phase3-a/tile512-8p.log
+logs_nova/phase3-a/tile768-8p.log
+logs_nova/phase3-a/tile1024-8p.log
+```
+
+本次开始，性能分析默认补充图表。新增本地标准库绘图脚本：
+
+```bash
+cd fuxi_nova
+./scripts/plot_perf_charts.py
+```
+
+生成图表：
+
+```text
+docs/figures/phase2d_attention_packing_perf_8p.svg
+docs/figures/phase3a_ffn_tile_sweep_wall_8p.svg
+docs/figures/phase3a_ffn_tile_sweep_components_8p.svg
+```
+
+其中 `phase2d_attention_packing_perf_8p.svg` 补充之前 attention packing/FlashAttention 路径的性能对比；已有的 `phase2d_flash_attention.svg` 和 `phase2d_pack_layout.svg` 继续作为算法与 layout 示意图。
+
+Phase3A 8p `tile_rows` sweep 汇总：
+
+| tile_rows | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) | FFN p95 (ms) | W1/W3/gate/W2 avg (ms) | W2 share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 63.729 / 63.137 / 64.196 | 1931.7 | 785.7 | 1089.5 | 1218.4 | 224.2 / 211.1 / 155.6 / 529.5 | 47.2% |
+| 512 | 59.682 / 58.523 / 60.818 | 1799.4 | 791.5 | 950.4 | 1159.7 | 194.1 / 184.9 / 154.8 / 437.0 | 45.0% |
+| 768 | 59.380 / 58.318 / 60.274 | 1788.7 | 786.1 | 945.7 | 1090.9 | 189.8 / 185.3 / 154.5 / 431.1 | 44.8% |
+| 1024 | 59.923 / 57.520 / 61.297 | 1805.6 | 787.7 | 960.1 | 1171.6 | 181.4 / 180.9 / 154.4 / 456.0 | 46.8% |
+
+判断：
+
+- `tile_rows=256` 明显偏小，wall avg 比 `768` 慢 `4.35s`，约 `6.8%`；主要来自 FFN 分项变慢，W1/W3/W2 都更高。
+- `512/768/1024` 属于同一性能档位。本轮 `768` 最快，wall avg 比 `512` 快 `0.30s`，比 `1024` 快 `0.54s`，但这个差距小于常见机器状态波动，暂时不建议只凭一轮把默认值从 `512` 改成 `768`。
+- `attention avg` 在四组之间基本稳定，约 `786-792ms/block`，说明 sweep 主要影响 FFN 而不是 attention。
+- `W2` 在所有 tile 下都是 FFN 最大组件，约占组件和的 `44.8%-47.2%`。这支持下一步继续做 `W2 gate-pack fusion` 或 FFN weight HBM staging，而不是继续优先优化 SiLU/gate。
+- `progress=block_done` 行在部分 MPI 日志中受 stdout 交织影响少于理论 `240` 行，因此本次 FFN 分项以完整的 8 行 `ffn_timing_summary` 为准；block/attention 平均值只作为辅助参考。
+
+Phase2D attention packing 性能图表的关键结论：
+
+| 版本 | wall avg/min/max (s) | block avg (ms) | attn avg (ms) | FFN avg (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Materialized | 66.576 / 65.807 / 67.165 | 2027.6 | 932.6 | 1036.5 |
+| Flash B1 | 60.402 / 57.953 / 62.722 | 1822.2 | 807.2 | 957.8 |
+| Flash B2 prepack | 62.793 / 59.998 / 64.728 | 1889.2 | 792.0 | 1037.8 |
+| Flash B3 KV cache | 59.621 / 58.414 / 60.500 | 1796.0 | 774.3 | 964.6 |
+| B3 repeat | 61.473 / 59.054 / 62.577 | 1857.4 | 778.8 | 1021.4 |
+
+判断：
+
+- Flash B1/B3 相比 materialized 有稳定收益，证明减少 `S/P [640,640]` 物化和把 tile working set 压进 L2 是正确路线。
+- B2 QKV prepack 在这组日志中反而退化，说明“生产者直接输出 packed layout”不是无条件成立；如果写入顺序破坏连续访存或引入跨 tile 写，可能抵消 pack 节省。
+- B3 KV cache 是当前 attention 主线中最合理的版本；下一步 attention 侧如果继续优化，应优先沿 B3 做小步局部改动，而不是回到大范围 QKV 预打包。
+
+### Phase 3A：FFN detail 汇总与 `tile_rows` sweep 脚本
+
+本阶段正式改用 `Phase 3` 编号，避免继续把 FFN 后续优化拆成过细的 Phase2 子版本。
+
+Phase 3A 目标：
+
+```text
+在 B3 FlashAttention + HBM workspace 的稳定口径下，
+对 FFN tiled 路径做 detail 汇总和 tile_rows sweep，
+确认 W2 是否仍为 8p FFN 的最大瓶颈，并选择后续 Phase3B 的默认 tile 参数。
+```
+
+代码变更：
+
+- `src/app/fuxi_nova_one_step.cpp` 新增 `ffn_timing_summary` 输出。
+- 只要开启 `--block-summary 1`，每个 rank 每轮会额外输出一行 FFN 汇总，不需要开启 `--block-detail 1`。
+- 新增脚本 `scripts/run_phase3a_ffn_sweep.sh`，默认跑 8p NUMA8-15，B3 FlashAttention，HBM workspace，扫 `tile_rows=256/512/768/1024`。
+
+新增日志行格式示例：
+
+```text
+rank=0 ffn_timing_summary iter=0 blocks=30 ffn_tiled=1 ffn_tile_rows=512 \
+  ffn_avg_ms=... ffn_min_ms=... ffn_p50_ms=... ffn_p95_ms=... ffn_max_ms=... \
+  ffn_slowest_block=... ffn_w1_avg_ms=... ffn_w3_avg_ms=... \
+  ffn_gate_avg_ms=... ffn_w2_avg_ms=... \
+  ffn_component_sum_avg_ms=... ffn_w2_component_share=...
+```
+
+注意：
+
+- tiled FFN 路径下，`ffn_w1/w3/gate/w2` 仍然是每个 worker 的累计子阶段耗时再取最大值，不是带全局 barrier 的分段 wall time。
+- `ffn_total_ms` 是真实 FFN wall time。
+- `ffn_w2_component_share` 用于判断 W2 在组件计时中的相对占比，而不是严格 wall-time 占比。
+
+推荐目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+./scripts/run_phase3a_ffn_sweep.sh
+```
+
+默认输出：
+
+```text
+../logs_nova/phase3-a/tile256-8p.log
+../logs_nova/phase3-a/tile512-8p.log
+../logs_nova/phase3-a/tile768-8p.log
+../logs_nova/phase3-a/tile1024-8p.log
+```
+
+可选只跑少量 tile：
+
+```bash
+FUXI_NOVA_PHASE3A_TILE_ROWS="512 1024" ./scripts/run_phase3a_ffn_sweep.sh
+```
+
+可选同时跑 1p：
+
+```bash
+FUXI_NOVA_PHASE3A_RUN_1P=1 ./scripts/run_phase3a_ffn_sweep.sh
+```
+
+本地验证：
+
+```text
+bash -n scripts/run_phase3a_ffn_sweep.sh scripts/run_one_step.sh scripts/run_one_step_mpi.sh
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=0 -fsyntax-only src/app/fuxi_nova_one_step.cpp
+git diff --check
+```
+
+### Phase 2D repeat：B3 稳定，后续优化重心转向 FFN
+
+用户拉取：
+
+```text
+logs_nova/phase2-d/b3-repeat.log
+```
+
+运行口径：
+
+```text
+np=8
+numa_list=8,9,10,11,12,13,14,15
+hbm_workspace=1
+ffn_tiled=1
+ffn_tile_rows=512
+flash_attention=1
+flash_qkv_prepack=0
+flash_kv_cache=1
+check=0
+block_detail=0
+```
+
+B3 repeat 汇总：
+
+```text
+one_step_wall:
+  rank_avg / min / max = 61.473 / 59.054 / 62.577 s
+
+stage avg:
+  patch_embed = 5045.9 ms
+  block_chain = 55750.0 ms
+  upper_deconv = 449.5 ms
+  lower_deconv = 85.9 ms
+
+block avg:
+  total = 1857.4 ms
+  attention = 778.8 ms
+  FFN = 1021.4 ms
+  FFN p95 = 1194.2 ms
+  FFN max = 1338.0 ms
+```
+
+与上一轮 B3 `flash-b3-kv-cache-8p.log` 对比：
+
+```text
+previous B3:
+  rank_avg / min / max = 59.621 / 58.414 / 60.500 s
+  block avg = 1796.0 ms
+  attention avg = 774.3 ms
+  FFN avg = 964.6 ms
+
+B3 repeat:
+  rank_avg / min / max = 61.473 / 59.054 / 62.577 s
+  block avg = 1857.4 ms
+  attention avg = 778.8 ms
+  FFN avg = 1021.4 ms
+```
+
+判断：
+
+- B3 已经稳定在同一性能档位。repeat 比上一轮慢约 `1.85s`，但主要来自 FFN 波动：attention 基本不变 `774.3 -> 778.8 ms/block`，FFN 从 `964.6 -> 1021.4 ms/block`。
+- 相比 materialized rerun 的 `rank_avg/rank_max = 66.576/67.165s`，B3 repeat 仍有明确正收益：`rank_avg -7.67%`，`rank_max -6.83%`。
+- 当前 8p B3 下，FFN 已经超过 attention：`1021.4ms/block` vs `778.8ms/block`。后续若以 8p 为主目标，继续优化 FFN 的优先级高于继续小修 attention。
+
+FFN 当前实现路径：
+
+```text
+for each thread-owned row tile:
+  norm2_out[row_tile]
+    -> W1 SME GEMM -> w1_gate[row_tile, 4096]
+    -> W3 SME GEMM -> w3_out[row_tile, 4096]
+    -> SiLU(w1) * w3，当前写回 row-major w1_gate
+    -> W2 SME GEMM -> ffn_output[row_tile, 1536]
+```
+
+关键观察：
+
+- Phase 2C deep-detail 中，8p FFN 内部最大项是 W2，约占 FFN `48%`：`W2 ~= 506ms`，W1/W3 各约 `200ms`，gate 约 `155ms`。
+- W2 的形状是 `M=80000, K=4096, N=1536`。当前 SME kernel 会对每个 `m_block=64` 的 A tile 做一次 A-pack；W2 的 A scratch 大小为 `64*4096*2 = 512KiB`，已经接近每核 `768KiB L2`，明显比 W1/W3 的 `64*1536*2 = 192KiB` 更紧张。
+- gated 中间结果只被 W2 消费，因此把 gate 输出写成 row-major 再由 W2 重新 pack，属于局部冗余访存。这里比 B2 的 QKV prepack 更适合做 producer-consumer layout fusion，因为没有 softmax 和多消费者语义。
+- FFN 权重每个 GEMM 的 packed B 大小约 `1536*4096*2 = 12MiB`。当前 4ZA kernel 对每个 64-row block 都会流式读取一次 B；每个 GEMM 每个 Swin block 约读取 `1250*12MiB ~= 14.6GiB` 的权重流，W1/W3/W2 合计约 `43.9GiB/block/process`。8p 时这很容易变成 die 内 DDR 带宽瓶颈。
+
+后续优化优先级：
+
+1. `Phase 2E-A`: 先补 B3 + FFN deep detail 或 tile_rows sweep，确认 B3 口径下 W2 仍是最大项。
+2. `Phase 2E-B`: 做 W2 gate-pack 融合。SiLU gate 不再写回 row-major gated buffer，而是按 W2 所需 A-packed layout 写入每线程 scratch，然后调用不做 A-pack 的 `gemm_4za_packed()` 完成 W2。预期减少一次 gated 中间的 HBM 写回、一次 W2 A 读取和一次 W2 A-pack。
+3. `Phase 2E-C`: 做当前 block FFN packed weights 的 HBM staging。每个 block 只需把 W1/W3/W2 packed weights 约 `36MiB` 拷入 HBM，随后 GEMM 热循环从 HBM 读权重；copy 成本远小于 GEMM 内反复流式读 B 的成本，8p 预期收益比 1p 更明显。
+4. `Phase 2E-D`: 再考虑 W1/W3 共享 A-pack 或 W1/W3 fused projection。W1 和 W3 读同一个 `norm2_out`，当前会 pack 两次 A；融合可以减少 A-pack/input 读取，但不能减少主要 flops 和 B 权重流，因此优先级低于 W2 gate-pack 与 FFN weight HBM。
+
+不建议作为下一步主线：
+
+- 单独做 fast/approx SiLU：此前 fast SiLU 收益不明显，且 8p 下 gate 不是最大项。
+- 继续做大范围 QKV/FFN 全局 layout 改写：B2 已经说明 producer-direct-packed 只有在访存连续、消费者唯一、语义简单时才划算。FFN W2 gate-pack 是更局部、更安全的版本。
+
+### 运行脚本修复：支持 `FUXI_NOVA_LOG_PATH` 指定完整日志路径
+
+修复 `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 的日志路径行为：
+
+- 两个脚本现在都支持 `FUXI_NOVA_LOG_PATH=/path/to/log`。
+- 若设置 `FUXI_NOVA_LOG_PATH`，完整路径优先，覆盖 `FUXI_NOVA_LOG_DIR/FUXI_NOVA_LOG_NAME`。
+- 若不设置 `FUXI_NOVA_LOG_PATH`，仍写入默认目录：单进程为 `../logs_nova/one-step/v1.log`，MPI 为 `../logs_nova/one-step-mpi/v1.log`。
+- `mkdir` 逻辑改为创建 `dirname(LOG_PATH)`，避免自定义完整路径时目录不存在。
+
+这次问题的根因是 MPI 脚本仍固定使用 `FUXI_NOVA_LOG_DIR/FUXI_NOVA_LOG_NAME`，导致用户命令里设置的 `FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/xxx.log` 被静默忽略，日志实际落到了默认目录。
+
+本地验证：
+
+```text
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh
+```
+
+### Phase 2D 后续优化判断：主线保留 B3，下一阶段转向 FFN/内存路径
+
+基于 NUMA8/NUMA8-15 的 rerun，当前判断如下：
+
+- `FUXI_NOVA_FLASH_ATTENTION=1, FUXI_NOVA_FLASH_KV_CACHE=1` 的 B3 是当前最合理的 FlashAttention 主线候选。它相比 materialized attention 在 8p 下有稳定正收益，相比 Flash B1 也进一步降低 K/V tile 重复 packing。
+- `FUXI_NOVA_FLASH_QKV_PREPACK=1` 的 B2 不进入主线。它证明“生产者直接输出下游 packed layout”不是无条件成立：若为了写入 packed tile 引入稀疏写、跨 tile 写或破坏 RoPE/reorder 的顺序访存，整体可能退化。
+- 1p 日志里 `flash-original-1p.log` 的 `decoder_patch_embed_ms` 异常偏大，不能直接用来判断 Flash 本身；后续 1p 对比默认固定 NUMA8，并建议 materialized/B1/B3 连续跑同一组条件。
+- 8p 当前更有论文价值，因为 NUMA8-15 已经消除了 NUMA0/Die1 的大部分不稳定因素，且能体现 Flash 减少 S/P 物化访存的收益。
+
+下一阶段优化优先级：
+
+- 优先保持 B3 作为 Flash 主线，补一轮稳定性 rerun 后可默认开启或作为论文中的主要 attention 优化版本。
+- 下一步不再优先做 B2 式 QKV 预打包，而应转向 FFN 与 workspace/HBM 路径。Flash 后 attention 已下降，FFN 仍是 30 个 block 中最大的稳定成本之一。
+- FFN 后续重点不是单纯减少 workspace，而是检查 W1/W3/gate/W2 的 tile 粒度、HBM 复用和 W2 输入布局，避免 tiled FFN 只减少中间内存、却没有减少实际访存或 GEMM 等待。
+- 若继续优化 attention，应针对 Flash 内部 softmax 与 K/V tile cache 做小步 ablation，而不是再引入大范围 layout 改写。
+
+### Phase 2D rerun：NUMA8-15 下 Flash 路径恢复，B3 可作为正向 ablation 继续观察
+
+用户确认 1p 指定 NUMA8 后恢复正常，说明此前不指定绑核导致的退化主要来自默认 NUMA0/HBM16 组合或机器状态，而不是 FlashAttention 算法路径本身。
+
+本次同时调整默认运行策略：
+
+- `scripts/run_one_step.sh` 的 `FUXI_NOVA_CPU_BIND` 默认从 `0-35` 改为 `304-339`，即 NUMA8 的前 36 个 CPU。
+- `scripts/run_one_step_mpi.sh` 的 `FUXI_NOVA_NUMA_LIST` 默认从空列表改为 `8-15`，因此默认 `NP=8`，rank0-7 绑定 NUMA8-15。
+- 显式指定 `FUXI_NOVA_CPU_BIND` 或 `FUXI_NOVA_NUMA_LIST` 时仍覆盖默认值。
+
+目标机 rerun 日志：
+
+```text
+logs_nova/phase2-d/materialized-8p-rerun.log
+logs_nova/phase2-d/flash-original-8p.log
+logs_nova/phase2-d/flash-b3-kv-cache-8p.log
+logs_nova/phase2-d/flash-b2-qkv-prepack-8p.log
+```
+
+运行条件均为：
+
+```text
+np=8
+numa_list=8,9,10,11,12,13,14,15
+hbm_workspace=1
+check=0
+block_detail=0
+```
+
+8p 汇总：
+
+```text
+materialized rerun:
+  rank_avg / min / max = 66.576 / 65.807 / 67.165 s
+  block avg            = 2027.6 ms
+  attention avg        =  932.6 ms
+  FFN avg              = 1036.5 ms
+  checksum             = 3247763017.717733
+
+Flash original / B1:
+  rank_avg / min / max = 60.402 / 57.953 / 62.722 s
+  block avg            = 1822.2 ms
+  attention avg        =  807.2 ms
+  FFN avg              =  957.8 ms
+  checksum             = 3247774071.250635
+
+Flash B3 K/V cache:
+  rank_avg / min / max = 59.621 / 58.414 / 60.500 s
+  block avg            = 1796.0 ms
+  attention avg        =  774.3 ms
+  FFN avg              =  964.6 ms
+  checksum             = 3247774071.250635
+
+Flash B2 QKV prepack:
+  rank_avg / min / max = 62.793 / 59.998 / 64.728 s
+  block avg            = 1889.2 ms
+  attention avg        =  792.0 ms
+  FFN avg              = 1037.8 ms
+  checksum             = 3247774071.250635
+```
+
+相对 materialized rerun：
+
+```text
+Flash original / B1:
+  rank_avg  -9.27%
+  rank_max  -6.62%
+  block    -10.13%
+  attention -13.45%
+  FFN       -7.59%
+
+Flash B3:
+  rank_avg -10.45%
+  rank_max  -9.92%
+  block    -11.42%
+  attention -16.97%
+  FFN       -6.94%
+
+Flash B2:
+  rank_avg  -5.68%
+  rank_max  -3.63%
+  block     -6.83%
+  attention -15.08%
+  FFN       +0.13%
+```
+
+相对 Flash original / B1：
+
+```text
+Flash B3:
+  rank_avg  -1.29%
+  rank_max  -3.54%
+  block     -1.44%
+  attention -4.08%
+  FFN       +0.71%
+
+Flash B2:
+  rank_avg  +3.96%
+  rank_max  +3.20%
+  block     +3.68%
+  attention -1.88%
+  FFN       +8.35%
+```
+
+结论：
+
+- Flash original / B1 在 NUMA8-15 下恢复为正收益。此前 original 退化不是算法本身失败，而是 1p 默认 NUMA0 或机器局部状态导致。
+- B3 在本轮 8p 是正向：attention 平均从 `807.2ms` 降到 `774.3ms`，rank_max 从 `62.722s` 降到 `60.500s`。它不再应被直接判为负向，但仍需要至少再跑一轮确认稳定性。
+- B2 仍不建议继续作为生产路径：attention 本身比 B1 略快，但 FFN 明显变慢，rank_max 也比 B1 慢约 `3.20%`。这符合此前对 B2 packed layout 破坏局部性的判断。
+- 后续性能报告应默认使用 NUMA8 for 1p、NUMA8-15 for 8p；NUMA0/HBM16 的异常另作机器状态备注，不纳入主线 ablation 结论。
+
+### Phase 2D-B3：Flash core 内缓存 K/V packed tile，避免重复 pack
+
+B2 的实测结果说明 RoPE 直接输出 Flash-packed Q/K/V 会破坏生产者侧局部性，因此本次改为更保守的数据流：
+
+```text
+QKV projection -> canonical RoPE Q/K/V
+              -> Flash core 内每个 (window, head) 先缓存 5 个 K/V packed tile
+              -> 5 个 Q tile 复用缓存的 K/V packed tile
+```
+
+代码变更：
+
+- `src/model/sme_model.cpp` 新增 `prepare_flash_kv_tile_cache()`。
+- B3 显式启用且 `qkv_flash_packed=false` 时，在每个 `(window, head)` slice 开始处一次性 pack/cache 5 个 K tile 和 5 个 V tile。
+- Flash 内层 `(qb,kb)` 循环不再重复执行 `pack_flash_k_tile()` 和 `pack_flash_v_tile()`，而是按 `kb / 128` 取缓存指针。
+- Q tile 仍在每个 `qb` pack 一次，因为 Q tile 只被当前 `qb` 使用，缓存收益较小。
+- 显式 B2 路径 `qkv_flash_packed=true` 不变，仍通过 `FUXI_NOVA_FLASH_QKV_PREPACK=1` 启用。
+- 由于此前在不稳定 NUMA 条件下观察到退化，新增运行开关 `--flash-kv-cache 0|1` 和脚本环境变量 `FUXI_NOVA_FLASH_KV_CACHE`。默认 `0`，即恢复到刚实现 Flash 时的现场 K/V pack 路径；显式设为 `1` 时才启用 B3，用于对照实验。
+- `bench/sme_attention_full_flow_bench.cpp` 的 `AttentionScratch` 补齐 Flash scratch 字段，并统一通过 `make_attention_core_scratch_view()` 生成 production scratch view，避免 bench 调 Flash production core 时缺少 Flash scratch。
+- 新增文档 `docs/phase2d_b2_pack_pseudocode.md`，记录 B2 第一版和修正版 pack 伪代码，以及退化原因。
+
+预期影响：
+
+```text
+B1 / B2 前默认 Flash core:
+  Q pack: 5 次 / slice
+  K pack: 25 次 / slice
+  V pack: 25 次 / slice
+
+B3 显式启用:
+  Q pack: 5 次 / slice
+  K pack: 5 次 / slice
+  V pack: 5 次 / slice
+```
+
+- `attn_core_input_pack_thread_avg_ms` 应明显低于 B1，但不会像 B2 那样接近 0，因为 Q/K/V 仍在 Flash core 内 pack。
+- `rope_pack_ms` 应保持 B1 水平，因为 RoPE 仍输出 canonical Q/K/V。
+- correctness 应与 B1 完全一致或只出现极小浮点累计顺序差异；B3 不改变 QK、online softmax、PV 的数学顺序。
+- 如果收益不明显，说明 `input_pack≈35ms/block` 不是当前端到端主瓶颈，后续应继续转向 softmax 或 FFN/多进程内存压力。
+
+建议目标机先重新验证“刚实现 Flash”的对照路径：
+
+```bash
+cd /root/shy/fuxi_nova
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=0 \
+FUXI_NOVA_FLASH_KV_CACHE=0 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_CHECK_REFERENCE=1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/flash-original-1p.log \
+./scripts/run_one_step.sh
+```
+
+然后显式启用 B3 做同 binary 对照：
+
+```bash
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=0 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_CHECK_REFERENCE=1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/b3-kv-cache-1p.log \
+./scripts/run_one_step.sh
+```
+
+8p 对照继续用当前较稳定的 `NUMA8-15`：
+
+```bash
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=0 \
+FUXI_NOVA_FLASH_KV_CACHE=0 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_NUMA_LIST=8,9,10,11,12,13,14,15 \
+FUXI_NOVA_NP=8 \
+FUXI_NOVA_CHECK_REFERENCE=0 \
+FUXI_NOVA_BLOCK_DETAIL=0 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/flash-original-8p.log \
+./scripts/run_one_step_mpi.sh
+```
+
+重点观察：
+
+1. `attn_core_input_pack_thread_avg_ms` 是否从 B1 的约 `35ms/block` 明显下降。
+2. `attention avg`、`block avg`、`rank_max` 是否同步下降，避免只看 pack 子项。
+3. checksum 和 final reference check 是否与 Flash B1 保持一致。
+
+### Phase 2D-B2：Flash Q/K/V 在 RoPE 阶段直接生成 tile-packed layout
+
+本次优化继续沿用 `FUXI_NOVA_FLASH_ATTENTION=1` 路径，并新增独立开关 `FUXI_NOVA_FLASH_QKV_PREPACK`。默认值为 `0`，即不启用 B2；只有显式设为 `1` 时才启用 B2。后续 Phase2D-B3 添加了可选 K/V tile cache，但默认仍保持 B1 现场 pack 路径，便于复现实验对照。`--flash-attention 0` 的 materialized fallback 不变。
+
+目标：
+
+- Phase2D-A/B1 中 FlashAttention 的 `input_pack_thread_avg≈35 ms/block` 主要来自每个 Q tile 都重复 pack K/V tile。
+- B2 将这部分 pack 前移到 RoPE 阶段：QKV projection 后，RoPE 不再输出 canonical `[window, head, token, dim]` 给 Flash core，而是直接输出 Flash tile-packed Q/K/V。
+- Flash core 内部如果发现 `qkv_flash_packed=true`，直接把 Q/K/V tile 指针传给 SME GEMM，跳过 `pack_flash_q_tile()`、`pack_flash_k_tile()` 和 `pack_flash_v_tile()`。
+
+代码变更：
+
+- `include/fuxi_nova/attention_ops.h` 新增 Flash tile-packed offset helper：
+
+```text
+attention_flash_qk_packed_index(window, head, token, dim)
+attention_flash_v_packed_index(window, head, token, dim)
+```
+
+- `src/model/attention_ops.cpp` 新增 `direct_rope_pack_from_fused_scalar_flash()`。
+- `include/fuxi_nova/model_sme.h` 的 `AttentionCoreSmeArgs` 新增 `qkv_flash_packed` 标志。
+- `src/model/sme_model.cpp` 中 `run_attention_pipeline_window_major()` 在 `use_flash_attention=true` 时调用 Flash RoPE pack，并向 core 传入 `qkv_flash_packed=true`。
+- `run_attention_slice_flash()` 保留兼容路径：如果 `qkv_flash_packed=false`，仍从 canonical Q/K/V 做运行时 tile pack，方便旧 bench 或直接调用继续工作；Phase2D-B3 的 K/V tile cache 由独立开关控制。
+- 新增运行开关 `--flash-qkv-prepack 0|1` 和脚本环境变量 `FUXI_NOVA_FLASH_QKV_PREPACK`。默认 `0`，即 `FLASH_ATTENTION=1` 仍使用稳定的 B1 canonical RoPE + core 内 tile pack；设为 `1` 时才启用 B2，用于显式 ablation。
+
+Flash B2 layout：
+
+```text
+Q/K for QK GEMM:
+  logical tile [token=128, dim=64]
+  packed as [dim_pair=32, token=128, lane2]
+
+  offset within one tile:
+    (dim / 2) * 2 * 128 + 2 * local_token + (dim % 2)
+
+V for PV GEMM:
+  logical tile [token=128, dim=64]
+  packed as [token_pair=64, dim=64, lane2]
+
+  offset within one tile:
+    (local_token / 2) * 2 * 64 + 2 * dim + (local_token % 2)
+```
+
+预期计时变化：
+
+- `attn_core_input_pack_thread_avg_ms` 应从 B1 的约 `35 ms/block` 降到接近 0。
+- `rope_pack_ms` 会增加，因为 Q/K/V 的 pack 工作从 attention core 前移到了 RoPE 阶段。
+- 总收益取决于“前移后只 pack 一次”是否足以抵消 Flash RoPE 的非 row-major 写入成本。特别是 Q/K 的 packed layout 是 dim-pair major，固定 token 写 dim 时不连续，因此实现中按 dim-pair 外层、token 内层写 Q/K，以尽量保持 packed 输出连续。
+- B2 不改变 softmax/PV 的数学顺序；如果 correctness 变化，首要怀疑是 Q/K/V packed offset 或 V 的 token-pair layout。
+
+目标机反馈与修正：
+
+- 第一版 B2 在 1p 出现严重退化，约 `18s/block`。
+- 原因判断：第一版为了让 Q/K packed 输出连续，直接按 `dim_pair -> token` 顺序从 `fused_qkv` 读取 Q/K。这样固定 dim 递增 token 时，输入地址每次跨 `3*hidden=4608` 个 bf16 元素，形成大步长扫描，破坏 cache/TLB/prefetch；这比在 attention core 内重复 pack 更糟。
+- 修正实现改为两段式：
+  - 第一段沿用 canonical RoPE 的 token-major 读取方式，把 `32` 个 token 的 Q/K/V 放入每线程 scratch，保证 `fused_qkv` 读取连续。
+  - 第二段从线程 scratch 写入 Flash tile-packed Q/K/V。此时跨步访问只发生在很小的 scratch 内，不再作用于完整 `fused_qkv` 大张量。
+- 这个修正仍保持 B2 的目标：K/V tile 在 RoPE 阶段只 pack 一次，Flash core 内不再按每个 Q tile 重复 pack。
+- 目标机反馈显示两段式修正后仍退化到约 `5~10s/block`，比第一版 `18s/block` 好，但仍远慢于稳定 B1。进一步修正了 V packed 写入顺序：从逐 token 写改为 token-pair 写，避免每次只写偶/奇 lane 导致 store-combine 很差；但这类局部 store 修正不足以改变 B2 的总体负收益判断。
+- 进一步分析：当前两段式用 `32-token` scratch 来填 `128-token` Flash tile。对 Q/K packed layout `[dim_pair, token=128, lane2]` 来说，每次只填一个 tile 的 1/4 token，会变成“写一小段、跳过 3/4 tile、下一维再写”的带空洞 store；V packed layout 也存在类似的分段填充。也就是说，B2 修掉了输入大步长读取，却引入了 packed 输出端的 cacheline/RFO/store-combine 压力。这解释了为什么 B2 仍然不稳定且远慢于 B1。
+- 由于 B2 当前仍未证明有效，生产默认已改回 B1：`FUXI_NOVA_FLASH_ATTENTION=1` 默认不会启用 QKV prepack。B2 暂时作为负向/探索性 ablation，只有显式设置 `FUXI_NOVA_FLASH_QKV_PREPACK=1` 才运行。
+
+本地验证：
+
+- `src/model/attention_ops.cpp` 在 `FUXI_NOVA_ENABLE_FLASH_ATTENTION=1` 下 `-fsyntax-only` 通过。
+- `src/model/sme_model.cpp` 在 SME/Flash 宏打开时 `-fsyntax-only` 通过。
+- `src/app/fuxi_nova_one_step.cpp` 在 SME/Flash 宏打开时 `-fsyntax-only` 通过。
+- 本地 non-SME fallback `fuxi_nova_one_step` 构建通过。
+- `git diff --check` 通过。
+
+建议目标机验证默认生产路径是否已经回到 B1：
+
+```bash
+cd /root/shy/fuxi_nova
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=0 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_CHECK_REFERENCE=1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/b2-default-b1-1p.log \
+./scripts/run_one_step.sh
+```
+
+如需保留 B2 作为负向 ablation，再显式打开：
+
+```bash
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_CHECK_REFERENCE=1 \
+FUXI_NOVA_BLOCK_DETAIL=1 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/b2-explicit-prepack-1p.log \
+./scripts/run_one_step.sh
+```
+
+8p 默认路径继续用当前较稳定的 `NUMA8-15`：
+
+```bash
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_QKV_PREPACK=0 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_NUMA_LIST=8,9,10,11,12,13,14,15 \
+FUXI_NOVA_NP=8 \
+FUXI_NOVA_CHECK_REFERENCE=0 \
+FUXI_NOVA_BLOCK_DETAIL=0 \
+FUXI_NOVA_LOG_PATH=../logs_nova/phase2-d/b2-default-b1-8p.log \
+./scripts/run_one_step_mpi.sh
+```
+
+重点观察：
+
+1. correctness 是否仍为 `nonfinite=0`，checksum 是否与 Flash v0/B1 接近或完全一致。
+2. `attn_core_input_pack_thread_avg_ms` 是否接近 0。
+3. `rope_pack_ms + attn_core_wall_ms` 是否低于 B1，而不是只看 core 内部分项。
+4. 8p 仍应以 `rank_max` 作为同步推理主指标。
+
+### Phase 2D-B1 实测分析：P-pack 已消除，但收益部分转移到 softmax 写入成本
+
+用户拉取修正版日志：
+
+```text
+logs_nova/phase2-d/v1-1p.log
+logs_nova/phase2-d/v1-16p.log
+```
+
+其中 `v1-16p.log` 的文件名是 16p，但日志头部实际为：
+
+```text
+np=8
+numa_list=8,9,10,11,12,13,14,15
+flash_attention=1
+hbm_workspace=1
+```
+
+因此本节按 `NUMA8-15` 的 8p 结果分析。
+
+1p 对比，均为 HBM workspace、36 线程、`m_block=64`、`ffn_tiled=1`：
+
+```text
+materialized-1p:
+  wall                         = 44068.277 ms
+  block_chain                  = 42222.742 ms
+  block avg                    = 1406.118 ms
+  attention avg                =  763.677 ms
+  FFN avg                      =  586.413 ms
+  attention core wall avg      =  597.422 ms
+  input_pack thread avg        =   10.482 ms
+  qk thread avg                =   14.567 ms
+  softmax thread avg           =  508.637 ms
+  p_pack thread avg            =   33.760 ms
+  pv thread avg                =   12.256 ms
+  checksum                     = 3247763017.717733
+  rmse/ref_std vs Stage10-C    = 0.008327%
+
+flash-v0-1p:
+  wall                         = 44335.173 ms
+  block_chain                  = 42367.979 ms
+  block avg                    = 1411.396 ms
+  attention avg                =  755.654 ms
+  FFN avg                      =  599.582 ms
+  attention core wall avg      =  589.612 ms
+  input_pack thread avg        =   35.131 ms
+  qk thread avg                =   10.398 ms
+  softmax thread avg           =  486.624 ms
+  p_pack thread avg            =   19.779 ms
+  pv thread avg                =   17.386 ms
+  checksum                     = 3247774071.250635
+  rmse/ref_std vs Stage10-C    = 0.008787%
+
+flash-B1-1p:
+  wall                         = 43954.768 ms
+  block_chain                  = 42030.676 ms
+  block avg                    = 1400.148 ms
+  attention avg                =  751.110 ms
+  FFN avg                      =  592.824 ms
+  attention core wall avg      =  585.091 ms
+  input_pack thread avg        =   35.022 ms
+  qk thread avg                =   10.392 ms
+  softmax thread avg           =  501.942 ms
+  p_pack thread avg            =    0.000 ms
+  pv thread avg                =   17.344 ms
+  checksum                     = 3247774071.250635
+  rmse/ref_std vs Stage10-C    = 0.008787%
+```
+
+1p 结论：
+
+- B1 已经生效：`attn_core_p_pack_thread_avg_ms = 0`，说明 Flash 路径不再执行单独的 `P_tile -> P_packed` pack。
+- 相比 Flash v0，B1 的 attention total `755.654 -> 751.110 ms/block`，约 `-0.60%`；attention core wall `589.612 -> 585.091 ms/block`，约 `-0.77%`；整步 wall `44335.173 -> 43954.768 ms`，约 `-0.86%`。
+- 相比 materialized，B1 的 attention total `763.677 -> 751.110 ms/block`，约 `-1.65%`；整步 wall `44068.277 -> 43954.768 ms`，约 `-0.26%`。
+- 不能把 `p_pack 19.779 ms` 全部视为净收益，因为 B1 的 softmax 从 `486.624` 增到 `501.942 ms`。原因是 direct P-packed 写入对 row-wise softmax 不连续：固定 `row` 递增 `col` 时，A-pack offset 大致每两列跳 `2*Br=256` 个 bf16 元素，写入局部性比先写 row-major `P_tile` 更差。
+- correctness 与 Flash v0 完全一致：checksum 同为 `3247774071.250635`，`rmse/ref_std=0.008787%`，`nonfinite=0`。这符合预期，因为 B1 没改 online softmax 的数学顺序，只改了概率 tile 的落址方式。
+
+8p 对比，`v1-16p.log` 实际是 `np=8, NUMA8-15`：
+
+```text
+materialized-8p:
+  wall avg/min/max             = 67141.910 / 66241.057 / 67804.368 ms
+  block_chain avg              = 61377.119 ms
+  block avg                    = 2045.439 ms
+  attention avg                =  916.040 ms
+  FFN avg                      = 1071.844 ms
+  checksum                     = 3247763017.717733
+
+flash-v0-8p:
+  wall avg/min/max             = 63405.368 / 63148.944 / 63780.597 ms
+  block_chain avg              = 57671.068 ms
+  block avg                    = 1921.604 ms
+  attention avg                =  809.599 ms
+  FFN avg                      = 1054.937 ms
+  checksum                     = 3247774071.250635
+
+flash-B1-8p:
+  wall avg/min/max             = 60607.609 / 57668.004 / 63048.935 ms
+  block_chain avg              = 54910.436 ms
+  block avg                    = 1829.970 ms
+  attention avg                =  811.692 ms
+  FFN avg                      =  961.226 ms
+  checksum                     = 3247774071.250635
+```
+
+8p rank wall：
+
+```text
+rank0 numa8  = 62905.813 ms
+rank1 numa9  = 62729.414 ms
+rank2 numa10 = 62863.927 ms
+rank3 numa11 = 63048.935 ms
+rank4 numa12 = 57684.804 ms
+rank5 numa13 = 57668.004 ms
+rank6 numa14 = 58952.468 ms
+rank7 numa15 = 59007.508 ms
+```
+
+8p 结论：
+
+- 相比 materialized，Flash-B1 的 rank avg `67141.910 -> 60607.609 ms`，约 `-9.73%`；rank max `67804.368 -> 63048.935 ms`，约 `-7.01%`。这个可以视为 FlashAttention 路径整体在多进程下的有效收益。
+- 相比 Flash v0，Flash-B1 的 rank avg `63405.368 -> 60607.609 ms`，约 `-4.41%`，但 rank max 只从 `63780.597 -> 63048.935 ms`，约 `-1.15%`。同步 MPI 推理更应该看 rank max，因此 B1 对多进程端到端的保守收益约为 `1%` 级别。
+- 8p 的 attention avg `809.599 -> 811.692 ms/block` 基本持平，反而是 FFN avg `1054.937 -> 961.226 ms/block` 变化很大。B1 的代码只改 Flash softmax/P-pack，不应直接优化 FFN，因此这部分更可能来自本轮 rank/NUMA/机器状态波动，不应归因给 B1。
+- 本轮 8p rank 出现明显分层：NUMA8-11 约 `62.7~63.0s`，NUMA12-15 约 `57.7~59.0s`。这说明当前 8p 数据仍需要多轮中位数或最慢 rank 口径，不能只看 rank avg。
+- 8p 日志没有 `block_timing_deep`，因此只能从 1p 深度日志确认 `p_pack=0`；若要论文级表格，建议再跑一组 8p deep-detail 或重复运行取中位数。
+
+下一步建议：
+
+1. 保留 B1：它减少了一个显式 pack 阶段，正确性稳定，并且 1p 有小幅正收益。
+2. 不把 B1 描述为大优化：其核心收益被 direct packed scatter store 抵消了一部分，论文中应写成 FlashAttention 数据流整理的一步。
+3. Phase2D-B2 优先做 Q/K/V 生产者侧预打包：当前 `input_pack_thread_avg≈35 ms/block` 仍来自每个 Q tile 重复 pack K/V tile；更合理的布局是 RoPE 后直接生成按 Flash tile 组织的 Q/K/V packed layout。
+4. softmax 仍是 attention core 主瓶颈：B1 后 1p `softmax_thread_avg≈502 ms/block`，远大于 QK/PV。B2 之后如果还要继续压 attention，应该转向 softmax 向量化/近似 exp/更强的 online softmax+PV 融合，而不是继续微调 SME GEMM。
+5. 多进程性能报告建议同时给 `rank_avg` 和 `rank_max`，同步推理主结论用 `rank_max`，避免被部分 rank 异常变快或变慢误导。
+
+### Phase 2D-B1：Flash softmax 直接输出 P-packed
+
+本次优化只影响 FlashAttention v0 路径，默认 materialized attention core 不变。
+
+代码变更：
+
+- `src/model/sme_model.cpp` 新增 `flash_p_tile_a_packed_offset(row, col)`，显式描述 `P_tile[Br,Bc]` 的 A-pack offset。
+- `run_attention_slice_flash()` 中 online softmax 不再先写 row-major `scratch.p [128,128]`，而是直接写 `scratch.p_packed`。
+- 删除 Flash 路径中的 `pack_a_2way(scratch.p, scratch.p_packed, 128, 128)` 调用。
+
+layout 语义：
+
+```text
+逻辑值:
+  P_tile[row, col]
+
+直接写入:
+  p_packed[(col / 2), row, (col % 2)]
+
+线性 offset:
+  (col / 2) * 2 * Br + 2 * row + (col % 2)
+
+当前 Br=128:
+  (col >> 1) * 256 + 2 * row + (col & 1)
+```
+
+预期影响：
+
+- Flash 路径的 `attn_core_p_pack_thread_avg_ms` 应接近 0。
+- 原本 P pack 的部分写入成本会转移进 `attn_core_softmax_thread_avg_ms`，因为 softmax 循环直接生成 packed 概率。
+- correctness 风险较低，因为 online softmax 的 `m/l/O_acc` 更新顺序没有改变，只改变 `P_tile` 的落址方式。
+- 这个优化不解决 K/V tile 被每个 Q tile 重复 pack 的问题；`input_pack_thread_avg_ms` 仍可能较高，后续需要 Phase2D-B2 在 RoPE/QKV 生产者处直接生成 Flash Q/K/V packed layout。
+
+本地验证：
+
+- `src/model/sme_model.cpp` 在 `FUXI_NOVA_ENABLE_FLASH_ATTENTION=1` 下 `-fsyntax-only` 通过。
+- `src/app/fuxi_nova_one_step.cpp` 在 SME/Flash 宏打开时 `-fsyntax-only` 通过。
+- 本地 non-SME fallback `fuxi_nova_one_step` 构建通过。
+- `git diff --check` 通过。
+
+### Phase 2D-A pack layout 说明文档
+
+新增文档和示意图：
+
+```text
+docs/phase2d_pack_layout.md
+docs/figures/phase2d_pack_layout.svg
+```
+
+记录当前 Attention SME pack 规则：
+
+- Flash v0 没有引入新的 SME pack layout，仍复用 `pack_a_2way` 和 `pack_b_2way`。
+- `pack_a_2way(A[m,k])` 输出逻辑可视为 `out[pair_k, row_m, lane2]`，即 A 的 K 维两列一组，然后按 row 连续。
+- `pack_b_2way(B[k,n])` 输出逻辑可视为 `out[pair_k, col_n, lane2]`，即 B 的 K 维两行一组，然后按 col 连续。
+- materialized attention 每个 `(window, head)` slice 一次性 pack 完整 `Q [640,64]`、`K^T [64,640]`、`V [640,64]` 和 `P [640,640]`。
+- Flash v0 改为按 `Br=Bc=128` tile pack：`Q_tile [128,64]`、`K_tile^T [64,128]`、`V_tile [128,64]`、`P_tile [128,128]`。
+- 因此 Phase2D-A 中 `input_pack` 变慢不是 layout 错误，而是 K/V tile 被每个 Q tile 重新 pack；`p_pack` 变快则来自小 tile cache locality。
+
+### Phase 2D-A 实测分析：FlashAttention v0 对 8p 有收益，1p 收益被非 Attention 波动覆盖
+
+用户拉取日志：
+
+```text
+logs_nova/phase2-d/materialized-1p.log
+logs_nova/phase2-d/v0-1p.log
+logs_nova/phase2-d/v0-8p.log
+```
+
+1p 同 binary 对比，`materialized-1p` 使用 `--flash-attention 0`，`v0-1p` 使用 `--flash-attention 1`，均开启 HBM workspace、36 线程、final reference check：
+
+```text
+materialized-1p:
+  wall                         = 44068.277 ms
+  block_chain                  = 42222.742 ms
+  block avg                    = 1406.118 ms
+  attention avg                =  763.677 ms
+  FFN avg                      =  586.413 ms
+  attention core wall avg      =  597.422 ms
+  softmax thread avg           =  508.637 ms
+  checksum                     = 3247763017.717733
+  rmse/ref_std vs Stage10-C    = 0.008327%
+
+flash-v0-1p:
+  wall                         = 44335.173 ms
+  block_chain                  = 42367.979 ms
+  block avg                    = 1411.396 ms
+  attention avg                =  755.654 ms
+  FFN avg                      =  599.582 ms
+  attention core wall avg      =  589.612 ms
+  softmax thread avg           =  486.624 ms
+  checksum                     = 3247774071.250635
+  rmse/ref_std vs Stage10-C    = 0.008787%
+```
+
+1p 结论：
+
+- Flash v0 的 attention core 实际略快：`597.422 -> 589.612 ms/block`，约 `-1.31%`；attention total `763.677 -> 755.654 ms/block`，约 `-1.05%`。
+- 但整步 wall `44068.277 -> 44335.173 ms`，约 `+0.61%`，不能说 1p 变快。
+- 原因是 attention 每 block 只省约 `8 ms`，30 层合计约 `240 ms`；而本轮 FFN 平均 `586.413 -> 599.582 ms/block`，增加约 `395 ms`，patch embed 也从 `1294.555 ms` 波动到 `1427.078 ms`。这些变化理论上不应由 FlashAttention 直接导致，更像单次运行波动，因此 1p 需要多轮取中位数才能判断小于 1% 的收益。
+- Flash v0 内部分项符合预期：
+  - `input_pack_thread_avg` 从 `10.482` 增到 `35.131 ms`，因为 v0 对每个 Q tile 反复 pack K/V tile。
+  - `qk_thread_avg` 从 `14.567` 降到 `10.398 ms`。
+  - `softmax_thread_avg` 从 `508.637` 降到 `486.624 ms`，约 `-4.33%`。
+  - `p_pack_thread_avg` 从 `33.760` 降到 `19.779 ms`。
+  - `pv_thread_avg` 从 `12.256` 增到 `17.386 ms`，因为 v0 做多个 tile PV，并把 BF16 partial 转 FP32 累加。
+- correctness 健康：Flash v0 无 nonfinite，`rmse/ref_std` 从 materialized 的 `0.008327%` 增到 `0.008787%`，误差略大但仍处于当前 bf16 全流程可接受范围。checksum 改变符合 Flash v0 partial accumulation 顺序和 BF16 partial 舍入预期。
+
+8p 以 Phase2C materialized deep-detail 作为近似基线，对比本轮 `v0-8p`：
+
+```text
+Phase2C materialized 8p:
+  wall avg/min/max     = 66602.091 / 66192.515 / 67496.720 ms
+  block avg            = 2025.479 ms
+  attention avg        =  926.556 ms
+  FFN avg              = 1041.436 ms
+  checksum             = 3247763017.717733
+
+Phase2D Flash v0 8p:
+  wall avg/min/max     = 63405.368 / 63148.944 / 63780.597 ms
+  block avg            = 1921.604 ms
+  attention avg        =  809.599 ms
+  FFN avg              = 1054.937 ms
+  checksum             = 3247774071.250635
+```
+
+8p 结论：
+
+- 8p wall avg 约 `-4.80%`，rank max 约 `-5.51%`，确实有收益。
+- block 平均 `2025.479 -> 1921.604 ms`，约 `-5.13%`。
+- 收益主要来自 attention：`926.556 -> 809.599 ms/block`，约 `-12.62%`；FFN 反而略慢 `+1.30%`。
+- 这与 FlashAttention 的动机一致：8p 同时运行时，materialized attention 的大 `S/P/P_packed` scratch 更容易形成 L2/HBM/DDR 压力；Flash v0 虽然增加小 tile packing 和 PV 调用，但 active tile 工作集更小，因而在多进程下更容易体现收益。
+- 8p rank spread 也改善：Phase2C `rank_max-rank_min = 1304.205 ms`，Flash v0 为 `631.653 ms`。
+
+注意事项：
+
+- 8p 本轮不是严格 apples-to-apples：Phase2C 8p 是 deep-detail 日志，Phase2D 8p 没有 `block_timing_deep`，stdout 开销和构建细节不完全一致。收益方向可信，但若要用于论文表格，应该补一组同 binary、同日志强度、同 `NUMA8-15` 的 `FUXI_NOVA_FLASH_ATTENTION=0` 8p 对照。
+- 当前 Flash v0 没有减少 workspace accounting 中的已分配容量，因为为了 runtime fallback，`AttentionScratch` 仍同时分配 materialized `S/P/P_packed` 和 Flash scratch。现在减少的是运行时 active working set，而不是进程 RSS。若论文要展示 memory footprint 下降，需要增加 Flash-only scratch allocation 或在 memory report 中区分 allocated scratch 与 active scratch。
+
+建议下一步：
+
+1. 先补同 binary 的 8p materialized 对照，确认 `-4% ~ -5%` 不是 logging 差异。
+2. 若 8p 对照仍确认收益，保留 Flash v0 作为论文 ablation。
+3. 后续优化方向优先考虑 Flash-only scratch allocation 和 Flash v1：减少重复 K/V tile packing，或新增 `P_tile @ V_tile` 直接 FP32 accumulate 的 SME kernel。
+
+### Phase 2D-A：Flash Attention v0 接入生产 one-step 路径
+
+本次把 Flash Attention 做成独立 ablation 路径，默认仍保持原 materialized attention core。
+
+代码范围：
+
+- `CMakeLists.txt` 新增 `FUXI_NOVA_ENABLE_FLASH_ATTENTION=ON/OFF`，仅控制是否编译 FlashAttention core。
+- `scripts/compile.sh`、`scripts/run_one_step.sh`、`scripts/run_one_step_mpi.sh` 新增 `FUXI_NOVA_FLASH_ATTENTION=0/1` 运行开关；当运行开关为 1 时，脚本会自动把编译选项打开。
+- `include/fuxi_nova/model_sme.h` 在 attention/core/pipeline/block/one-step runtime 参数中加入 `use_flash_attention`，并给每线程 attention scratch 增加 `o_partial`、`flash_row_max`、`flash_row_sum`、`flash_o_acc`。
+- `src/app/fuxi_nova_one_step.cpp` 支持 CLI `--flash-attention 0|1`，并把 runtime 开关下传到 `DecoderOneStepSmeRuntime`。
+- `src/model/sme_model.cpp` 在 `run_attention_core()` 内部按 `use_flash_attention` 分发；Flash 路径不可用时会显式报错，避免误以为已经启用 Flash。
+
+Flash v0 算法：
+
+- tile 尺寸固定为 `Br=Bc=128`，因为当前窗口 padded token 为 `640=5*128`。
+- 对每个 `(window, head)` slice，按 Q tile 维护 FP32 online softmax 状态 `m[128]`、`l[128]`、`O_acc[128,64]`。
+- 每个 K/V tile 内仍复用现有 `kernels::sme::gemm_4za_packed()`：
+  - `Q_tile @ K_tile^T -> S_tile`
+  - online softmax 生成未归一化 `P_tile`
+  - `P_tile @ V_tile -> O_partial`
+  - `O_partial` 转 FP32 累加进 `O_acc`
+- 结束一个 Q tile 后执行 `O_acc / l`，写回原有 `O_packed [windows, heads, 640, 64] BF16` layout，因此 WO projection 和后续全流程不需要改。
+- 奇数块 shifted last-row mask 沿用现有 hard-coded 语义：最后一行 latitude windows 按上下两段屏蔽，经度方向不屏蔽；Flash 路径不读取 mask 数值本身，只根据 `odd_last_row_mask && is_last_latitude_window(window)` 复现相同列范围。
+
+当前 v0 的预期和风险：
+
+- 预期收益主要来自减少每线程 active `S/P/P_packed` 工作集，而不是减少 QK/PV FLOPs 或 exp 次数。
+- v0 会把单 slice 的 QK/PV 从 2 次大 GEMM 变成 25 次 QK tile GEMM + 25 次 PV tile GEMM；如果 SME 小 GEMM 调用/packing 开销较大，性能可能不升反降。
+- `P_tile @ V_tile` 目前仍使用 BF16 output SME kernel，然后再转 FP32 累加；这比理想 Flash Attention 的 FP32 partial accumulation 多一次 BF16 舍入，必须以后续 target 结果判断误差是否健康。
+- 计时字段暂时复用现有 attention core 字段：`qk`、`softmax`、`p_pack`、`pv`。其中 Flash 路径的 `pv` 包含 PV tile GEMM、BF16 partial 累加和最终归一化写回。
+
+本地验证：
+
+- `c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=1 ... -fsyntax-only src/model/sme_model.cpp` 通过。
+- `c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=1 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=1 ... -fsyntax-only src/app/fuxi_nova_one_step.cpp` 通过。
+- `FUXI_NOVA_ENABLE_SME=OFF` 的本地 `fuxi_nova_one_step` fallback 构建通过。
+- `bash -n scripts/compile.sh`、`bash -n scripts/run_one_step.sh`、`bash -n scripts/run_one_step_mpi.sh` 通过。
+- `git diff --check` 通过。
+
+下一步 target 机验证口径：
+
+1. 先跑 1p + `--check-reference 1`，确认最终 DIDA dump 与 Stage10-C reference 误差健康。
+2. 同一个 Flash-enabled binary 下再跑 `--flash-attention 0`，确认 materialized fallback 性能和历史 Phase2C 接近。
+3. 8p 建议继续使用当前稳定的 `NUMA8-15` 子集，先不做 correctness，只看 wall time、block detail 和 rank 同步性。
+4. 如果 v0 正确但慢，优先判断慢在 small GEMM/packing 还是 softmax；前者转向 row-tiled stepping stone 或 fused streaming kernel，后者转向 SVE/近似 softmax。
+
+### Phase 2D：Flash Attention 当前尺寸算法分析
+
+新增设计文档：
+
+```text
+docs/phase2d_flash_attention_analysis.md
+docs/figures/phase2d_flash_attention.svg
+```
+
+核心分析：
+
+- 当前生产 Attention core 没有全局物化 `S/P [128,24,640,640]`，而是每个 worker 对单个 window-head slice 使用局部 scratch。
+- 但局部 scratch 中 `S/P/P_packed [640,640] BF16` 各约 800 KiB，单 worker 合计约 2.66 MiB，明显超过每核私有 768 KiB L2。
+- Flash Attention 在当前尺寸下的主要价值是把单 slice active working set 降到 tile 级别，例如 `Br=Bc=128` 时约 193 KiB，适合 L2；它不是减少 QK/PV FLOPs，也不会天然减少 exp 次数。
+- Phase 2C deep-detail 显示 1p attention core 中 softmax 约 509.5ms，QK/PV 合计只有约 28.6ms。因此如果 Flash v0 仍用 scalar `std::exp(double)`，不能预期仅靠 Flash 得到数量级提升。
+- 仍建议做 Flash，因为它有明确论文价值：L2/cache affinity、减少大 scratch、online softmax 数据流、为后续 SVE/近似 softmax 和 WO tile-consume 铺路。
+
+建议实现路线：
+
+1. `FUXI_NOVA_ENABLE_FLASH_ATTENTION=ON/OFF` 编译选项，最好同时保留 `--flash-attention 0/1` runtime fallback，便于 ablation 和 correctness bisect。
+2. Phase2D-A：先做真正 online FlashAttention v0，保留 QKV/RoPE/O packed/WO 上层路径，只替换 `run_attention_core()`。
+3. v0 使用 `Br=Bc=128`，用现有 SME GEMM 做 `Q_tile @ K_tile^T` 和 `P_tile @ V_tile`，用 FP32 `m/l/O_acc` 做 online softmax 状态。
+4. v0 风险是小 GEMM 调用增多，以及 `P_tile @ V_tile` 若复用当前 BF16-output SME kernel，会产生 partial BF16 舍入；正确性必须实测。
+5. 如果 v0 小 GEMM 调用开销过大，可补 row-tiled attention 作为 stepping stone；如果 correctness 误差偏大，再做 FP32 accumulation SME kernel。
+
+### Phase 2C deep-detail 结果分析：Attention 内部瓶颈集中在 softmax，8p 下 FFN/W2 变成同等优先级
+
+用户拉取 deep-detail 日志：
+
+```text
+logs_nova/phase2-c/deep-detail-1p.log
+logs_nova/phase2-c/deep-detail-8p.log
+```
+
+运行口径：
+
+```text
+1p:
+  CPU bind=304-339
+  HBM workspace=on, hbm_node=24
+  wall=44887.141ms
+  block_chain=42973.556ms
+  nonfinite=0
+  checksum=3247763017.717733
+
+8p:
+  NUMA list=8-15
+  HBM workspace=on, hbm_node auto
+  wall avg=66602.091ms
+  wall min=66192.515ms
+  wall max=67496.720ms
+  all ranks nonfinite=0
+  all ranks checksum=3247763017.717733
+```
+
+注意：8p 日志中多个 rank 同时写 stdout，`block_timing_deep` 有交错污染；本轮统计对 239 条 deep 行做了字段范围过滤，保留 214 条 clean 记录。8p 的比例结论可信，但后续如果要做正式图表，应改成 per-rank log 或带互斥/汇总输出，避免并发 stdout 破坏单行记录。
+
+1p 的 30 个 block 平均分项：
+
+```text
+attn_total_avg = 773.964ms
+ffn_total_avg  = 601.013ms
+
+Attention:
+  projection   = 111.232ms  (14.35% of attention)
+  rope_pack    =  18.278ms  ( 2.36% of attention)
+  core_wall    = 598.715ms  (77.37% of attention)
+  wo_total     =  45.713ms  ( 5.92% of attention)
+
+Attention core diagnostic:
+  input_pack   =  10.4ms   (~1.74% of core)
+  QK           =  15.4ms   (~2.57% of core)
+  softmax      = 509.5ms   (~85.13% of core)
+  P pack       =  33.9ms   (~5.66% of core)
+  PV           =  13.2ms   (~2.21% of core)
+
+FFN diagnostic:
+  W1           = 136.614ms (~22.75% of FFN)
+  W3           = 133.716ms (~22.24% of FFN)
+  gate         = 152.984ms (~25.50% of FFN)
+  W2           = 188.546ms (~31.32% of FFN)
+```
+
+1p 结论：
+
+- Attention 仍重于 FFN，但 Attention 内部的主要瓶颈不是 SME QK/PV GEMM，而是 scalar/row softmax。QK 与 PV 合计只有约 28.6ms 线程平均量级，即使继续优化 GEMM kernel，对 attention core 的收益上限也很小。
+- QKV projection 仍有约 111ms，占 Attention 约 14.35%，属于第二优先级。未来 `QKV projection -> RoPE -> packed layout` 生产者直出仍有论文价值，但从本轮数据看，它不是当前最大单点。
+- `rope_pack` 约 18ms，已经不是主要矛盾。继续微调 RoPE 的边际收益预计小于 softmax/FFN。
+- FFN 中 W2 最大，gate 次之，W1/W3 也接近。当前 tiled FFN 已经压缩中间内存，但计算/访存压力仍明显。
+- shifted/masked block 没有稳定更慢：本轮 1p `shifted=0` 平均 Attention/FFN 反而略高于 `shifted=1`，说明 mask/shift 不是当前一阶瓶颈。
+
+8p clean 记录平均分项：
+
+```text
+attn_total_avg = 928.743ms
+ffn_total_avg  = 1042.517ms
+
+Attention:
+  projection   = 165.179ms  (17.67% of attention)
+  rope_pack    =  19.080ms  ( 2.06% of attention)
+  core_wall    = 690.204ms  (74.44% of attention)
+  wo_total     =  55.423ms  ( 5.95% of attention)
+
+Attention core diagnostic:
+  input_pack   =  ~14.6ms  (~2.11% of core)
+  QK           =  25.4ms   (~3.68% of core)
+  softmax      = 539.6ms   (~78.29% of core)
+  P pack       =  56.8ms   (~8.21% of core)
+  PV           =  31.3ms   (~4.52% of core)
+
+FFN diagnostic:
+  W1           = 205.937ms (~19.90% of FFN)
+  W3           = 196.156ms (~18.98% of FFN)
+  gate         = 155.014ms (~15.00% of FFN)
+  W2           = 506.147ms (~48.11% of FFN)
+```
+
+8p 结论：
+
+- 多进程下瓶颈明显向 FFN 偏移：FFN 平均约 1042.5ms，已经高于 Attention 的约 928.7ms。论文目标如果强调多进程吞吐，FFN 优化优先级不应低于 Attention。
+- FFN 的 W2 在 8p 下放大最明显：1p W2 约 188.5ms，8p clean 平均约 506.1ms，成为 FFN 内部最大项。这更像是 W2 输入读取、输出写回、权重读取和 die 内共享带宽共同作用，而不是 gate 的 `exp` 单点问题。
+- Attention core 中 softmax 仍是最大项，但从 1p 的约 509.5ms 只涨到 8p 的约 539.6ms；相比之下 QK/PV/P pack 和 projection 都有更明显的多进程放大。这符合此前经验：attention softmax 本身更偏每核局部计算，layout/GEMM/大带宽项在多进程下更敏感。
+- rank 间在稳定 NUMA8-15 子集内没有灾难性长尾：wall `66.19s~67.50s`，spread 约 2.0%。rank6 稍慢，clean 记录中 hot block 平均约 2004.6ms，但仍是正常范围。
+
+优化决策：
+
+1. 短期如果追 1p：优先研究 Attention softmax。方向包括 SVE row softmax、减少 P 物化/pack、重新评估 online/FlashAttention；但此前 fast-exp 精度与收益都不理想，不能直接把近似 exp 作为默认路径。
+2. 短期如果追 8p：优先研究 FFN W2 与 tile 调度。当前 W2 是 8p 最大子项，应考虑更细的 `tile_rows` sweep、W1/W3/gate/W2 的 tile 内流水、W2 输入 layout、以及权重/输入访问对 HBM/DDR 的敏感性。
+3. `QKV projection -> RoPE -> pack` 融合仍值得做，但应定位为 dataflow/layout 融合优化，而不是当前最大性能瓶颈。它更适合作为论文中的“减少冗余 layout 与中间物化”的优化组。
+4. 下一步若继续做 HBM，优先补 scratch/tile arena 的 HBM 管理和 per-rank clean profiling；但当前 HBM v2 后 DDR workspace 已经较小，继续单纯搬大 buffer 的收益会递减。
 
 ### Phase 2C：加入 deep block detail 输出，为下一步优化决策做分项证据
 

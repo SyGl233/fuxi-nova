@@ -1,0 +1,2006 @@
+#!/usr/bin/env python3
+"""Generate performance charts from pulled FuxiNova benchmark logs.
+
+The script intentionally uses only the Python standard library so it can run on
+the local workstation without installing matplotlib.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from statistics import mean
+
+
+@dataclass
+class Phase2Result:
+    name: str
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_avg_ms: float
+    attn_avg_ms: float
+    ffn_avg_ms: float
+    progress_rows: int
+
+
+@dataclass
+class Phase3Result:
+    tile_rows: int
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_avg_ms: float
+    attn_avg_ms: float
+    ffn_avg_ms: float
+    ffn_p95_ms: float
+    w1_ms: float
+    w3_ms: float
+    gate_ms: float
+    w2_ms: float
+    w2_share: float
+    progress_rows: int
+    ffn_summary_rows: int
+
+
+@dataclass
+class Phase3BResult:
+    name: str
+    path: Path
+    gate_pack: int
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_avg_ms: float
+    attn_avg_ms: float
+    ffn_avg_ms: float
+    ffn_p95_ms: float
+    w1_ms: float
+    w3_ms: float
+    gate_ms: float
+    w2_ms: float
+    w2_share: float
+    progress_rows: int
+    ffn_summary_rows: int
+
+
+@dataclass
+class Phase3CResult:
+    name: str
+    path: Path
+    weight_stage: int
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_avg_ms: float
+    attn_avg_ms: float
+    ffn_avg_ms: float
+    ffn_p95_ms: float
+    w1_ms: float
+    w3_ms: float
+    gate_ms: float
+    w2_ms: float
+    w2_share: float
+    stage_ms: float
+    progress_rows: int
+    ffn_summary_rows: int
+    stage_rows: int
+
+
+@dataclass
+class Phase3DResult:
+    name: str
+    path: Path
+    weight_stage: int
+    weight_prefetch: int
+    weight_prefetch_async: int
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_avg_ms: float
+    attn_avg_ms: float
+    ffn_avg_ms: float
+    ffn_p95_ms: float
+    w1_ms: float
+    w3_ms: float
+    gate_ms: float
+    w2_ms: float
+    w2_share: float
+    stage_ms: float
+    prefetch_submit_ms: float
+    prefetch_wait_ms: float
+    prefetch_sync_copy_ms: float
+    prefetch_async_copy_ms: float
+    progress_rows: int
+    ffn_summary_rows: int
+    stage_rows: int
+
+
+@dataclass
+class Phase3EResult:
+    name: str
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_chain_ms: float
+    hbm_capacity_mib: float
+    attention_stage_ms: float
+    ffn_stage_ms: float
+    attention_avg_ms: float
+    attention_projection_ms: float
+    attention_rope_pack_ms: float
+    attention_core_ms: float
+    attention_wo_layout_ms: float
+    attention_wo_projection_ms: float
+    attention_wo_total_ms: float
+    ffn_avg_ms: float
+    ffn_w1_ms: float
+    ffn_w3_ms: float
+    ffn_gate_ms: float
+    ffn_w2_ms: float
+    rank_rows: int
+
+
+@dataclass
+class Phase4AResult:
+    name: str
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_chain_ms: float
+    patch_embed_ms: float
+    const_embed_ms: float
+    deconv_ms: float
+    attention_avg_ms: float
+    attention_projection_ms: float
+    attention_rope_pack_ms: float
+    attention_core_ms: float
+    attention_wo_projection_ms: float
+    ffn_avg_ms: float
+    core_input_pack_ms: float
+    core_qk_ms: float
+    core_softmax_ms: float
+    core_pv_ms: float
+    core_worker_total_ms: float
+    core_wall_ms: float
+    rank_rows: int
+
+
+@dataclass
+class Phase4BResult:
+    name: str
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_chain_ms: float
+    attention_avg_ms: float
+    ffn_avg_ms: float
+    patch_total_ms: float
+    patch_im2col_ms: float
+    patch_gemm_ms: float
+    patch_bias_ms: float
+    patch_layernorm_ms: float
+    patch_gemm_gflops: float
+    const_total_ms: float
+    const_im2col_ms: float
+    const_gemm_ms: float
+    const_bias_ms: float
+    const_layernorm_ms: float
+    const_gemm_gflops: float
+    rank_rows: int
+
+
+@dataclass
+class FuxiCppStage17Result:
+    name: str
+    path: Path
+    mpi_size: int
+    run_time_s: float
+    run_min_s: float
+    run_max_s: float
+    swin_block_ms: float
+    attention_ms: float
+    attention_tiling_ms: float
+    acquire_qkv_ms: float
+    rope_ms: float
+    wo_projection_ms: float
+    mlp_ms: float
+    patch_embed_ms: float
+    const_embed_ms: float
+    acquire_embed_ms: float
+    norm_layer_ms: float
+    pred_layer_ms: float
+
+
+WALL_RE = re.compile(
+    r"one_step_wall_avg_ms rank_avg=([0-9.]+) rank_min=([0-9.]+) rank_max=([0-9.]+)"
+)
+MEASURED_WALL_RE = re.compile(
+    r"rank=(\d+) iter=\d+ measured=yes wall_ms=([0-9.]+)"
+)
+PROGRESS_RE = re.compile(
+    r"rank=(\d+) progress=block_done block=(\d+) shifted=(\d+) "
+    r"elapsed_ms=([0-9.]+) block_ms=([0-9.]+) attn_ms=([0-9.]+) ffn_ms=([0-9.]+)"
+)
+FFN_RE = re.compile(
+    r"rank=(\d+) ffn_timing_summary iter=0 blocks=(\d+) ffn_tiled=(\d+) "
+    r"ffn_tile_rows=(\d+) ffn_avg_ms=([0-9.]+) ffn_min_ms=([0-9.]+) "
+    r"ffn_p50_ms=([0-9.]+) ffn_p95_ms=([0-9.]+) ffn_max_ms=([0-9.]+) "
+    r"ffn_slowest_block=(\d+) ffn_w1_avg_ms=([0-9.]+) ffn_w3_avg_ms=([0-9.]+) "
+    r"ffn_gate_avg_ms=([0-9.]+) ffn_w2_avg_ms=([0-9.]+) "
+    r"ffn_component_sum_avg_ms=([0-9.]+) ffn_w2_component_share=([0-9.]+)"
+)
+FFN_GATE_PACK_RE = re.compile(
+    r"rank=(\d+) ffn_timing_summary iter=0 blocks=(\d+) ffn_tiled=(\d+) "
+    r"ffn_tile_rows=(\d+) ffn_avg_ms=([0-9.]+) ffn_min_ms=([0-9.]+) "
+    r"ffn_p50_ms=([0-9.]+) ffn_p95_ms=([0-9.]+) ffn_max_ms=([0-9.]+) "
+    r"ffn_slowest_block=(\d+) ffn_w1_avg_ms=([0-9.]+) ffn_w3_avg_ms=([0-9.]+) "
+    r"ffn_gate_avg_ms=([0-9.]+) ffn_w2_avg_ms=([0-9.]+) "
+    r"ffn_component_sum_avg_ms=([0-9.]+) ffn_w2_component_share=([0-9.]+) "
+    r"ffn_gate_pack=(\d+)"
+)
+FFN_WEIGHT_STAGE_RE = re.compile(
+    r"rank=(\d+) ffn_timing_summary iter=0 blocks=(\d+) ffn_tiled=(\d+) "
+    r"ffn_tile_rows=(\d+) ffn_avg_ms=([0-9.]+) ffn_min_ms=([0-9.]+) "
+    r"ffn_p50_ms=([0-9.]+) ffn_p95_ms=([0-9.]+) ffn_max_ms=([0-9.]+) "
+    r"ffn_slowest_block=(\d+) ffn_w1_avg_ms=([0-9.]+) ffn_w3_avg_ms=([0-9.]+) "
+    r"ffn_gate_avg_ms=([0-9.]+) ffn_w2_avg_ms=([0-9.]+) "
+    r"ffn_component_sum_avg_ms=([0-9.]+) ffn_w2_component_share=([0-9.]+) "
+    r"ffn_gate_pack=(\d+) ffn_weight_stage=(\d+)(?: ffn_weight_prefetch=(\d+))?"
+    r"(?: ffn_weight_prefetch_async=(\d+))?"
+)
+FFN_STAGE_TIMING_RE = re.compile(
+    r"rank=(\d+) iter=\d+ measured=yes wall_ms=([0-9.]+) "
+    r"block_chain_ms=([0-9.]+) ffn_weight_stage_ms=([0-9.]+)"
+    r"(?: ffn_weight_prefetch_submit_ms=([0-9.]+) "
+    r"ffn_weight_prefetch_wait_ms=([0-9.]+) "
+    r"ffn_weight_prefetch_sync_copy_ms=([0-9.]+)"
+    r"(?: ffn_weight_prefetch_async_copy_ms=([0-9.]+))?)?"
+)
+PHASE3E_ITER_RE = re.compile(r"rank=(\d+) iter=\d+ measured=yes (.*)")
+ATTENTION_SUMMARY_RE = re.compile(r"rank=(\d+) attention_timing_summary (.*)")
+HBM_CAPACITY_RE = re.compile(r'hbm_capacity_mib="([0-9.]+) MiB"')
+
+
+def parse_key_values(line_tail: str) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for key, value in re.findall(r"([A-Za-z0-9_]+)=([0-9.]+)", line_tail):
+        try:
+            values[key] = float(value)
+        except ValueError:
+            continue
+    return values
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(errors="ignore")
+
+
+def maybe_float(value: str | None) -> float | None:
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def parse_wall_seconds(text: str, path: Path) -> tuple[float, float, float]:
+    match = WALL_RE.search(text)
+    if not match:
+        values = []
+        for item in MEASURED_WALL_RE.finditer(text):
+            value = maybe_float(item.group(2))
+            if value is not None:
+                values.append(value / 1000.0)
+        if not values:
+            raise ValueError(f"missing one_step_wall_avg_ms in {path}")
+        return mean(values), min(values), max(values)
+    avg, min_v, max_v = (float(x) / 1000.0 for x in match.groups())
+    return avg, min_v, max_v
+
+
+def parse_progress(text: str) -> list[dict[str, float]]:
+    rows: list[dict[str, float]] = []
+    for match in PROGRESS_RE.finditer(text):
+        elapsed = maybe_float(match.group(4))
+        block_ms = maybe_float(match.group(5))
+        attn_ms = maybe_float(match.group(6))
+        ffn_ms = maybe_float(match.group(7))
+        if elapsed is None or block_ms is None or attn_ms is None or ffn_ms is None:
+            continue
+        rows.append(
+            {
+                "rank": int(match.group(1)),
+                "block": int(match.group(2)),
+                "shifted": int(match.group(3)),
+                "elapsed_ms": elapsed,
+                "block_ms": block_ms,
+                "attn_ms": attn_ms,
+                "ffn_ms": ffn_ms,
+            }
+        )
+    return rows
+
+
+def parse_phase2(logs_root: Path) -> list[Phase2Result]:
+    specs = [
+        ("Materialized", logs_root / "phase2-d" / "materialized-8p-rerun.log"),
+        ("Flash B1", logs_root / "phase2-d" / "flash-original-8p.log"),
+        ("Flash B2 prepack", logs_root / "phase2-d" / "flash-b2-qkv-prepack-8p.log"),
+        ("Flash B3 KV cache", logs_root / "phase2-d" / "flash-b3-kv-cache-8p.log"),
+        ("B3 repeat", logs_root / "phase2-d" / "b3-repeat.log"),
+    ]
+    out: list[Phase2Result] = []
+    for name, path in specs:
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        rows = parse_progress(text)
+        if not rows:
+            raise ValueError(f"missing progress rows in {path}")
+        out.append(
+            Phase2Result(
+                name=name,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_avg_ms=mean(row["block_ms"] for row in rows),
+                attn_avg_ms=mean(row["attn_ms"] for row in rows),
+                ffn_avg_ms=mean(row["ffn_ms"] for row in rows),
+                progress_rows=len(rows),
+            )
+        )
+    return out
+
+
+def parse_phase3(logs_root: Path) -> list[Phase3Result]:
+    out: list[Phase3Result] = []
+    for path in sorted((logs_root / "phase3-a").glob("tile*-8p.log")):
+        tile_match = re.search(r"tile(\d+)-8p", path.name)
+        if not tile_match:
+            continue
+        tile_rows = int(tile_match.group(1))
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        progress = parse_progress(text)
+        ffn_rows = []
+        for match in FFN_RE.finditer(text):
+            ffn_rows.append(
+                {
+                    "rank": int(match.group(1)),
+                    "tile_rows": int(match.group(4)),
+                    "ffn_avg_ms": float(match.group(5)),
+                    "ffn_p95_ms": float(match.group(8)),
+                    "w1_ms": float(match.group(11)),
+                    "w3_ms": float(match.group(12)),
+                    "gate_ms": float(match.group(13)),
+                    "w2_ms": float(match.group(14)),
+                    "w2_share": float(match.group(16)),
+                }
+            )
+        if not progress:
+            raise ValueError(f"missing progress rows in {path}")
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+        out.append(
+            Phase3Result(
+                tile_rows=tile_rows,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_avg_ms=mean(row["block_ms"] for row in progress),
+                attn_avg_ms=mean(row["attn_ms"] for row in progress),
+                ffn_avg_ms=mean(row["ffn_avg_ms"] for row in ffn_rows),
+                ffn_p95_ms=mean(row["ffn_p95_ms"] for row in ffn_rows),
+                w1_ms=mean(row["w1_ms"] for row in ffn_rows),
+                w3_ms=mean(row["w3_ms"] for row in ffn_rows),
+                gate_ms=mean(row["gate_ms"] for row in ffn_rows),
+                w2_ms=mean(row["w2_ms"] for row in ffn_rows),
+                w2_share=mean(row["w2_share"] for row in ffn_rows),
+                progress_rows=len(progress),
+                ffn_summary_rows=len(ffn_rows),
+            )
+        )
+    return sorted(out, key=lambda item: item.tile_rows)
+
+
+def parse_phase3b(logs_root: Path) -> list[Phase3BResult]:
+    specs = [
+        ("baseline", logs_root / "phase3-b" / "baseline-tile512-8p.log"),
+        ("gatepack", logs_root / "phase3-b" / "gatepack-tile512-8p.log"),
+    ]
+    out: list[Phase3BResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        progress = parse_progress(text)
+        ffn_rows = []
+        for match in FFN_GATE_PACK_RE.finditer(text):
+            ffn_rows.append(
+                {
+                    "rank": int(match.group(1)),
+                    "tile_rows": int(match.group(4)),
+                    "ffn_avg_ms": float(match.group(5)),
+                    "ffn_p95_ms": float(match.group(8)),
+                    "w1_ms": float(match.group(11)),
+                    "w3_ms": float(match.group(12)),
+                    "gate_ms": float(match.group(13)),
+                    "w2_ms": float(match.group(14)),
+                    "w2_share": float(match.group(16)),
+                    "gate_pack": int(match.group(17)),
+                }
+            )
+        if not progress:
+            raise ValueError(f"missing progress rows in {path}")
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+        out.append(
+            Phase3BResult(
+                name=name,
+                path=path,
+                gate_pack=round(mean(row["gate_pack"] for row in ffn_rows)),
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_avg_ms=mean(row["block_ms"] for row in progress),
+                attn_avg_ms=mean(row["attn_ms"] for row in progress),
+                ffn_avg_ms=mean(row["ffn_avg_ms"] for row in ffn_rows),
+                ffn_p95_ms=mean(row["ffn_p95_ms"] for row in ffn_rows),
+                w1_ms=mean(row["w1_ms"] for row in ffn_rows),
+                w3_ms=mean(row["w3_ms"] for row in ffn_rows),
+                gate_ms=mean(row["gate_ms"] for row in ffn_rows),
+                w2_ms=mean(row["w2_ms"] for row in ffn_rows),
+                w2_share=mean(row["w2_share"] for row in ffn_rows),
+                progress_rows=len(progress),
+                ffn_summary_rows=len(ffn_rows),
+            )
+        )
+    return out
+
+
+def parse_phase3c(logs_root: Path) -> list[Phase3CResult]:
+    specs = [
+        ("baseline", logs_root / "phase3-c" / "baseline-tile512-8p.log"),
+        ("weightstage", logs_root / "phase3-c" / "weightstage-tile512-8p.log"),
+    ]
+    out: list[Phase3CResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        progress = parse_progress(text)
+        ffn_rows = []
+        for match in FFN_WEIGHT_STAGE_RE.finditer(text):
+            ffn_rows.append(
+                {
+                    "rank": int(match.group(1)),
+                    "tile_rows": int(match.group(4)),
+                    "ffn_avg_ms": float(match.group(5)),
+                    "ffn_p95_ms": float(match.group(8)),
+                    "w1_ms": float(match.group(11)),
+                    "w3_ms": float(match.group(12)),
+                    "gate_ms": float(match.group(13)),
+                    "w2_ms": float(match.group(14)),
+                    "w2_share": float(match.group(16)),
+                    "weight_stage": int(match.group(18)),
+                }
+            )
+        stage_rows = []
+        for match in FFN_STAGE_TIMING_RE.finditer(text):
+            stage_ms = maybe_float(match.group(4))
+            if stage_ms is None:
+                continue
+            stage_rows.append({"rank": int(match.group(1)), "stage_ms": stage_ms})
+        if not progress:
+            raise ValueError(f"missing progress rows in {path}")
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+        out.append(
+            Phase3CResult(
+                name=name,
+                path=path,
+                weight_stage=round(mean(row["weight_stage"] for row in ffn_rows)),
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_avg_ms=mean(row["block_ms"] for row in progress),
+                attn_avg_ms=mean(row["attn_ms"] for row in progress),
+                ffn_avg_ms=mean(row["ffn_avg_ms"] for row in ffn_rows),
+                ffn_p95_ms=mean(row["ffn_p95_ms"] for row in ffn_rows),
+                w1_ms=mean(row["w1_ms"] for row in ffn_rows),
+                w3_ms=mean(row["w3_ms"] for row in ffn_rows),
+                gate_ms=mean(row["gate_ms"] for row in ffn_rows),
+                w2_ms=mean(row["w2_ms"] for row in ffn_rows),
+                w2_share=mean(row["w2_share"] for row in ffn_rows),
+                stage_ms=mean(row["stage_ms"] for row in stage_rows) if stage_rows else 0.0,
+                progress_rows=len(progress),
+                ffn_summary_rows=len(ffn_rows),
+                stage_rows=len(stage_rows),
+            )
+        )
+    return out
+
+
+def parse_phase3d(logs_root: Path) -> list[Phase3DResult]:
+    specs = [
+        ("baseline", logs_root / "phase3-d" / "baseline-tile512-8p.log"),
+        ("syncstage", logs_root / "phase3-d" / "syncstage-tile512-8p.log"),
+        ("prefetchsync", logs_root / "phase3-d" / "prefetchsync-tile512-8p.log"),
+        ("prefetchasync", logs_root / "phase3-d" / "prefetchasync-tile512-8p.log"),
+    ]
+    out: list[Phase3DResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        progress = parse_progress(text)
+        ffn_rows = []
+        for match in FFN_WEIGHT_STAGE_RE.finditer(text):
+            ffn_rows.append(
+                {
+                    "rank": int(match.group(1)),
+                    "tile_rows": int(match.group(4)),
+                    "ffn_avg_ms": float(match.group(5)),
+                    "ffn_p95_ms": float(match.group(8)),
+                    "w1_ms": float(match.group(11)),
+                    "w3_ms": float(match.group(12)),
+                    "gate_ms": float(match.group(13)),
+                    "w2_ms": float(match.group(14)),
+                    "w2_share": float(match.group(16)),
+                    "weight_stage": int(match.group(18)),
+                    "weight_prefetch": int(match.group(19) or 0),
+                    "weight_prefetch_async": int(match.group(20) or 0),
+                }
+            )
+        stage_rows = []
+        for match in FFN_STAGE_TIMING_RE.finditer(text):
+            stage_ms = maybe_float(match.group(4))
+            prefetch_submit_ms = maybe_float(match.group(5))
+            prefetch_wait_ms = maybe_float(match.group(6))
+            prefetch_sync_copy_ms = maybe_float(match.group(7))
+            prefetch_async_copy_ms = maybe_float(match.group(8))
+            if (
+                stage_ms is None
+                or prefetch_submit_ms is None
+                or prefetch_wait_ms is None
+                or prefetch_sync_copy_ms is None
+                or prefetch_async_copy_ms is None
+            ):
+                continue
+            stage_rows.append(
+                {
+                    "rank": int(match.group(1)),
+                    "stage_ms": stage_ms,
+                    "prefetch_submit_ms": prefetch_submit_ms,
+                    "prefetch_wait_ms": prefetch_wait_ms,
+                    "prefetch_sync_copy_ms": prefetch_sync_copy_ms,
+                    "prefetch_async_copy_ms": prefetch_async_copy_ms,
+                }
+            )
+        if not progress:
+            raise ValueError(f"missing progress rows in {path}")
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+        out.append(
+            Phase3DResult(
+                name=name,
+                path=path,
+                weight_stage=round(mean(row["weight_stage"] for row in ffn_rows)),
+                weight_prefetch=round(mean(row["weight_prefetch"] for row in ffn_rows)),
+                weight_prefetch_async=round(mean(row["weight_prefetch_async"] for row in ffn_rows)),
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_avg_ms=mean(row["block_ms"] for row in progress),
+                attn_avg_ms=mean(row["attn_ms"] for row in progress),
+                ffn_avg_ms=mean(row["ffn_avg_ms"] for row in ffn_rows),
+                ffn_p95_ms=mean(row["ffn_p95_ms"] for row in ffn_rows),
+                w1_ms=mean(row["w1_ms"] for row in ffn_rows),
+                w3_ms=mean(row["w3_ms"] for row in ffn_rows),
+                gate_ms=mean(row["gate_ms"] for row in ffn_rows),
+                w2_ms=mean(row["w2_ms"] for row in ffn_rows),
+                w2_share=mean(row["w2_share"] for row in ffn_rows),
+                stage_ms=mean(row["stage_ms"] for row in stage_rows) if stage_rows else 0.0,
+                prefetch_submit_ms=mean(row["prefetch_submit_ms"] for row in stage_rows) if stage_rows else 0.0,
+                prefetch_wait_ms=mean(row["prefetch_wait_ms"] for row in stage_rows) if stage_rows else 0.0,
+                prefetch_sync_copy_ms=mean(row["prefetch_sync_copy_ms"] for row in stage_rows) if stage_rows else 0.0,
+                prefetch_async_copy_ms=mean(row["prefetch_async_copy_ms"] for row in stage_rows) if stage_rows else 0.0,
+                progress_rows=len(progress),
+                ffn_summary_rows=len(ffn_rows),
+                stage_rows=len(stage_rows),
+            )
+        )
+    return out
+
+
+def parse_phase3e(logs_root: Path) -> list[Phase3EResult]:
+    specs = [
+        ("baseline", logs_root / "phase3-e" / "baseline-tile512-8p.log"),
+        ("ffnstage", logs_root / "phase3-e" / "ffnstage-tile512-8p.log"),
+        ("attnstage", logs_root / "phase3-e" / "attnstage-tile512-8p.log"),
+        ("combo", logs_root / "phase3-e" / "combo-tile512-8p.log"),
+    ]
+    out: list[Phase3EResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        iter_rows: list[dict[str, float]] = []
+        attention_rows: list[dict[str, float]] = []
+        ffn_rows: list[dict[str, float]] = []
+        hbm_capacity_mib = 0.0
+        for match in HBM_CAPACITY_RE.finditer(text):
+            hbm_capacity_mib = float(match.group(1))
+            break
+        for match in PHASE3E_ITER_RE.finditer(text):
+            iter_rows.append(parse_key_values(match.group(2)))
+        for match in ATTENTION_SUMMARY_RE.finditer(text):
+            attention_rows.append(parse_key_values(match.group(2)))
+        for match in FFN_WEIGHT_STAGE_RE.finditer(text):
+            ffn_rows.append(
+                {
+                    "ffn_avg_ms": float(match.group(5)),
+                    "ffn_w1_ms": float(match.group(11)),
+                    "ffn_w3_ms": float(match.group(12)),
+                    "ffn_gate_ms": float(match.group(13)),
+                    "ffn_w2_ms": float(match.group(14)),
+                }
+            )
+        if not iter_rows:
+            raise ValueError(f"missing measured iter rows in {path}")
+        if not attention_rows:
+            raise ValueError(f"missing attention_timing_summary rows in {path}")
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+
+        def row_mean(rows: list[dict[str, float]], key: str) -> float:
+            values = [row[key] for row in rows if key in row]
+            return mean(values) if values else 0.0
+
+        out.append(
+            Phase3EResult(
+                name=name,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_chain_ms=row_mean(iter_rows, "block_chain_ms"),
+                hbm_capacity_mib=hbm_capacity_mib,
+                attention_stage_ms=row_mean(iter_rows, "attention_weight_stage_ms"),
+                ffn_stage_ms=row_mean(iter_rows, "ffn_weight_stage_ms"),
+                attention_avg_ms=row_mean(attention_rows, "attention_avg_ms"),
+                attention_projection_ms=row_mean(attention_rows, "attention_projection_avg_ms"),
+                attention_rope_pack_ms=row_mean(attention_rows, "attention_rope_pack_avg_ms"),
+                attention_core_ms=row_mean(attention_rows, "attention_core_wall_avg_ms"),
+                attention_wo_layout_ms=row_mean(attention_rows, "attention_wo_layout_avg_ms"),
+                attention_wo_projection_ms=row_mean(attention_rows, "attention_wo_projection_avg_ms"),
+                attention_wo_total_ms=row_mean(attention_rows, "attention_wo_total_avg_ms"),
+                ffn_avg_ms=row_mean(ffn_rows, "ffn_avg_ms"),
+                ffn_w1_ms=row_mean(ffn_rows, "ffn_w1_ms"),
+                ffn_w3_ms=row_mean(ffn_rows, "ffn_w3_ms"),
+                ffn_gate_ms=row_mean(ffn_rows, "ffn_gate_ms"),
+                ffn_w2_ms=row_mean(ffn_rows, "ffn_w2_ms"),
+                rank_rows=len(iter_rows),
+            )
+        )
+    return out
+
+
+def parse_phase4a(logs_root: Path) -> list[Phase4AResult]:
+    specs = [
+        ("Nova 1p", logs_root / "phase4-a" / "main-tile512-1p.log"),
+        ("Nova 8p", logs_root / "phase4-a" / "main-tile512-8p.log"),
+    ]
+    out: list[Phase4AResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        iter_rows: list[dict[str, float]] = []
+        attention_rows: list[dict[str, float]] = []
+        core_rows: list[dict[str, float]] = []
+        ffn_rows: list[dict[str, float]] = []
+        stage_rows: dict[str, list[float]] = {
+            "patch_embed": [],
+            "const_embed": [],
+            "upper_deconv": [],
+            "lower_deconv": [],
+        }
+        for line in text.splitlines():
+            if re.match(r"rank=\d+ iter=0 measured=yes ", line):
+                iter_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ attention_timing_summary ", line):
+                attention_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ attention_core_timing_summary ", line):
+                core_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ ffn_timing_summary ", line):
+                ffn_rows.append(parse_key_values(line))
+            match = re.match(
+                r"rank=\d+ progress=decoder_([a-z0-9_]+)_done .*stage_ms=([0-9.]+)",
+                line,
+            )
+            if match and match.group(1) in stage_rows:
+                stage_rows[match.group(1)].append(float(match.group(2)))
+        if not iter_rows or not attention_rows or not core_rows or not ffn_rows:
+            raise ValueError(f"missing Phase4A summary rows in {path}")
+
+        def row_mean(rows: list[dict[str, float]], key: str) -> float:
+            values = [row[key] for row in rows if key in row]
+            return mean(values) if values else 0.0
+
+        def stage_mean(name: str) -> float:
+            values = stage_rows[name]
+            return mean(values) if values else 0.0
+
+        out.append(
+            Phase4AResult(
+                name=name,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_chain_ms=row_mean(iter_rows, "block_chain_ms"),
+                patch_embed_ms=stage_mean("patch_embed"),
+                const_embed_ms=stage_mean("const_embed"),
+                deconv_ms=stage_mean("upper_deconv") + stage_mean("lower_deconv"),
+                attention_avg_ms=row_mean(attention_rows, "attention_avg_ms"),
+                attention_projection_ms=row_mean(attention_rows, "attention_projection_avg_ms"),
+                attention_rope_pack_ms=row_mean(attention_rows, "attention_rope_pack_avg_ms"),
+                attention_core_ms=row_mean(attention_rows, "attention_core_wall_avg_ms"),
+                attention_wo_projection_ms=row_mean(attention_rows, "attention_wo_projection_avg_ms"),
+                ffn_avg_ms=row_mean(ffn_rows, "ffn_avg_ms"),
+                core_input_pack_ms=row_mean(core_rows, "input_pack_thread_avg_ms"),
+                core_qk_ms=row_mean(core_rows, "qk_thread_avg_ms"),
+                core_softmax_ms=row_mean(core_rows, "softmax_thread_avg_ms"),
+                core_pv_ms=row_mean(core_rows, "pv_thread_avg_ms"),
+                core_worker_total_ms=row_mean(core_rows, "worker_thread_avg_total_ms"),
+                core_wall_ms=row_mean(core_rows, "core_wall_avg_ms"),
+                rank_rows=len(iter_rows),
+            )
+        )
+    return out
+
+
+def parse_phase4b(logs_root: Path) -> list[Phase4BResult]:
+    specs = [
+        ("Nova 1p", logs_root / "phase4-b" / "main-hbm-tile512-1p.log"),
+        ("Nova 8p", logs_root / "phase4-b" / "main-hbm-tile512-8p.log"),
+        ("Nova DDR 1p", logs_root / "phase4-b" / "main-ddr-tile512-1p.log"),
+        ("Nova DDR 8p", logs_root / "phase4-b" / "main-ddr-tile512-8p.log"),
+    ]
+    out: list[Phase4BResult] = []
+    for name, path in specs:
+        if not path.exists():
+            continue
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        iter_rows: list[dict[str, float]] = []
+        attention_rows: list[dict[str, float]] = []
+        ffn_rows: list[dict[str, float]] = []
+        patch_rows: list[dict[str, float]] = []
+        const_rows: list[dict[str, float]] = []
+
+        for line in text.splitlines():
+            if re.match(r"rank=\d+ iter=0 measured=yes ", line):
+                iter_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ attention_timing_summary ", line):
+                attention_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ ffn_timing_summary ", line):
+                ffn_rows.append(parse_key_values(line))
+            match = re.match(r"rank=\d+ patch_embed_timing_summary .*label=([^ ]+) (.*)", line)
+            if match:
+                row = parse_key_values(match.group(2))
+                if match.group(1) == "patch_dida_direct":
+                    patch_rows.append(row)
+                elif match.group(1) == "const_nchw":
+                    const_rows.append(row)
+
+        if not iter_rows or not attention_rows or not ffn_rows or not patch_rows or not const_rows:
+            raise ValueError(f"missing Phase4B summary rows in {path}")
+
+        def row_mean(rows: list[dict[str, float]], key: str) -> float:
+            values = [row[key] for row in rows if key in row]
+            return mean(values) if values else 0.0
+
+        out.append(
+            Phase4BResult(
+                name=name,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_chain_ms=row_mean(iter_rows, "block_chain_ms"),
+                attention_avg_ms=row_mean(attention_rows, "attention_avg_ms"),
+                ffn_avg_ms=row_mean(ffn_rows, "ffn_avg_ms"),
+                patch_total_ms=row_mean(patch_rows, "total_ms"),
+                patch_im2col_ms=row_mean(patch_rows, "im2col_ms"),
+                patch_gemm_ms=row_mean(patch_rows, "gemm_ms"),
+                patch_bias_ms=row_mean(patch_rows, "bias_ms"),
+                patch_layernorm_ms=row_mean(patch_rows, "layernorm_ms"),
+                patch_gemm_gflops=row_mean(patch_rows, "gemm_gflops"),
+                const_total_ms=row_mean(const_rows, "total_ms"),
+                const_im2col_ms=row_mean(const_rows, "im2col_ms"),
+                const_gemm_ms=row_mean(const_rows, "gemm_ms"),
+                const_bias_ms=row_mean(const_rows, "bias_ms"),
+                const_layernorm_ms=row_mean(const_rows, "layernorm_ms"),
+                const_gemm_gflops=row_mean(const_rows, "gemm_gflops"),
+                rank_rows=len(patch_rows),
+            )
+        )
+    return out
+
+
+def parse_fuxicpp_stage17(logs_root: Path) -> list[FuxiCppStage17Result]:
+    specs = [
+        ("FuxiCpp17A 1p", logs_root / "stage17a" / "9km-1p-rankfile-bf16.log", 1),
+        ("FuxiCpp17B 1p", logs_root / "stage17b" / "9km-1p-rankfile-bf16.log", 1),
+        ("FuxiCpp17A 16p", logs_root / "stage17a" / "9km-16p-rankfile-bf16.log", 16),
+        ("FuxiCpp17B 16p", logs_root / "stage17b" / "9km-16p-rankfile-bf16.log", 16),
+    ]
+    out: list[FuxiCppStage17Result] = []
+    table_re = re.compile(
+        r"(.+?)\s+(\d+)\s+\|\s+([0-9.]+)\s+\|\s+([0-9.]+)\s+\|\s+([0-9.]+)\s+\|\s+([0-9.]+)"
+    )
+    for name, path, mpi_size in specs:
+        if not path.exists():
+            continue
+        rows: dict[str, tuple[int, float, float, float, float]] = {}
+        for line in read_text(path).splitlines():
+            match = table_re.match(line)
+            if not match:
+                continue
+            tag = match.group(1).rstrip()
+            rows[tag] = (
+                int(match.group(2)),
+                float(match.group(3)),
+                float(match.group(4)),
+                float(match.group(5)),
+                float(match.group(6)),
+            )
+        if "Run time" not in rows:
+            raise ValueError(f"missing FuxiCpp summary in {path}")
+
+        def avg(tag: str) -> float:
+            return rows.get(tag, (0, 0.0, 0.0, 0.0, 0.0))[1]
+
+        def mn(tag: str) -> float:
+            return rows.get(tag, (0, 0.0, 0.0, 0.0, 0.0))[3]
+
+        def mx(tag: str) -> float:
+            return rows.get(tag, (0, 0.0, 0.0, 0.0, 0.0))[4]
+
+        out.append(
+            FuxiCppStage17Result(
+                name=name,
+                path=path,
+                mpi_size=mpi_size,
+                run_time_s=avg("Run time") / 1000.0,
+                run_min_s=mn("Run time") / 1000.0,
+                run_max_s=mx("Run time") / 1000.0,
+                swin_block_ms=avg("Swin Block"),
+                attention_ms=avg("Attention"),
+                attention_tiling_ms=avg("Attention Tiling"),
+                acquire_qkv_ms=avg("Acquire QKV"),
+                rope_ms=avg("RoPE"),
+                wo_projection_ms=avg("Wo Projection"),
+                mlp_ms=avg("MLP"),
+                patch_embed_ms=avg("Patch Embed"),
+                const_embed_ms=avg("Const Embed"),
+                acquire_embed_ms=avg("Acquire Embed"),
+                norm_layer_ms=avg("Norm Layer"),
+                pred_layer_ms=avg("Pred Layer"),
+            )
+        )
+    return out
+
+
+class Svg:
+    def __init__(self, width: int, height: int) -> None:
+        self.width = width
+        self.height = height
+        self.parts: list[str] = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+            "<defs>",
+            "<style>",
+            ".title{font:700 24px sans-serif;fill:#172033}",
+            ".subtitle{font:13px sans-serif;fill:#475569}",
+            ".axis{stroke:#334155;stroke-width:1.2}",
+            ".grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}",
+            ".label{font:12px sans-serif;fill:#334155}",
+            ".small{font:11px sans-serif;fill:#64748b}",
+            ".legend{font:12px sans-serif;fill:#243044}",
+            "</style>",
+            "</defs>",
+        ]
+
+    def text(self, x: float, y: float, text: str, cls: str = "label", anchor: str = "start") -> None:
+        self.parts.append(
+            f'<text class="{cls}" x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{html.escape(text)}</text>'
+        )
+
+    def rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        fill: str,
+        stroke: str | None = None,
+        opacity: float | None = None,
+    ) -> None:
+        attrs = [f'x="{x:.1f}"', f'y="{y:.1f}"', f'width="{w:.1f}"', f'height="{h:.1f}"', f'fill="{fill}"']
+        if stroke:
+            attrs.append(f'stroke="{stroke}"')
+        if opacity is not None:
+            attrs.append(f'opacity="{opacity:.3f}"')
+        self.parts.append("<rect " + " ".join(attrs) + "/>")
+
+    def line(self, x1: float, y1: float, x2: float, y2: float, stroke: str, width: float = 1.4, dash: str | None = None) -> None:
+        attrs = [
+            f'x1="{x1:.1f}"',
+            f'y1="{y1:.1f}"',
+            f'x2="{x2:.1f}"',
+            f'y2="{y2:.1f}"',
+            f'stroke="{stroke}"',
+            f'stroke-width="{width:.1f}"',
+        ]
+        if dash:
+            attrs.append(f'stroke-dasharray="{dash}"')
+        self.parts.append("<line " + " ".join(attrs) + "/>")
+
+    def polyline(self, points: list[tuple[float, float]], stroke: str, width: float = 2.4) -> None:
+        points_s = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+        self.parts.append(
+            f'<polyline points="{points_s}" fill="none" stroke="{stroke}" stroke-width="{width:.1f}" stroke-linejoin="round" stroke-linecap="round"/>'
+        )
+
+    def circle(self, x: float, y: float, r: float, fill: str, stroke: str = "white") -> None:
+        self.parts.append(
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.2"/>'
+        )
+
+    def save(self, path: Path) -> None:
+        self.parts.append("</svg>")
+        path.write_text("\n".join(self.parts) + "\n")
+
+
+def nice_upper(value: float, step: float) -> float:
+    return math.ceil(value / step) * step
+
+
+def draw_y_axis(
+    svg: Svg,
+    x: float,
+    y: float,
+    h: float,
+    min_v: float,
+    max_v: float,
+    ticks: int,
+    suffix: str,
+    grid_w: float,
+) -> None:
+    svg.line(x, y, x, y + h, "#334155")
+    svg.line(x, y + h, x + 1, y + h, "#334155")
+    for i in range(ticks + 1):
+        v = min_v + (max_v - min_v) * i / ticks
+        py = y + h - (v - min_v) / (max_v - min_v) * h
+        svg.line(x, py, x + 6, py, "#334155")
+        svg.line(x + 6, py, x + grid_w, py, "#cbd5e1", width=0.8, dash="4 5")
+        svg.text(x - 8, py + 4, f"{v:.0f}{suffix}", "small", "end")
+
+
+def plot_phase2(results: list[Phase2Result], output: Path) -> None:
+    svg = Svg(1320, 760)
+    svg.text(36, 42, "Phase 2D Attention Packing Strategies, 8p NUMA8-15", "title")
+    svg.text(36, 66, "Bars compare whole-step wall time and per-block stage composition from pulled logs.", "subtitle")
+
+    wall_x, wall_y, wall_w, wall_h = 80, 120, 540, 430
+    stack_x, stack_y, stack_w, stack_h = 720, 120, 540, 430
+
+    wall_min = 55.0
+    wall_max = nice_upper(max(r.wall_max_s for r in results), 5.0)
+    draw_y_axis(svg, wall_x, wall_y, wall_h, wall_min, wall_max, 5, "s", wall_w)
+    svg.text(wall_x + 270, wall_y - 28, "whole step wall time", "label", "middle")
+
+    bar_gap = 24
+    group_w = (wall_w - bar_gap * (len(results) - 1)) / len(results)
+    avg_color = "#2563eb"
+    max_color = "#f97316"
+    for i, result in enumerate(results):
+        gx = wall_x + 36 + i * (group_w + bar_gap)
+        bw = group_w * 0.36
+        for j, (value, color, label) in enumerate(
+            [(result.wall_avg_s, avg_color, "avg"), (result.wall_max_s, max_color, "max")]
+        ):
+            x = gx + j * (bw + 5)
+            h = (value - wall_min) / (wall_max - wall_min) * wall_h
+            svg.rect(x, wall_y + wall_h - h, bw, h, color)
+            svg.text(x + bw / 2, wall_y + wall_h - h - 6, f"{value:.1f}", "small", "middle")
+        svg.text(gx + bw + 3, wall_y + wall_h + 20, result.name, "small", "middle")
+    svg.rect(wall_x + 380, wall_y - 40, 14, 14, avg_color)
+    svg.text(wall_x + 400, wall_y - 29, "rank_avg", "legend")
+    svg.rect(wall_x + 480, wall_y - 40, 14, 14, max_color)
+    svg.text(wall_x + 500, wall_y - 29, "rank_max", "legend")
+
+    stack_max = nice_upper(max(r.block_avg_ms for r in results), 250.0)
+    draw_y_axis(svg, stack_x, stack_y, stack_h, 0.0, stack_max, 5, "ms", stack_w)
+    svg.text(stack_x + 270, stack_y - 28, "per-block average composition", "label", "middle")
+    colors = {
+        "attention": "#0f766e",
+        "ffn": "#dc2626",
+        "other": "#94a3b8",
+    }
+    for i, result in enumerate(results):
+        gx = stack_x + 38 + i * (group_w + bar_gap)
+        bw = group_w * 0.58
+        other = max(0.0, result.block_avg_ms - result.attn_avg_ms - result.ffn_avg_ms)
+        parts = [("attention", result.attn_avg_ms), ("ffn", result.ffn_avg_ms), ("other", other)]
+        y_cursor = stack_y + stack_h
+        for name, value in parts:
+            h = value / stack_max * stack_h
+            y_cursor -= h
+            svg.rect(gx, y_cursor, bw, h, colors[name])
+        svg.text(gx + bw / 2, stack_y + stack_h + 20, result.name, "small", "middle")
+        svg.text(gx + bw / 2, y_cursor - 6, f"{result.block_avg_ms:.0f}", "small", "middle")
+    legend_x = stack_x + 330
+    for idx, name in enumerate(["attention", "ffn", "other"]):
+        svg.rect(legend_x + idx * 84, stack_y - 40, 14, 14, colors[name])
+        svg.text(legend_x + idx * 84 + 20, stack_y - 29, name, "legend")
+
+    best = min(results, key=lambda r: r.wall_avg_s)
+    base = results[0]
+    speedup = (base.wall_avg_s - best.wall_avg_s) / base.wall_avg_s * 100.0
+    svg.text(80, 626, f"Best avg wall: {best.name} = {best.wall_avg_s:.2f}s, {speedup:.1f}% faster than materialized.", "label")
+    svg.text(80, 650, "B2 prepack regresses: reducing K/V pack alone is not enough if producer-side writes damage locality.", "label")
+    svg.text(80, 674, "Existing layout diagrams: phase2d_flash_attention.svg and phase2d_pack_layout.svg.", "small")
+    svg.save(output)
+
+
+def plot_phase3_wall(results: list[Phase3Result], output: Path) -> None:
+    svg = Svg(1180, 680)
+    svg.text(36, 42, "Phase 3A FFN tile_rows Sweep, 8p NUMA8-15", "title")
+    svg.text(36, 66, "B3 FlashAttention + HBM workspace; min/max bars show rank spread.", "subtitle")
+
+    x0, y0, w, h = 96, 120, 960, 400
+    y_min = 55.0
+    y_max = nice_upper(max(r.wall_max_s for r in results), 5.0)
+    draw_y_axis(svg, x0, y0, h, y_min, y_max, 5, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+
+    n = len(results)
+    step = w / (n - 1)
+    avg_points = []
+    max_points = []
+    min_points = []
+    for i, result in enumerate(results):
+        x = x0 + i * step
+        def py(value: float) -> float:
+            return y0 + h - (value - y_min) / (y_max - y_min) * h
+        min_y = py(result.wall_min_s)
+        max_y = py(result.wall_max_s)
+        avg_y = py(result.wall_avg_s)
+        svg.line(x, min_y, x, max_y, "#94a3b8", width=5.0)
+        svg.line(x - 9, min_y, x + 9, min_y, "#64748b", width=1.4)
+        svg.line(x - 9, max_y, x + 9, max_y, "#64748b", width=1.4)
+        avg_points.append((x, avg_y))
+        max_points.append((x, max_y))
+        min_points.append((x, min_y))
+        svg.text(x, y0 + h + 24, str(result.tile_rows), "label", "middle")
+        svg.text(x, avg_y - 10, f"{result.wall_avg_s:.1f}s", "small", "middle")
+    svg.polyline(avg_points, "#2563eb", width=3.0)
+    for x, y in avg_points:
+        svg.circle(x, y, 5.0, "#2563eb")
+    svg.text(x0 + w / 2, y0 + h + 54, "tile_rows", "label", "middle")
+    svg.rect(750, 92, 16, 16, "#94a3b8", opacity=0.7)
+    svg.text(774, 105, "rank min/max", "legend")
+    svg.line(880, 100, 920, 100, "#2563eb", width=3.0)
+    svg.circle(900, 100, 5.0, "#2563eb")
+    svg.text(930, 105, "rank_avg", "legend")
+
+    best = min(results, key=lambda r: r.wall_avg_s)
+    worst = max(results, key=lambda r: r.wall_avg_s)
+    delta = (worst.wall_avg_s - best.wall_avg_s) / worst.wall_avg_s * 100.0
+    svg.text(96, 595, f"Best avg wall: tile_rows={best.tile_rows}, {best.wall_avg_s:.2f}s.", "label")
+    svg.text(96, 619, f"tile_rows={worst.tile_rows} is slowest; best vs slowest improves {delta:.1f}%.", "label")
+    svg.text(96, 643, "512/768/1024 are close; 256 is clearly too small and pays more packing/loop overhead.", "small")
+    svg.save(output)
+
+
+def plot_phase3_components(results: list[Phase3Result], output: Path) -> None:
+    svg = Svg(1180, 720)
+    svg.text(36, 42, "Phase 3A FFN Component Breakdown by tile_rows", "title")
+    svg.text(36, 66, "Component values are rank-averaged ffn_timing_summary fields, ms/block.", "subtitle")
+
+    x0, y0, w, h = 96, 120, 960, 420
+    max_total = nice_upper(max(r.w1_ms + r.w3_ms + r.gate_ms + r.w2_ms for r in results), 100.0)
+    draw_y_axis(svg, x0, y0, h, 0.0, max_total, 5, "ms", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+
+    colors = {
+        "W1": "#2563eb",
+        "W3": "#06b6d4",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+    }
+    n = len(results)
+    band = w / n
+    bar_w = band * 0.52
+    for i, result in enumerate(results):
+        x = x0 + band * i + band * 0.24
+        y_cursor = y0 + h
+        parts = [("W1", result.w1_ms), ("W3", result.w3_ms), ("gate", result.gate_ms), ("W2", result.w2_ms)]
+        for name, value in parts:
+            part_h = value / max_total * h
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, colors[name])
+        total = sum(v for _, v in parts)
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{total:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 24, str(result.tile_rows), "label", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 44, f"W2 {result.w2_share * 100:.1f}%", "small", "middle")
+
+    legend_x = 672
+    for idx, name in enumerate(["W1", "W3", "gate", "W2"]):
+        svg.rect(legend_x + idx * 86, 92, 14, 14, colors[name])
+        svg.text(legend_x + idx * 86 + 20, 104, name, "legend")
+    svg.text(96, 616, "W2 remains the largest FFN component for every tile_rows setting.", "label")
+    svg.text(96, 640, "tile_rows=768 has the lowest wall time in this run, but 512/1024 are close enough to need rerun before changing defaults.", "label")
+    svg.save(output)
+
+
+def plot_phase3b(results: list[Phase3BResult], output: Path) -> None:
+    if not results:
+        return
+    svg = Svg(1180, 720)
+    svg.text(36, 42, "Phase 3B W2 gate-pack Fusion, 8p NUMA8-15", "title")
+    svg.text(36, 66, "B3 FlashAttention + HBM workspace + tile_rows=512; lower is better.", "subtitle")
+
+    x0, y0, w, h = 96, 120, 440, 400
+    y_min = 58.0
+    y_max = nice_upper(max(item.wall_max_s for item in results), 2.0)
+    draw_y_axis(svg, x0, y0, h, y_min, y_max, 4, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+    bar_w = 70
+    colors = ["#2563eb", "#0f766e"]
+    for i, item in enumerate(results):
+        x = x0 + 120 + i * 170
+        def py(value: float) -> float:
+            return y0 + h - (value - y_min) / (y_max - y_min) * h
+        svg.line(x + bar_w / 2, py(item.wall_min_s), x + bar_w / 2, py(item.wall_max_s), "#94a3b8", width=5.0)
+        bar_h = (item.wall_avg_s - y_min) / (y_max - y_min) * h
+        svg.rect(x, y0 + h - bar_h, bar_w, bar_h, colors[i % len(colors)])
+        svg.text(x + bar_w / 2, y0 + h - bar_h - 8, f"{item.wall_avg_s:.2f}s", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 24, item.name, "label", "middle")
+    svg.text(x0 + w / 2, y0 - 28, "whole step wall time", "label", "middle")
+
+    sx, sy, sw, sh = 660, 120, 420, 400
+    max_total = nice_upper(max(item.w1_ms + item.w3_ms + item.gate_ms + item.w2_ms for item in results), 100.0)
+    draw_y_axis(svg, sx, sy, sh, 0.0, max_total, 5, "ms", sw)
+    svg.line(sx, sy + sh, sx + sw, sy + sh, "#334155")
+    comp_colors = {
+        "W1": "#2563eb",
+        "W3": "#06b6d4",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+    }
+    for i, item in enumerate(results):
+        x = sx + 105 + i * 170
+        y_cursor = sy + sh
+        for name, value in [("W1", item.w1_ms), ("W3", item.w3_ms), ("gate", item.gate_ms), ("W2", item.w2_ms)]:
+            part_h = value / max_total * sh
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, comp_colors[name])
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{item.ffn_avg_ms:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, sy + sh + 24, item.name, "label", "middle")
+    svg.text(sx + sw / 2, sy - 28, "FFN component timing, ms/block", "label", "middle")
+    for idx, name in enumerate(["W1", "W3", "gate", "W2"]):
+        lx = sx + 60 + idx * 82
+        svg.rect(lx, sy + sh + 58, 14, 14, comp_colors[name])
+        svg.text(lx + 20, sy + sh + 70, name, "legend")
+
+    if len(results) >= 2:
+        base, fused = results[0], results[1]
+        wall_delta = base.wall_avg_s - fused.wall_avg_s
+        ffn_delta = base.ffn_avg_ms - fused.ffn_avg_ms
+        gate_delta = base.gate_ms - fused.gate_ms
+        w2_delta = base.w2_ms - fused.w2_ms
+        svg.text(96, 620, f"Wall delta: {wall_delta:+.3f}s, FFN delta: {ffn_delta:+.1f} ms/block.", "label")
+        svg.text(96, 644, f"Gate improves {gate_delta:+.1f} ms/block, but W2 changes {w2_delta:+.1f} ms/block.", "label")
+        svg.text(96, 668, "Conclusion: current gate-pack removes gate packing cost but does not reduce W2 GEMM bottleneck.", "small")
+    svg.save(output)
+
+
+def plot_phase3c(results: list[Phase3CResult], output: Path) -> None:
+    if not results:
+        return
+    svg = Svg(1180, 760)
+    svg.text(36, 42, "Phase 3C FFN Packed Weight HBM Staging, 8p NUMA8-15", "title")
+    svg.text(36, 66, "B3 FlashAttention + HBM workspace + tile_rows=512; staging copy time is included in block_chain.", "subtitle")
+
+    x0, y0, w, h = 96, 120, 440, 400
+    y_min = max(0.0, math.floor((min(item.wall_min_s for item in results) - 1.0) / 2.0) * 2.0)
+    y_max = nice_upper(max(item.wall_max_s for item in results), 2.0)
+    draw_y_axis(svg, x0, y0, h, y_min, y_max, 4, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+    bar_w = 70
+    colors = ["#2563eb", "#7c3aed"]
+    for i, item in enumerate(results):
+        x = x0 + 120 + i * 170
+
+        def py(value: float) -> float:
+            return y0 + h - (value - y_min) / (y_max - y_min) * h
+
+        svg.line(x + bar_w / 2, py(item.wall_min_s), x + bar_w / 2, py(item.wall_max_s), "#94a3b8", width=5.0)
+        bar_h = (item.wall_avg_s - y_min) / (y_max - y_min) * h
+        svg.rect(x, y0 + h - bar_h, bar_w, bar_h, colors[i % len(colors)])
+        svg.text(x + bar_w / 2, y0 + h - bar_h - 8, f"{item.wall_avg_s:.2f}s", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 24, item.name, "label", "middle")
+    svg.text(x0 + w / 2, y0 - 28, "whole step wall time", "label", "middle")
+
+    sx, sy, sw, sh = 660, 120, 420, 400
+    max_total = nice_upper(
+        max(item.w1_ms + item.w3_ms + item.gate_ms + item.w2_ms + item.stage_ms / 30.0 for item in results),
+        100.0,
+    )
+    draw_y_axis(svg, sx, sy, sh, 0.0, max_total, 5, "ms", sw)
+    svg.line(sx, sy + sh, sx + sw, sy + sh, "#334155")
+    comp_colors = {
+        "stage": "#7c3aed",
+        "W1": "#2563eb",
+        "W3": "#06b6d4",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+    }
+    for i, item in enumerate(results):
+        x = sx + 105 + i * 170
+        y_cursor = sy + sh
+        stage_per_block = item.stage_ms / 30.0
+        for name, value in [
+            ("stage", stage_per_block),
+            ("W1", item.w1_ms),
+            ("W3", item.w3_ms),
+            ("gate", item.gate_ms),
+            ("W2", item.w2_ms),
+        ]:
+            part_h = value / max_total * sh
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, comp_colors[name])
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{item.ffn_avg_ms + stage_per_block:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, sy + sh + 24, item.name, "label", "middle")
+    svg.text(sx + sw / 2, sy - 28, "FFN components + staging copy, ms/block", "label", "middle")
+    for idx, name in enumerate(["stage", "W1", "W3", "gate", "W2"]):
+        lx = sx + 16 + idx * 78
+        svg.rect(lx, sy + sh + 58, 14, 14, comp_colors[name])
+        svg.text(lx + 20, sy + sh + 70, name, "legend")
+
+    if len(results) >= 2:
+        base, staged = results[0], results[1]
+        wall_delta = base.wall_avg_s - staged.wall_avg_s
+        ffn_delta = base.ffn_avg_ms - staged.ffn_avg_ms
+        w2_delta = base.w2_ms - staged.w2_ms
+        svg.text(96, 620, f"Wall delta: {wall_delta:+.3f}s, FFN delta: {ffn_delta:+.1f} ms/block.", "label")
+        svg.text(96, 644, f"W2 delta: {w2_delta:+.1f} ms/block; staging copy cost: {staged.stage_ms:.1f} ms/step.", "label")
+        svg.text(96, 668, "If W1/W3/W2 fall more than staging cost, weight B reads were DDR-bandwidth sensitive.", "small")
+        svg.text(96, 692, "If not, FFN is dominated by compute/kernel locality rather than packed-weight placement.", "small")
+    svg.save(output)
+
+
+def plot_phase3d(results: list[Phase3DResult], output: Path) -> None:
+    if not results:
+        return
+    svg = Svg(1260, 800)
+    svg.text(36, 42, "Phase 3D FFN Weight Prefetch, 8p NUMA8-15", "title")
+    svg.text(36, 66, "Prefetch-sync uses double HBM buffers, but submit is still synchronous memcpy; speedup is expected only after real async backend.", "subtitle")
+
+    x0, y0, w, h = 96, 120, 500, 420
+    y_min = max(0.0, math.floor((min(item.wall_min_s for item in results) - 1.0) / 2.0) * 2.0)
+    y_max = nice_upper(max(item.wall_max_s for item in results), 2.0)
+    draw_y_axis(svg, x0, y0, h, y_min, y_max, 4, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+    colors = {
+        "baseline": "#2563eb",
+        "syncstage": "#7c3aed",
+        "prefetchsync": "#0f766e",
+    }
+    bar_w = 72
+    step = w / max(1, len(results))
+    for i, item in enumerate(results):
+        x = x0 + 64 + i * step
+
+        def py(value: float) -> float:
+            return y0 + h - (value - y_min) / (y_max - y_min) * h
+
+        svg.line(x + bar_w / 2, py(item.wall_min_s), x + bar_w / 2, py(item.wall_max_s), "#94a3b8", width=5.0)
+        bar_h = (item.wall_avg_s - y_min) / (y_max - y_min) * h
+        svg.rect(x, y0 + h - bar_h, bar_w, bar_h, colors.get(item.name, "#475569"))
+        svg.text(x + bar_w / 2, y0 + h - bar_h - 8, f"{item.wall_avg_s:.2f}s", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 24, item.name, "label", "middle")
+    svg.text(x0 + w / 2, y0 - 28, "whole step wall time", "label", "middle")
+
+    sx, sy, sw, sh = 720, 120, 430, 420
+    max_total = nice_upper(
+        max(item.w1_ms + item.w3_ms + item.gate_ms + item.w2_ms + item.stage_ms / 30.0 for item in results),
+        100.0,
+    )
+    draw_y_axis(svg, sx, sy, sh, 0.0, max_total, 5, "ms", sw)
+    svg.line(sx, sy + sh, sx + sw, sy + sh, "#334155")
+    comp_colors = {
+        "stage": "#7c3aed",
+        "W1": "#2563eb",
+        "W3": "#06b6d4",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+    }
+    step2 = sw / max(1, len(results))
+    for i, item in enumerate(results):
+        x = sx + 52 + i * step2
+        y_cursor = sy + sh
+        stage_per_block = item.stage_ms / 30.0
+        for name, value in [
+            ("stage", stage_per_block),
+            ("W1", item.w1_ms),
+            ("W3", item.w3_ms),
+            ("gate", item.gate_ms),
+            ("W2", item.w2_ms),
+        ]:
+            part_h = value / max_total * sh
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, comp_colors[name])
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{item.ffn_avg_ms + stage_per_block:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, sy + sh + 24, item.name, "label", "middle")
+    svg.text(sx + sw / 2, sy - 28, "FFN components + staging/prefetch copy, ms/block", "label", "middle")
+    for idx, name in enumerate(["stage", "W1", "W3", "gate", "W2"]):
+        lx = sx + 20 + idx * 78
+        svg.rect(lx, sy + sh + 58, 14, 14, comp_colors[name])
+        svg.text(lx + 20, sy + sh + 70, name, "legend")
+
+    prefetch_items = [item for item in results if item.weight_prefetch]
+    if prefetch_items:
+        sync_items = [item for item in prefetch_items if not item.weight_prefetch_async]
+        async_items = [item for item in prefetch_items if item.weight_prefetch_async]
+        if sync_items:
+            item = sync_items[0]
+            svg.text(96, 638, f"Prefetch-sync submit={item.prefetch_submit_ms:.1f} ms/step, wait={item.prefetch_wait_ms:.3f} ms/step, sync_copy={item.prefetch_sync_copy_ms:.1f} ms/step.", "label")
+        if async_items:
+            item = async_items[0]
+            svg.text(96, 662, f"Prefetch-async submit={item.prefetch_submit_ms:.3f} ms/step, wait={item.prefetch_wait_ms:.1f} ms/step, async_copy={item.prefetch_async_copy_ms:.1f} ms/step.", "label")
+        else:
+            svg.text(96, 662, "Because submit currently performs memcpy immediately, this chart validates lifecycle/timing, not async overlap.", "label")
+    if len(results) >= 2:
+        base = results[0]
+        best = min(results, key=lambda item: item.wall_avg_s)
+        delta = base.wall_avg_s - best.wall_avg_s
+        svg.text(96, 706, f"Best vs baseline wall delta: {delta:+.3f}s. Real KUPL async should target hiding the copy portion without stealing CPU.", "small")
+    svg.save(output)
+
+
+def plot_phase3e(results: list[Phase3EResult], output: Path) -> None:
+    if not results:
+        return
+    svg = Svg(1400, 900)
+    svg.text(36, 42, "Phase 3E Attention Packed Weight HBM Staging, 8p NUMA8-15", "title")
+    svg.text(
+        36,
+        66,
+        "Attention staging speeds up QKV/Wo projections, but final wall gain is limited by attention core and FFN interaction.",
+        "subtitle",
+    )
+
+    # Panel A: whole-step wall time.
+    x0, y0, w, h = 96, 124, 500, 360
+    y_min = max(0.0, math.floor((min(item.wall_min_s for item in results) - 2.0) / 5.0) * 5.0)
+    y_max = nice_upper(max(item.wall_max_s for item in results), 5.0)
+    draw_y_axis(svg, x0, y0, h, y_min, y_max, 5, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+    wall_colors = {
+        "baseline": "#2563eb",
+        "ffnstage": "#7c3aed",
+        "attnstage": "#0f766e",
+        "combo": "#ea580c",
+    }
+    bar_w = 64
+    step = w / max(1, len(results))
+    for i, item in enumerate(results):
+        x = x0 + 42 + i * step
+
+        def py(value: float) -> float:
+            return y0 + h - (value - y_min) / (y_max - y_min) * h
+
+        svg.line(x + bar_w / 2, py(item.wall_min_s), x + bar_w / 2, py(item.wall_max_s), "#94a3b8", width=5.0)
+        svg.line(x + bar_w / 2 - 9, py(item.wall_min_s), x + bar_w / 2 + 9, py(item.wall_min_s), "#64748b", width=1.2)
+        svg.line(x + bar_w / 2 - 9, py(item.wall_max_s), x + bar_w / 2 + 9, py(item.wall_max_s), "#64748b", width=1.2)
+        bar_h = (item.wall_avg_s - y_min) / (y_max - y_min) * h
+        svg.rect(x, y0 + h - bar_h, bar_w, bar_h, wall_colors.get(item.name, "#475569"))
+        svg.text(x + bar_w / 2, y0 + h - bar_h - 8, f"{item.wall_avg_s:.1f}s", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 24, item.name, "label", "middle")
+    svg.text(x0 + w / 2, y0 - 28, "whole-step wall time", "label", "middle")
+    svg.text(x0 + 324, y0 - 28, "bar=rank_avg, whisker=min/max", "small")
+
+    # Panel B: attention substage stack.
+    ax, ay, aw, ah = 740, 124, 530, 360
+    attn_total_max = nice_upper(
+        max(
+            item.attention_stage_ms / 30.0
+            + item.attention_projection_ms
+            + item.attention_rope_pack_ms
+            + item.attention_core_ms
+            + item.attention_wo_total_ms
+            for item in results
+        ),
+        100.0,
+    )
+    draw_y_axis(svg, ax, ay, ah, 0.0, attn_total_max, 5, "ms", aw)
+    svg.line(ax, ay + ah, ax + aw, ay + ah, "#334155")
+    attn_colors = {
+        "stage": "#a855f7",
+        "QKV": "#2563eb",
+        "RoPE": "#f59e0b",
+        "core": "#0f766e",
+        "Wo": "#dc2626",
+    }
+    step2 = aw / max(1, len(results))
+    for i, item in enumerate(results):
+        x = ax + 48 + i * step2
+        y_cursor = ay + ah
+        parts = [
+            ("stage", item.attention_stage_ms / 30.0),
+            ("QKV", item.attention_projection_ms),
+            ("RoPE", item.attention_rope_pack_ms),
+            ("core", item.attention_core_ms),
+            ("Wo", item.attention_wo_total_ms),
+        ]
+        for name, value in parts:
+            part_h = value / attn_total_max * ah
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, attn_colors[name])
+        total = sum(value for _, value in parts)
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{total:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, ay + ah + 24, item.name, "label", "middle")
+    svg.text(ax + aw / 2, ay - 28, "attention components, ms/block", "label", "middle")
+    for idx, name in enumerate(["stage", "QKV", "RoPE", "core", "Wo"]):
+        lx = ax + 42 + idx * 82
+        svg.rect(lx, ay + ah + 58, 14, 14, attn_colors[name])
+        svg.text(lx + 20, ay + ah + 70, name, "legend")
+
+    # Panel C: FFN substage stack.
+    fx, fy, fw, fh = 96, 602, 1174, 210
+    ffn_total_max = nice_upper(
+        max(
+            item.ffn_stage_ms / 30.0 + item.ffn_w1_ms + item.ffn_w3_ms + item.ffn_gate_ms + item.ffn_w2_ms
+            for item in results
+        ),
+        200.0,
+    )
+    draw_y_axis(svg, fx, fy, fh, 0.0, ffn_total_max, 4, "ms", fw)
+    svg.line(fx, fy + fh, fx + fw, fy + fh, "#334155")
+    ffn_colors = {
+        "stage": "#a855f7",
+        "W1": "#2563eb",
+        "W3": "#06b6d4",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+    }
+    f_step = fw / max(1, len(results))
+    f_bar_w = 98
+    for i, item in enumerate(results):
+        x = fx + 88 + i * f_step
+        y_cursor = fy + fh
+        parts = [
+            ("stage", item.ffn_stage_ms / 30.0),
+            ("W1", item.ffn_w1_ms),
+            ("W3", item.ffn_w3_ms),
+            ("gate", item.ffn_gate_ms),
+            ("W2", item.ffn_w2_ms),
+        ]
+        for name, value in parts:
+            part_h = value / ffn_total_max * fh
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, f_bar_w, part_h, ffn_colors[name])
+        total = sum(value for _, value in parts)
+        svg.text(x + f_bar_w / 2, y_cursor - 8, f"{total:.0f}", "small", "middle")
+        svg.text(x + f_bar_w / 2, fy + fh + 24, item.name, "label", "middle")
+    svg.text(fx + fw / 2, fy - 28, "FFN components + staging copy, ms/block", "label", "middle")
+    for idx, name in enumerate(["stage", "W1", "W3", "gate", "W2"]):
+        lx = fx + 780 + idx * 78
+        svg.rect(lx, fy - 18, 14, 14, ffn_colors[name])
+        svg.text(lx + 20, fy - 6, name, "legend")
+
+    by_name = {item.name: item for item in results}
+    ffnstage = by_name.get("ffnstage")
+    combo = by_name.get("combo")
+    if ffnstage and combo:
+        wall_delta = ffnstage.wall_avg_s - combo.wall_avg_s
+        qkv_delta = ffnstage.attention_projection_ms - combo.attention_projection_ms
+        wo_delta = ffnstage.attention_wo_projection_ms - combo.attention_wo_projection_ms
+        ffn_delta = combo.ffn_avg_ms - ffnstage.ffn_avg_ms
+        rankmax_delta = ffnstage.wall_max_s - combo.wall_max_s
+        svg.text(
+            96,
+            858,
+            f"ffnstage -> combo: wall avg improves {wall_delta:.3f}s, rank max improves {rankmax_delta:.3f}s.",
+            "label",
+        )
+        svg.text(
+            610,
+            858,
+            f"Projection saves {(qkv_delta + wo_delta):.1f} ms/block (QKV {qkv_delta:.1f}, Wo {wo_delta:.1f}); FFN regresses {ffn_delta:.1f} ms/block.",
+            "label",
+        )
+    svg.save(output)
+
+
+def plot_phase4a(
+    phase4a: list[Phase4AResult],
+    fuxicpp: list[FuxiCppStage17Result],
+    output: Path,
+) -> None:
+    if not phase4a:
+        return
+    svg = Svg(1440, 920)
+    svg.text(36, 42, "Phase 4A Attention Core Detail and FuxiCpp Stage17 Comparison", "title")
+    svg.text(
+        36,
+        66,
+        "Nova FlashAttention core is softmax-dominated; compared with FuxiCpp Stage17, Nova's weak links are FFN and patch embed.",
+        "subtitle",
+    )
+
+    nova1 = next((item for item in phase4a if item.name == "Nova 1p"), None)
+    nova8 = next((item for item in phase4a if item.name == "Nova 8p"), None)
+    cpp1 = next((item for item in fuxicpp if item.name == "FuxiCpp17A 1p"), None)
+    cpp16 = next((item for item in fuxicpp if item.name == "FuxiCpp17A 16p"), None)
+
+    # Panel A: whole-step stage composition.
+    cases: list[tuple[str, float, float, float, float, float]] = []
+    if nova1 is not None:
+        other = max(
+            0.0,
+            nova1.wall_avg_s * 1000.0
+            - nova1.block_chain_ms
+            - nova1.patch_embed_ms
+            - nova1.const_embed_ms
+            - nova1.deconv_ms,
+        )
+        cases.append(("Nova 1p", nova1.wall_avg_s, nova1.block_chain_ms, nova1.patch_embed_ms + nova1.const_embed_ms, nova1.deconv_ms, other))
+    if nova8 is not None:
+        other = max(
+            0.0,
+            nova8.wall_avg_s * 1000.0
+            - nova8.block_chain_ms
+            - nova8.patch_embed_ms
+            - nova8.const_embed_ms
+            - nova8.deconv_ms,
+        )
+        cases.append(("Nova 8p", nova8.wall_avg_s, nova8.block_chain_ms, nova8.patch_embed_ms + nova8.const_embed_ms, nova8.deconv_ms, other))
+    if cpp1 is not None:
+        block_chain = cpp1.swin_block_ms * 30.0
+        embed = cpp1.patch_embed_ms + cpp1.const_embed_ms + cpp1.acquire_embed_ms + cpp1.norm_layer_ms
+        pred = cpp1.pred_layer_ms
+        other = max(0.0, cpp1.run_time_s * 1000.0 - block_chain - embed - pred)
+        cases.append(("Cpp17A 1p", cpp1.run_time_s, block_chain, embed, pred, other))
+    if cpp16 is not None:
+        block_chain = cpp16.swin_block_ms * 30.0
+        embed = cpp16.patch_embed_ms + cpp16.const_embed_ms + cpp16.acquire_embed_ms + cpp16.norm_layer_ms
+        pred = cpp16.pred_layer_ms
+        other = max(0.0, cpp16.run_time_s * 1000.0 - block_chain - embed - pred)
+        cases.append(("Cpp17A 16p", cpp16.run_time_s, block_chain, embed, pred, other))
+
+    x0, y0, w, h = 92, 120, 520, 360
+    y_max = nice_upper(max(case[1] for case in cases), 10.0) if cases else 60.0
+    draw_y_axis(svg, x0, y0, h, 0.0, y_max, 5, "s", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+    stage_colors = {
+        "block": "#0f766e",
+        "embed": "#2563eb",
+        "pred": "#ea580c",
+        "other": "#94a3b8",
+    }
+    bar_w = 68
+    step = w / max(1, len(cases))
+    for i, (name, wall_s, block_ms, embed_ms, pred_ms, other_ms) in enumerate(cases):
+        x = x0 + 38 + i * step
+        y_cursor = y0 + h
+        for part, value_ms in [
+            ("other", other_ms),
+            ("pred", pred_ms),
+            ("embed", embed_ms),
+            ("block", block_ms),
+        ]:
+            part_h = (value_ms / 1000.0) / y_max * h
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, stage_colors[part])
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{wall_s:.1f}s", "small", "middle")
+        svg.text(x + bar_w / 2, y0 + h + 22, name, "small", "middle")
+    svg.text(x0 + w / 2, y0 - 28, "whole-step composition", "label", "middle")
+    for idx, (key, label) in enumerate([("block", "Swin blocks"), ("embed", "embed"), ("pred", "pred/deconv"), ("other", "other")]):
+        lx = x0 + 110 + idx * 100
+        svg.rect(lx, y0 + h + 50, 14, 14, stage_colors[key])
+        svg.text(lx + 20, y0 + h + 62, label, "legend")
+
+    # Panel B: Nova FlashAttention core detail.
+    core_cases = [item for item in phase4a if item.name in {"Nova 1p", "Nova 8p"}]
+    cx, cy, cw, ch = 760, 120, 520, 360
+    core_y_max = nice_upper(max(item.core_wall_ms for item in core_cases), 100.0) if core_cases else 600.0
+    draw_y_axis(svg, cx, cy, ch, 0.0, core_y_max, 5, "ms", cw)
+    svg.line(cx, cy + ch, cx + cw, cy + ch, "#334155")
+    core_colors = {
+        "pack": "#2563eb",
+        "QK": "#06b6d4",
+        "softmax": "#dc2626",
+        "PV": "#f59e0b",
+        "gap": "#94a3b8",
+    }
+    step2 = cw / max(1, len(core_cases))
+    bar_w2 = 96
+    for i, item in enumerate(core_cases):
+        x = cx + 110 + i * step2
+        gap = max(
+            0.0,
+            item.core_wall_ms
+            - item.core_input_pack_ms
+            - item.core_qk_ms
+            - item.core_softmax_ms
+            - item.core_pv_ms,
+        )
+        y_cursor = cy + ch
+        for part, value in [
+            ("gap", gap),
+            ("PV", item.core_pv_ms),
+            ("QK", item.core_qk_ms),
+            ("pack", item.core_input_pack_ms),
+            ("softmax", item.core_softmax_ms),
+        ]:
+            part_h = value / core_y_max * ch
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w2, part_h, core_colors[part])
+        svg.text(x + bar_w2 / 2, y_cursor - 8, f"{item.core_wall_ms:.0f}", "small", "middle")
+        svg.text(x + bar_w2 / 2, cy + ch + 22, item.name, "label", "middle")
+    svg.text(cx + cw / 2, cy - 28, "Nova attention core detail, ms/block", "label", "middle")
+    for idx, (key, label) in enumerate([("softmax", "online softmax"), ("pack", "pack"), ("QK", "QK"), ("PV", "PV"), ("gap", "gap")]):
+        lx = cx + 48 + idx * 94
+        svg.rect(lx, cy + ch + 50, 14, 14, core_colors[key])
+        svg.text(lx + 20, cy + ch + 62, label, "legend")
+
+    # Panel C: per-block SwinBlock comparison, 1p.
+    sx, sy, sw, sh = 92, 620, 1188, 210
+    swin_cases: list[tuple[str, float, float, float, float]] = []
+    if nova1 is not None:
+        block_ms = nova1.block_chain_ms / 30.0
+        other = max(0.0, block_ms - nova1.attention_avg_ms - nova1.ffn_avg_ms)
+        swin_cases.append(("Nova 1p", block_ms, nova1.attention_avg_ms, nova1.ffn_avg_ms, other))
+    if cpp1 is not None:
+        other = max(0.0, cpp1.swin_block_ms - cpp1.attention_ms - cpp1.mlp_ms)
+        swin_cases.append(("Cpp17A 1p", cpp1.swin_block_ms, cpp1.attention_ms, cpp1.mlp_ms, other))
+    if nova8 is not None:
+        block_ms = nova8.block_chain_ms / 30.0
+        other = max(0.0, block_ms - nova8.attention_avg_ms - nova8.ffn_avg_ms)
+        swin_cases.append(("Nova 8p", block_ms, nova8.attention_avg_ms, nova8.ffn_avg_ms, other))
+    if cpp16 is not None:
+        other = max(0.0, cpp16.swin_block_ms - cpp16.attention_ms - cpp16.mlp_ms)
+        swin_cases.append(("Cpp17A 16p", cpp16.swin_block_ms, cpp16.attention_ms, cpp16.mlp_ms, other))
+    swin_y_max = nice_upper(max(item[1] for item in swin_cases), 500.0) if swin_cases else 2000.0
+    draw_y_axis(svg, sx, sy, sh, 0.0, swin_y_max, 4, "ms", sw)
+    svg.line(sx, sy + sh, sx + sw, sy + sh, "#334155")
+    swin_colors = {
+        "attention": "#0f766e",
+        "ffn": "#dc2626",
+        "other": "#94a3b8",
+    }
+    step3 = sw / max(1, len(swin_cases))
+    bar_w3 = 92
+    for i, (name, total, attention, ffn, other) in enumerate(swin_cases):
+        x = sx + 88 + i * step3
+        y_cursor = sy + sh
+        for part, value in [("other", other), ("ffn", ffn), ("attention", attention)]:
+            part_h = value / swin_y_max * sh
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w3, part_h, swin_colors[part])
+        svg.text(x + bar_w3 / 2, y_cursor - 8, f"{total:.0f}", "small", "middle")
+        svg.text(x + bar_w3 / 2, sy + sh + 22, name, "small", "middle")
+    svg.text(sx + sw / 2, sy - 28, "SwinBlock per-block composition", "label", "middle")
+    for idx, (key, label) in enumerate([("attention", "attention"), ("ffn", "FFN/MLP"), ("other", "norm/residual/etc")]):
+        lx = sx + 790 + idx * 130
+        svg.rect(lx, sy - 18, 14, 14, swin_colors[key])
+        svg.text(lx + 20, sy - 6, label, "legend")
+
+    if nova1 is not None and cpp1 is not None:
+        svg.text(
+            92,
+            884,
+            f"1p: Nova wall {nova1.wall_avg_s:.2f}s vs FuxiCpp17A {cpp1.run_time_s:.2f}s; Nova Attention core {nova1.attention_core_ms:.1f} ms/block vs Cpp tiling {cpp1.attention_tiling_ms:.1f}.",
+            "label",
+        )
+        svg.text(
+            760,
+            884,
+            f"Nova FFN {nova1.ffn_avg_ms:.1f} ms/block vs Cpp MLP {cpp1.mlp_ms:.1f}; Nova patch embed {nova1.patch_embed_ms:.0f} ms vs Cpp {cpp1.patch_embed_ms:.0f}.",
+            "label",
+        )
+    svg.save(output)
+
+
+def plot_phase4b(
+    phase4b: list[Phase4BResult],
+    fuxicpp: list[FuxiCppStage17Result],
+    output: Path,
+) -> None:
+    if not phase4b:
+        return
+    svg = Svg(1360, 820)
+    svg.text(36, 42, "Phase 4B Patch Embed Detail", "title")
+    svg.text(
+        36,
+        66,
+        "Nova Patch Embed is GEMM-dominated; 8p sharply reduces Patch GEMM throughput.",
+        "subtitle",
+    )
+
+    cpp1 = next((item for item in fuxicpp if item.name == "FuxiCpp17A 1p"), None)
+    cpp16 = next((item for item in fuxicpp if item.name == "FuxiCpp17A 16p"), None)
+
+    # Panel A: Patch DIDA-direct components.
+    px, py, pw, ph = 92, 120, 520, 360
+    patch_y_max = nice_upper(max(item.patch_total_ms for item in phase4b), 1000.0)
+    draw_y_axis(svg, px, py, ph, 0.0, patch_y_max, 5, "ms", pw)
+    svg.line(px, py + ph, px + pw, py + ph, "#334155")
+    colors = {
+        "im2col": "#2563eb",
+        "gemm": "#dc2626",
+        "bias": "#f59e0b",
+        "ln": "#0f766e",
+    }
+    step = pw / max(1, len(phase4b))
+    bar_w = 92
+    for i, item in enumerate(phase4b):
+        x = px + 80 + i * step
+        y_cursor = py + ph
+        for name, value in [
+            ("ln", item.patch_layernorm_ms),
+            ("bias", item.patch_bias_ms),
+            ("im2col", item.patch_im2col_ms),
+            ("gemm", item.patch_gemm_ms),
+        ]:
+            part_h = value / patch_y_max * ph
+            y_cursor -= part_h
+            svg.rect(x, y_cursor, bar_w, part_h, colors[name])
+        svg.text(x + bar_w / 2, y_cursor - 8, f"{item.patch_total_ms:.0f}", "small", "middle")
+        svg.text(x + bar_w / 2, py + ph + 22, item.name, "label", "middle")
+    if cpp1 is not None:
+        line_y = py + ph - cpp1.patch_embed_ms / patch_y_max * ph
+        svg.line(px, line_y, px + pw, line_y, "#111827", width=1.8, dash="6 5")
+        svg.text(px + pw - 4, line_y - 6, f"FuxiCpp17A 1p Patch {cpp1.patch_embed_ms:.0f} ms", "small", "end")
+    if cpp16 is not None:
+        line_y = py + ph - cpp16.patch_embed_ms / patch_y_max * ph
+        svg.line(px, line_y, px + pw, line_y, "#64748b", width=1.4, dash="3 5")
+        svg.text(px + pw - 4, line_y + 14, f"FuxiCpp17A 16p Patch {cpp16.patch_embed_ms:.0f} ms", "small", "end")
+    svg.text(px + pw / 2, py - 28, "Patch DIDA-direct components", "label", "middle")
+    for idx, (key, label) in enumerate([("gemm", "GEMM"), ("im2col", "im2col/preprocess"), ("bias", "bias"), ("ln", "LayerNorm")]):
+        lx = px + 42 + idx * 120
+        svg.rect(lx, py + ph + 50, 14, 14, colors[key])
+        svg.text(lx + 20, py + ph + 62, label, "legend")
+
+    # Panel B: GEMM throughput.
+    gx, gy, gw, gh = 760, 120, 480, 360
+    g_max = nice_upper(max(max(item.patch_gemm_gflops, item.const_gemm_gflops) for item in phase4b), 1000.0)
+    draw_y_axis(svg, gx, gy, gh, 0.0, g_max, 5, "GF/s", gw)
+    svg.line(gx, gy + gh, gx + gw, gy + gh, "#334155")
+    g_step = gw / max(1, len(phase4b))
+    for i, item in enumerate(phase4b):
+        base_x = gx + 70 + i * g_step
+        for offset, value, color, label in [
+            (0, item.patch_gemm_gflops, "#dc2626", "patch"),
+            (44, item.const_gemm_gflops, "#2563eb", "const"),
+        ]:
+            h = value / g_max * gh
+            svg.rect(base_x + offset, gy + gh - h, 34, h, color)
+            svg.text(base_x + offset + 17, gy + gh - h - 8, f"{value/1000.0:.2f}T", "small", "middle")
+        svg.text(base_x + 39, gy + gh + 22, item.name, "label", "middle")
+    svg.text(gx + gw / 2, gy - 28, "SME GEMM throughput", "label", "middle")
+    svg.rect(gx + 150, gy + gh + 50, 14, 14, "#dc2626")
+    svg.text(gx + 170, gy + gh + 62, "patch K=6886", "legend")
+    svg.rect(gx + 290, gy + gh + 50, 14, 14, "#2563eb")
+    svg.text(gx + 310, gy + gh + 62, "const K=486", "legend")
+
+    # Panel C: whole-step/block context.
+    cx, cy, cw, ch = 92, 620, 1148, 120
+    wall_max = nice_upper(max(item.wall_max_s for item in phase4b), 10.0)
+    draw_y_axis(svg, cx, cy, ch, 0.0, wall_max, 2, "s", cw)
+    svg.line(cx, cy + ch, cx + cw, cy + ch, "#334155")
+    c_step = cw / max(1, len(phase4b))
+    for i, item in enumerate(phase4b):
+        x = cx + 100 + i * c_step
+        h = item.wall_avg_s / wall_max * ch
+        svg.rect(x, cy + ch - h, 80, h, "#0f766e")
+        svg.text(x + 40, cy + ch - h - 8, f"{item.wall_avg_s:.1f}s", "small", "middle")
+        svg.text(x + 40, cy + ch + 22, item.name, "label", "middle")
+        svg.text(x + 40, cy + ch + 40, f"block {item.block_chain_ms/1000.0:.1f}s", "small", "middle")
+    svg.text(cx + cw / 2, cy - 28, "whole-step context", "label", "middle")
+
+    nova1 = next((item for item in phase4b if item.name == "Nova 1p"), None)
+    nova8 = next((item for item in phase4b if item.name == "Nova 8p"), None)
+    if nova1 and nova8:
+        slowdown = nova8.patch_gemm_ms / nova1.patch_gemm_ms
+        throughput_drop = nova1.patch_gemm_gflops / nova8.patch_gemm_gflops
+        svg.text(
+            92,
+            794,
+            f"Patch GEMM: 1p {nova1.patch_gemm_ms:.0f} ms ({nova1.patch_gemm_gflops/1000.0:.2f} TF/s) -> 8p {nova8.patch_gemm_ms:.0f} ms ({nova8.patch_gemm_gflops/1000.0:.2f} TF/s).",
+            "label",
+        )
+        svg.text(
+            750,
+            794,
+            f"8p per-rank Patch GEMM is {slowdown:.1f}x slower; throughput drops {throughput_drop:.1f}x. A-pack scratch is 860.8 KiB > 768 KiB L2.",
+            "label",
+        )
+    svg.save(output)
+
+
+def print_tables(
+    phase2: list[Phase2Result],
+    phase3: list[Phase3Result],
+    phase3b: list[Phase3BResult],
+    phase3c: list[Phase3CResult],
+    phase3d: list[Phase3DResult],
+    phase3e: list[Phase3EResult],
+    phase4a: list[Phase4AResult],
+    phase4b: list[Phase4BResult],
+    fuxicpp17: list[FuxiCppStage17Result],
+) -> None:
+    print("Phase2D attention packing")
+    print("name,wall_avg_s,wall_min_s,wall_max_s,block_avg_ms,attn_avg_ms,ffn_avg_ms,progress_rows")
+    for item in phase2:
+        print(
+            f"{item.name},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+            f"{item.block_avg_ms:.1f},{item.attn_avg_ms:.1f},{item.ffn_avg_ms:.1f},{item.progress_rows}"
+        )
+    print()
+    print("Phase3A FFN tile sweep")
+    print("tile_rows,wall_avg_s,wall_min_s,wall_max_s,block_avg_ms,attn_avg_ms,ffn_avg_ms,ffn_p95_ms,w1_ms,w3_ms,gate_ms,w2_ms,w2_share,progress_rows,ffn_summary_rows")
+    for item in phase3:
+        print(
+            f"{item.tile_rows},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+            f"{item.block_avg_ms:.1f},{item.attn_avg_ms:.1f},{item.ffn_avg_ms:.1f},{item.ffn_p95_ms:.1f},"
+            f"{item.w1_ms:.1f},{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
+            f"{item.w2_share * 100:.1f}%,{item.progress_rows},{item.ffn_summary_rows}"
+        )
+    if phase3b:
+        print()
+        print("Phase3B W2 gate-pack fusion")
+        print("name,gate_pack,wall_avg_s,wall_min_s,wall_max_s,block_avg_ms,attn_avg_ms,ffn_avg_ms,ffn_p95_ms,w1_ms,w3_ms,gate_ms,w2_ms,w2_share,progress_rows,ffn_summary_rows")
+        for item in phase3b:
+            print(
+                f"{item.name},{item.gate_pack},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.block_avg_ms:.1f},{item.attn_avg_ms:.1f},{item.ffn_avg_ms:.1f},{item.ffn_p95_ms:.1f},"
+                f"{item.w1_ms:.1f},{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
+                f"{item.w2_share * 100:.1f}%,{item.progress_rows},{item.ffn_summary_rows}"
+            )
+    if phase3c:
+        print()
+        print("Phase3C FFN packed weight HBM staging")
+        print("name,weight_stage,wall_avg_s,wall_min_s,wall_max_s,block_avg_ms,attn_avg_ms,ffn_avg_ms,ffn_p95_ms,w1_ms,w3_ms,gate_ms,w2_ms,w2_share,stage_ms,progress_rows,ffn_summary_rows,stage_rows")
+        for item in phase3c:
+            print(
+                f"{item.name},{item.weight_stage},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.block_avg_ms:.1f},{item.attn_avg_ms:.1f},{item.ffn_avg_ms:.1f},{item.ffn_p95_ms:.1f},"
+                f"{item.w1_ms:.1f},{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
+                f"{item.w2_share * 100:.1f}%,{item.stage_ms:.1f},{item.progress_rows},{item.ffn_summary_rows},{item.stage_rows}"
+            )
+    if phase3d:
+        print()
+        print("Phase3D FFN packed weight prefetch")
+        print("name,weight_stage,weight_prefetch,weight_prefetch_async,wall_avg_s,wall_min_s,wall_max_s,block_avg_ms,attn_avg_ms,ffn_avg_ms,ffn_p95_ms,w1_ms,w3_ms,gate_ms,w2_ms,w2_share,stage_ms,prefetch_submit_ms,prefetch_wait_ms,prefetch_sync_copy_ms,prefetch_async_copy_ms,progress_rows,ffn_summary_rows,stage_rows")
+        for item in phase3d:
+            print(
+                f"{item.name},{item.weight_stage},{item.weight_prefetch},{item.weight_prefetch_async},"
+                f"{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.block_avg_ms:.1f},{item.attn_avg_ms:.1f},{item.ffn_avg_ms:.1f},{item.ffn_p95_ms:.1f},"
+                f"{item.w1_ms:.1f},{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
+                f"{item.w2_share * 100:.1f}%,{item.stage_ms:.1f},{item.prefetch_submit_ms:.1f},"
+                f"{item.prefetch_wait_ms:.3f},{item.prefetch_sync_copy_ms:.1f},{item.prefetch_async_copy_ms:.1f},"
+                f"{item.progress_rows},{item.ffn_summary_rows},{item.stage_rows}"
+            )
+    if phase3e:
+        print()
+        print("Phase3E attention packed weight HBM staging")
+        print("name,wall_avg_s,wall_min_s,wall_max_s,hbm_capacity_mib,block_chain_ms,attention_stage_ms,ffn_stage_ms,attention_avg_ms,attention_projection_ms,attention_core_ms,attention_wo_projection_ms,ffn_avg_ms,ffn_w1_ms,ffn_w3_ms,ffn_gate_ms,ffn_w2_ms,rank_rows")
+        for item in phase3e:
+            print(
+                f"{item.name},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.hbm_capacity_mib:.1f},{item.block_chain_ms:.1f},{item.attention_stage_ms:.1f},"
+                f"{item.ffn_stage_ms:.1f},{item.attention_avg_ms:.1f},{item.attention_projection_ms:.1f},"
+                f"{item.attention_core_ms:.1f},{item.attention_wo_projection_ms:.1f},{item.ffn_avg_ms:.1f},"
+                f"{item.ffn_w1_ms:.1f},{item.ffn_w3_ms:.1f},{item.ffn_gate_ms:.1f},{item.ffn_w2_ms:.1f},"
+                f"{item.rank_rows}"
+            )
+    if phase4a:
+        print()
+        print("Phase4A attention core detail")
+        print("name,wall_avg_s,wall_min_s,wall_max_s,block_chain_ms,patch_embed_ms,const_embed_ms,deconv_ms,attention_avg_ms,attention_projection_ms,attention_rope_pack_ms,attention_core_ms,attention_wo_projection_ms,ffn_avg_ms,core_input_pack_ms,core_qk_ms,core_softmax_ms,core_pv_ms,core_wall_ms,rank_rows")
+        for item in phase4a:
+            print(
+                f"{item.name},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.block_chain_ms:.1f},{item.patch_embed_ms:.1f},{item.const_embed_ms:.1f},"
+                f"{item.deconv_ms:.1f},{item.attention_avg_ms:.1f},{item.attention_projection_ms:.1f},"
+                f"{item.attention_rope_pack_ms:.1f},{item.attention_core_ms:.1f},"
+                f"{item.attention_wo_projection_ms:.1f},{item.ffn_avg_ms:.1f},"
+                f"{item.core_input_pack_ms:.1f},{item.core_qk_ms:.1f},"
+                f"{item.core_softmax_ms:.1f},{item.core_pv_ms:.1f},"
+                f"{item.core_wall_ms:.1f},{item.rank_rows}"
+            )
+    if phase4b:
+        print()
+        print("Phase4B patch embed detail")
+        print("name,wall_avg_s,wall_min_s,wall_max_s,block_chain_ms,attention_avg_ms,ffn_avg_ms,patch_total_ms,patch_im2col_ms,patch_gemm_ms,patch_bias_ms,patch_layernorm_ms,patch_gemm_gflops,const_total_ms,const_im2col_ms,const_gemm_ms,const_bias_ms,const_layernorm_ms,const_gemm_gflops,rank_rows")
+        for item in phase4b:
+            print(
+                f"{item.name},{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.block_chain_ms:.1f},{item.attention_avg_ms:.1f},{item.ffn_avg_ms:.1f},"
+                f"{item.patch_total_ms:.1f},{item.patch_im2col_ms:.1f},{item.patch_gemm_ms:.1f},"
+                f"{item.patch_bias_ms:.1f},{item.patch_layernorm_ms:.1f},{item.patch_gemm_gflops:.1f},"
+                f"{item.const_total_ms:.1f},{item.const_im2col_ms:.1f},{item.const_gemm_ms:.1f},"
+                f"{item.const_bias_ms:.1f},{item.const_layernorm_ms:.1f},{item.const_gemm_gflops:.1f},"
+                f"{item.rank_rows}"
+            )
+    if fuxicpp17:
+        print()
+        print("FuxiCpp Stage17")
+        print("name,mpi_size,run_time_s,run_min_s,run_max_s,swin_block_ms,attention_ms,attention_tiling_ms,acquire_qkv_ms,rope_ms,wo_projection_ms,mlp_ms,patch_embed_ms,const_embed_ms,acquire_embed_ms,norm_layer_ms,pred_layer_ms")
+        for item in fuxicpp17:
+            print(
+                f"{item.name},{item.mpi_size},{item.run_time_s:.3f},{item.run_min_s:.3f},"
+                f"{item.run_max_s:.3f},{item.swin_block_ms:.1f},{item.attention_ms:.1f},"
+                f"{item.attention_tiling_ms:.1f},{item.acquire_qkv_ms:.1f},{item.rope_ms:.1f},"
+                f"{item.wo_projection_ms:.1f},{item.mlp_ms:.1f},{item.patch_embed_ms:.1f},"
+                f"{item.const_embed_ms:.1f},{item.acquire_embed_ms:.1f},{item.norm_layer_ms:.1f},"
+                f"{item.pred_layer_ms:.1f}"
+            )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--logs-root", type=Path, default=Path("../logs_nova"))
+    parser.add_argument("--fuxicpp-logs-root", type=Path, default=Path("../logs"))
+    parser.add_argument("--output-dir", type=Path, default=Path("docs/figures"))
+    args = parser.parse_args()
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    phase2 = parse_phase2(args.logs_root)
+    phase3 = parse_phase3(args.logs_root)
+    phase3b = parse_phase3b(args.logs_root)
+    phase3c = parse_phase3c(args.logs_root)
+    phase3d = parse_phase3d(args.logs_root)
+    phase3e = parse_phase3e(args.logs_root)
+    phase4a = parse_phase4a(args.logs_root)
+    phase4b = parse_phase4b(args.logs_root)
+    fuxicpp17 = parse_fuxicpp_stage17(args.fuxicpp_logs_root)
+    plot_phase2(phase2, args.output_dir / "phase2d_attention_packing_perf_8p.svg")
+    plot_phase3_wall(phase3, args.output_dir / "phase3a_ffn_tile_sweep_wall_8p.svg")
+    plot_phase3_components(phase3, args.output_dir / "phase3a_ffn_tile_sweep_components_8p.svg")
+    plot_phase3b(phase3b, args.output_dir / "phase3b_w2_gate_pack_8p.svg")
+    plot_phase3c(phase3c, args.output_dir / "phase3c_ffn_weight_hbm_stage_8p.svg")
+    plot_phase3d(phase3d, args.output_dir / "phase3d_ffn_weight_prefetch_8p.svg")
+    plot_phase3e(phase3e, args.output_dir / "phase3e_attention_weight_stage_8p.svg")
+    plot_phase4a(phase4a, fuxicpp17, args.output_dir / "phase4a_attention_core_detail.svg")
+    plot_phase4b(phase4b, fuxicpp17, args.output_dir / "phase4b_patch_embed_detail.svg")
+    print_tables(phase2, phase3, phase3b, phase3c, phase3d, phase3e, phase4a, phase4b, fuxicpp17)
+
+
+if __name__ == "__main__":
+    main()

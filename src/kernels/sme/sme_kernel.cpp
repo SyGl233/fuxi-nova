@@ -169,6 +169,98 @@ void sme_gemm_scratch_worker_4za(
     }
 }
 
+__arm_streaming __arm_new("za")
+void sme_gemm_kblocked_accum_worker_4za(
+    int m_begin,
+    int m_end,
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const __bf16* a,
+    int lda,
+    const __bf16* b_packed,
+    __bf16* c,
+    int ldc,
+    __bf16* a_scratch,
+    float* c_accum) {
+    const int vl = svcntw();
+    const svbool_t pg_b16 = svptrue_b16();
+    const svbool_t ph_b16 = svwhilelt_b16(0, vl);
+    const svbool_t pg_f32 = svptrue_b32();
+
+    for (int m0 = m_begin; m0 < m_end; m0 += m_block) {
+        const std::size_t c_accum_elems = static_cast<std::size_t>(m_block) * n;
+        for (std::size_t idx = 0; idx < c_accum_elems; ++idx) {
+            c_accum[idx] = 0.0f;
+        }
+
+        for (int k0 = 0; k0 < k; k0 += k_tile) {
+            int kc = k - k0;
+            if (kc > k_tile) {
+                kc = k_tile;
+            }
+            const int kc_pairs = kc / 2;
+
+            for (int row = 0; row < m_block; ++row) {
+                const __bf16* src = a + static_cast<std::size_t>(m0 + row) * lda + k0;
+                for (int pair = 0; pair < kc_pairs; ++pair) {
+                    a_scratch[static_cast<std::size_t>(pair) * 2 * m_block + 2 * row + 0] = src[2 * pair + 0];
+                    a_scratch[static_cast<std::size_t>(pair) * 2 * m_block + 2 * row + 1] = src[2 * pair + 1];
+                }
+            }
+
+            for (int i = 0; i < m_block; i += 4 * vl) {
+                for (int j = 0; j < n; j += vl) {
+                    svzero_za();
+
+                    for (int kk = 0; kk < kc; kk += 2) {
+                        const svbfloat16_t a0 = svld1_bf16(pg_b16, a_scratch + static_cast<std::size_t>(kk) * m_block + 2 * (i + 0 * vl));
+                        const svbfloat16_t a1 = svld1_bf16(pg_b16, a_scratch + static_cast<std::size_t>(kk) * m_block + 2 * (i + 1 * vl));
+                        const svbfloat16_t a2 = svld1_bf16(pg_b16, a_scratch + static_cast<std::size_t>(kk) * m_block + 2 * (i + 2 * vl));
+                        const svbfloat16_t a3 = svld1_bf16(pg_b16, a_scratch + static_cast<std::size_t>(kk) * m_block + 2 * (i + 3 * vl));
+                        const svbfloat16_t bv = svld1_bf16(pg_b16, b_packed + static_cast<std::size_t>(k0 + kk) * n + 2 * j);
+
+                        svmopa_za32_bf16_m(0, pg_b16, pg_b16, a0, bv);
+                        svmopa_za32_bf16_m(1, pg_b16, pg_b16, a1, bv);
+                        svmopa_za32_bf16_m(2, pg_b16, pg_b16, a2, bv);
+                        svmopa_za32_bf16_m(3, pg_b16, pg_b16, a3, bv);
+                    }
+
+                    for (int r = 0; r < vl; ++r) {
+                        const svfloat32_t row0 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 0, r);
+                        const svfloat32_t row1 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 1, r);
+                        const svfloat32_t row2 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 2, r);
+                        const svfloat32_t row3 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 3, r);
+
+                        float* acc0 = c_accum + static_cast<std::size_t>(i + 0 * vl + r) * n + j;
+                        float* acc1 = c_accum + static_cast<std::size_t>(i + 1 * vl + r) * n + j;
+                        float* acc2 = c_accum + static_cast<std::size_t>(i + 2 * vl + r) * n + j;
+                        float* acc3 = c_accum + static_cast<std::size_t>(i + 3 * vl + r) * n + j;
+
+                        svst1_f32(pg_f32, acc0, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc0), row0));
+                        svst1_f32(pg_f32, acc1, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc1), row1));
+                        svst1_f32(pg_f32, acc2, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc2), row2));
+                        svst1_f32(pg_f32, acc3, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc3), row3));
+                    }
+                }
+            }
+        }
+
+        for (int row = 0; row < m_block; ++row) {
+            for (int j = 0; j < n; j += vl) {
+                const svfloat32_t value =
+                    svld1_f32(pg_f32, c_accum + static_cast<std::size_t>(row) * n + j);
+                const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
+                svst1_bf16(
+                    ph_b16,
+                    c + static_cast<std::size_t>(m0 + row) * ldc + j,
+                    svuzp1_bf16(bf, bf));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 RuntimeInfo query_runtime() {
@@ -395,6 +487,41 @@ void gemm_4za_scratch_packed_b_range(
         c_bf16,
         ldc,
         scratch_bf16);
+}
+
+void gemm_4za_kblocked_accum_packed_b_range(
+    int m_begin,
+    int m_end,
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_rowmajor,
+    int lda,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    std::uint16_t* scratch,
+    float* c_accum) {
+    const auto* a_bf16 = reinterpret_cast<const __bf16*>(a_rowmajor);
+    const auto* b_bf16 = reinterpret_cast<const __bf16*>(b_packed);
+    auto* c_bf16 = reinterpret_cast<__bf16*>(c);
+    auto* scratch_bf16 = reinterpret_cast<__bf16*>(scratch);
+
+    sme_gemm_kblocked_accum_worker_4za(
+        m_begin,
+        m_end,
+        m_block,
+        n,
+        k,
+        k_tile,
+        a_bf16,
+        lda,
+        b_bf16,
+        c_bf16,
+        ldc,
+        scratch_bf16,
+        c_accum);
 }
 
 void pack_a_2way_scratch_workspace(

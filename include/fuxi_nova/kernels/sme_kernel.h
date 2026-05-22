@@ -59,6 +59,21 @@ void gemm_4za_scratch_packed_b_range(
     int ldc,
     std::uint16_t* scratch);
 
+void gemm_4za_kblocked_accum_packed_b_range(
+    int m_begin,
+    int m_end,
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_rowmajor,
+    int lda,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    std::uint16_t* scratch,
+    float* c_accum);
+
 void pack_a_2way_scratch_workspace(
     int m,
     int k,

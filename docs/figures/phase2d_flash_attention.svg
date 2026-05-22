@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="760" viewBox="0 0 1320 760">
+  <defs>
+    <style>
+      .title { font: 700 24px sans-serif; fill: #172033; }
+      .h2 { font: 700 18px sans-serif; fill: #172033; }
+      .text { font: 14px sans-serif; fill: #243044; }
+      .small { font: 12px sans-serif; fill: #475569; }
+      .box { fill: #f8fafc; stroke: #334155; stroke-width: 1.4; rx: 10; }
+      .hot { fill: #fff7ed; stroke: #ea580c; stroke-width: 1.7; rx: 10; }
+      .good { fill: #ecfdf5; stroke: #059669; stroke-width: 1.7; rx: 10; }
+      .state { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; rx: 10; }
+      .warn { fill: #fef2f2; stroke: #dc2626; stroke-width: 1.5; rx: 10; }
+      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .dash { stroke: #64748b; stroke-width: 1.4; fill: none; stroke-dasharray: 6 5; marker-end: url(#arrow); }
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  <text class="title" x="34" y="42">Phase 2D Flash Attention: current materialized slice vs tiled online core</text>
+  <text class="small" x="36" y="68">Fixed shape: windows=128, heads=24, valid tokens=625, padded tokens=640, head_dim=64, slices=3072</text>
+
+  <rect class="box" x="36" y="96" width="590" height="600"/>
+  <text class="h2" x="60" y="128">Current core: per-slice materialized S/P</text>
+
+  <rect class="box" x="72" y="162" width="210" height="56"/>
+  <text class="text" x="92" y="186">Q/K/V packed</text>
+  <text class="small" x="92" y="205">[640,64] BF16 each, 80 KiB</text>
+
+  <rect class="box" x="370" y="162" width="190" height="56"/>
+  <text class="text" x="391" y="186">pack Q, K^T, V</text>
+  <text class="small" x="391" y="205">scratch about 320 KiB</text>
+  <path class="arrow" d="M282 190 C310 190, 337 190, 370 190"/>
+
+  <rect class="hot" x="164" y="262" width="310" height="76"/>
+  <text class="text" x="188" y="291">QK SME GEMM -> S</text>
+  <text class="small" x="188" y="312">S [640,640] BF16 = 800 KiB</text>
+  <path class="arrow" d="M465 218 C465 242, 430 254, 405 262"/>
+
+  <rect class="warn" x="164" y="382" width="310" height="86"/>
+  <text class="text" x="188" y="413">row softmax over full S row</text>
+  <text class="small" x="188" y="434">P [640,640] BF16 = 800 KiB</text>
+  <text class="small" x="188" y="452">Phase2C 1p: softmax avg 509.5 ms/block</text>
+  <path class="arrow" d="M319 338 L319 382"/>
+
+  <rect class="hot" x="164" y="514" width="310" height="76"/>
+  <text class="text" x="188" y="543">pack P, then PV SME GEMM</text>
+  <text class="small" x="188" y="564">P_packed [640,640] BF16 = 800 KiB</text>
+  <path class="arrow" d="M319 468 L319 514"/>
+
+  <rect class="box" x="206" y="628" width="226" height="48"/>
+  <text class="text" x="230" y="657">O [640,64] BF16</text>
+  <path class="arrow" d="M319 590 L319 628"/>
+
+  <text class="small" x="70" y="718">Main issue: one worker scratch is about 2.66 MiB, larger than private 768 KiB L2.</text>
+
+  <rect class="box" x="694" y="96" width="590" height="600"/>
+  <text class="h2" x="718" y="128">Flash core: Br=128, Bc=128 online softmax</text>
+
+  <rect class="box" x="730" y="162" width="210" height="56"/>
+  <text class="text" x="750" y="186">Q/K/V packed</text>
+  <text class="small" x="750" y="205">same input layout, no upper path change</text>
+
+  <rect class="good" x="1018" y="162" width="210" height="56"/>
+  <text class="text" x="1040" y="186">tile loop</text>
+  <text class="small" x="1040" y="205">for q tile and k/v tile</text>
+  <path class="arrow" d="M940 190 C968 190, 990 190, 1018 190"/>
+
+  <rect class="good" x="748" y="266" width="250" height="76"/>
+  <text class="text" x="770" y="294">S_tile = Q_tile @ K_tile^T</text>
+  <text class="small" x="770" y="315">[128,128] BF16 = 32 KiB</text>
+  <path class="arrow" d="M1123 218 C1123 252, 1028 278, 998 292"/>
+
+  <rect class="state" x="1034" y="266" width="202" height="76"/>
+  <text class="text" x="1053" y="294">online state</text>
+  <text class="small" x="1053" y="315">m[128], l[128]</text>
+  <text class="small" x="1053" y="333">O_acc [128,64] FP32</text>
+  <path class="arrow" d="M998 304 L1034 304"/>
+
+  <rect class="good" x="748" y="398" width="250" height="86"/>
+  <text class="text" x="770" y="427">P_tile = exp(S_tile - m_new)</text>
+  <text class="small" x="770" y="448">skip padding and shifted mask</text>
+  <text class="small" x="770" y="466">[128,128] BF16 = 32 KiB</text>
+  <path class="arrow" d="M873 342 L873 398"/>
+
+  <rect class="good" x="1034" y="398" width="202" height="86"/>
+  <text class="text" x="1056" y="427">PV tile</text>
+  <text class="small" x="1056" y="448">P_tile @ V_tile</text>
+  <text class="small" x="1056" y="466">accumulate into O_acc</text>
+  <path class="arrow" d="M998 441 L1034 441"/>
+  <path class="dash" d="M1135 398 C1190 366, 1190 330, 1135 342"/>
+
+  <rect class="box" x="875" y="548" width="238" height="56"/>
+  <text class="text" x="902" y="576">O_tile = O_acc / l</text>
+  <text class="small" x="902" y="595">write O packed [128,64] BF16</text>
+  <path class="arrow" d="M1135 484 C1135 524, 1088 542, 1048 548"/>
+
+  <rect class="state" x="805" y="632" width="376" height="44"/>
+  <text class="text" x="830" y="659">Tile working set about 193 KiB, intended to fit private L2</text>
+  <path class="arrow" d="M994 604 L994 632"/>
+
+  <text class="small" x="730" y="718">Expected: less scratch traffic and better cache locality; exp count is unchanged, so softmax may remain dominant.</text>
+</svg>

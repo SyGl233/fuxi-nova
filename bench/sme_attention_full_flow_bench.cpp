@@ -146,6 +146,10 @@ struct AttentionScratch {
     std::vector<std::uint16_t> p;
     std::vector<std::uint16_t> p_packed;
     std::vector<float> softmax_scratch;
+    std::vector<std::uint16_t> o_partial;
+    std::vector<float> flash_row_max;
+    std::vector<float> flash_row_sum;
+    std::vector<float> flash_o_acc;
 
     AttentionScratch()
         : q_packed(static_cast<std::size_t>(kPaddedTokens) * kHeadDim),
@@ -155,8 +159,34 @@ struct AttentionScratch {
           s(static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens),
           p(static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens),
           p_packed(static_cast<std::size_t>(kPaddedTokens) * kPaddedTokens),
-          softmax_scratch(kValidTokens) {}
+          softmax_scratch(kValidTokens),
+          o_partial(static_cast<std::size_t>(fuxi_nova::StaticConfig::kAttnTile) *
+                    kHeadDim),
+          flash_row_max(fuxi_nova::StaticConfig::kAttnTile),
+          flash_row_sum(fuxi_nova::StaticConfig::kAttnTile),
+          flash_o_acc(static_cast<std::size_t>(fuxi_nova::StaticConfig::kAttnTile) *
+                      kHeadDim) {}
 };
+
+#if FUXI_NOVA_ENABLE_SME
+fuxi_nova::model::sme::AttentionCoreScratchView make_attention_core_scratch_view(
+    AttentionScratch& scratch) {
+    return fuxi_nova::model::sme::AttentionCoreScratchView{
+        scratch.q_packed.data(),
+        scratch.kt_rowmajor.data(),
+        scratch.kt_packed.data(),
+        scratch.v_packed.data(),
+        scratch.s.data(),
+        scratch.p.data(),
+        scratch.p_packed.data(),
+        scratch.softmax_scratch.data(),
+        scratch.o_partial.data(),
+        scratch.flash_row_max.data(),
+        scratch.flash_row_sum.data(),
+        scratch.flash_o_acc.data(),
+    };
+}
+#endif
 
 struct SoftmaxDiagStats {
     std::uint64_t sampled = 0;
@@ -1324,16 +1354,7 @@ AttentionTimings run_attention_core_sme(
     for (int tid = 0; tid < team.size(); ++tid) {
         AttentionScratch& scratch = scratch_by_thread[static_cast<std::size_t>(tid)];
         scratch_views[static_cast<std::size_t>(tid)] =
-            fuxi_nova::model::sme::AttentionCoreScratchView{
-                scratch.q_packed.data(),
-                scratch.kt_rowmajor.data(),
-                scratch.kt_packed.data(),
-                scratch.v_packed.data(),
-                scratch.s.data(),
-                scratch.p.data(),
-                scratch.p_packed.data(),
-                scratch.softmax_scratch.data(),
-            };
+            make_attention_core_scratch_view(scratch);
     }
 
     const fuxi_nova::model::sme::AttentionCoreSmeTimings production_timings =
@@ -1439,16 +1460,7 @@ PipelineTimings run_sme_full_flow(
                         post.k.data(),
                         post.v.data(),
                     },
-                    fuxi_nova::model::sme::AttentionCoreScratchView{
-                        attention.q_packed.data(),
-                        attention.kt_rowmajor.data(),
-                        attention.kt_packed.data(),
-                        attention.v_packed.data(),
-                        attention.s.data(),
-                        attention.p.data(),
-                        attention.p_packed.data(),
-                        attention.softmax_scratch.data(),
-                    },
+                    make_attention_core_scratch_view(attention),
                 };
         }
 
@@ -2056,16 +2068,7 @@ BlockTimings run_sme_block_flow_window_major(
                         post.k.data(),
                         post.v.data(),
                     },
-                    fuxi_nova::model::sme::AttentionCoreScratchView{
-                        attention.q_packed.data(),
-                        attention.kt_rowmajor.data(),
-                        attention.kt_packed.data(),
-                        attention.v_packed.data(),
-                        attention.s.data(),
-                        attention.p.data(),
-                        attention.p_packed.data(),
-                        attention.softmax_scratch.data(),
-                    },
+                    make_attention_core_scratch_view(attention),
                 };
         }
 
@@ -6341,16 +6344,7 @@ int run_stage10a_decoder_full_flow_mode(int argc, char** argv) {
                     post.k.data(),
                     post.v.data(),
                 },
-                fuxi_nova::model::sme::AttentionCoreScratchView{
-                    attention.q_packed.data(),
-                    attention.kt_rowmajor.data(),
-                    attention.kt_packed.data(),
-                    attention.v_packed.data(),
-                    attention.s.data(),
-                    attention.p.data(),
-                    attention.p_packed.data(),
-                    attention.softmax_scratch.data(),
-                },
+                make_attention_core_scratch_view(attention),
             };
     }
 
@@ -7355,16 +7349,7 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
                     post.k.data(),
                     post.v.data(),
                 },
-                fuxi_nova::model::sme::AttentionCoreScratchView{
-                    attention.q_packed.data(),
-                    attention.kt_rowmajor.data(),
-                    attention.kt_packed.data(),
-                    attention.v_packed.data(),
-                    attention.s.data(),
-                    attention.p.data(),
-                    attention.p_packed.data(),
-                    attention.softmax_scratch.data(),
-                },
+                make_attention_core_scratch_view(attention),
             };
     }
 

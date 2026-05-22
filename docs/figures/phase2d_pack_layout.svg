@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="980" viewBox="0 0 1500 980">
+  <defs>
+    <style>
+      .title { font: 700 25px sans-serif; fill: #172033; }
+      .h2 { font: 700 18px sans-serif; fill: #172033; }
+      .text { font: 14px sans-serif; fill: #243044; }
+      .small { font: 12px sans-serif; fill: #475569; }
+      .tiny { font: 11px sans-serif; fill: #64748b; }
+      .box { fill: #f8fafc; stroke: #334155; stroke-width: 1.4; rx: 10; }
+      .a { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; rx: 10; }
+      .b { fill: #ecfdf5; stroke: #059669; stroke-width: 1.5; rx: 10; }
+      .hot { fill: #fff7ed; stroke: #ea580c; stroke-width: 1.6; rx: 10; }
+      .state { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.4; rx: 10; }
+      .warn { fill: #fef2f2; stroke: #dc2626; stroke-width: 1.4; rx: 10; }
+      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .dash { stroke: #64748b; stroke-width: 1.3; fill: none; stroke-dasharray: 6 5; marker-end: url(#arrow); }
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569" />
+    </marker>
+  </defs>
+
+  <text class="title" x="34" y="42">Phase 2D Attention Pack Layout: materialized vs Flash v0</text>
+  <text class="small" x="36" y="68">Fixed shape per window-head slice: Q/K/V [640,64], valid tokens=625, padded tokens=640, Flash tile Br=Bc=128</text>
+
+  <rect class="box" x="36" y="92" width="1428" height="168"/>
+  <text class="h2" x="58" y="124">SME 2-way pack primitive</text>
+
+  <rect class="a" x="64" y="148" width="390" height="80"/>
+  <text class="text" x="86" y="176">pack_a_2way(A[m,k])</text>
+  <text class="small" x="86" y="198">row-major A -> out[pair_k, row_m, lane2]</text>
+  <text class="tiny" x="86" y="216">linear: a00 a01, a10 a11, ..., a02 a03, a12 a13, ...</text>
+
+  <rect class="b" x="510" y="148" width="390" height="80"/>
+  <text class="text" x="532" y="176">pack_b_2way(B[k,n])</text>
+  <text class="small" x="532" y="198">row-major B -> out[pair_k, col_n, lane2]</text>
+  <text class="tiny" x="532" y="216">linear: b00 b10, b01 b11, ..., b20 b30, b21 b31, ...</text>
+
+  <rect class="state" x="956" y="148" width="450" height="80"/>
+  <text class="text" x="978" y="176">Why 2-way?</text>
+  <text class="small" x="978" y="198">bf16 values are consumed as K-dimension pairs.</text>
+  <text class="small" x="978" y="216">This matches SME bf16 outer-product accumulation into fp32 ZA.</text>
+
+  <rect class="box" x="36" y="298" width="690" height="610"/>
+  <text class="h2" x="58" y="330">Materialized core: one full pack per slice</text>
+  <text class="small" x="58" y="352">QK: [640,64] @ [64,640] -> S [640,640]</text>
+  <text class="small" x="58" y="370">PV: [640,640] @ [640,64] -> O [640,64]</text>
+
+  <rect class="box" x="70" y="410" width="160" height="56"/>
+  <text class="text" x="94" y="434">Q [640,64]</text>
+  <text class="tiny" x="94" y="452">token-major</text>
+
+  <rect class="a" x="286" y="410" width="190" height="56"/>
+  <text class="text" x="305" y="433">Q A-pack</text>
+  <text class="tiny" x="305" y="452">[32,640,2]</text>
+  <path class="arrow" d="M230 438 L286 438"/>
+
+  <rect class="box" x="70" y="496" width="160" height="56"/>
+  <text class="text" x="94" y="520">K [640,64]</text>
+  <text class="tiny" x="94" y="538">token-major</text>
+
+  <rect class="box" x="286" y="496" width="190" height="56"/>
+  <text class="text" x="305" y="519">transpose K^T</text>
+  <text class="tiny" x="305" y="538">[64,640]</text>
+  <path class="arrow" d="M230 524 L286 524"/>
+
+  <rect class="b" x="526" y="496" width="160" height="56"/>
+  <text class="text" x="545" y="519">K B-pack</text>
+  <text class="tiny" x="545" y="538">[32,640,2]</text>
+  <path class="arrow" d="M476 524 L526 524"/>
+
+  <rect class="hot" x="250" y="598" width="270" height="66"/>
+  <text class="text" x="286" y="624">SME QK -> S</text>
+  <text class="tiny" x="286" y="644">S [640,640] BF16 = 800 KiB</text>
+  <path class="arrow" d="M380 466 L380 598"/>
+  <path class="arrow" d="M606 552 C606 585, 550 612, 520 622"/>
+
+  <rect class="warn" x="250" y="706" width="270" height="66"/>
+  <text class="text" x="286" y="732">softmax full rows -> P</text>
+  <text class="tiny" x="286" y="752">P [640,640] BF16 = 800 KiB</text>
+  <path class="arrow" d="M385 664 L385 706"/>
+
+  <rect class="a" x="70" y="814" width="190" height="56"/>
+  <text class="text" x="91" y="837">P A-pack</text>
+  <text class="tiny" x="91" y="856">[320,640,2]</text>
+  <path class="arrow" d="M250 742 C205 742, 165 772, 165 814"/>
+
+  <rect class="box" x="306" y="814" width="150" height="56"/>
+  <text class="text" x="332" y="837">V [640,64]</text>
+  <text class="tiny" x="332" y="856">token-major</text>
+
+  <rect class="b" x="506" y="814" width="180" height="56"/>
+  <text class="text" x="529" y="837">V B-pack</text>
+  <text class="tiny" x="529" y="856">[320,64,2]</text>
+  <path class="arrow" d="M456 842 L506 842"/>
+
+  <path class="arrow" d="M260 842 C330 895, 500 895, 596 870"/>
+  <text class="tiny" x="345" y="898">PV -> O [640,64]</text>
+
+  <rect class="box" x="774" y="298" width="690" height="610"/>
+  <text class="h2" x="796" y="330">Flash v0 after B1: same Q/K/V pack, direct P-pack</text>
+  <text class="small" x="796" y="352">Outer loop: qb = 0,128,256,384,512</text>
+  <text class="small" x="796" y="370">Inner loop: kb = 0,128,256,384,512</text>
+
+  <rect class="box" x="810" y="410" width="170" height="56"/>
+  <text class="text" x="832" y="434">Q_tile [128,64]</text>
+  <text class="tiny" x="832" y="452">Q[qb:qb+128]</text>
+
+  <rect class="a" x="1038" y="410" width="190" height="56"/>
+  <text class="text" x="1058" y="433">Q_tile A-pack</text>
+  <text class="tiny" x="1058" y="452">[32,128,2]</text>
+  <path class="arrow" d="M980 438 L1038 438"/>
+
+  <rect class="box" x="810" y="496" width="170" height="56"/>
+  <text class="text" x="832" y="520">K_tile [128,64]</text>
+  <text class="tiny" x="832" y="538">K[kb:kb+128]</text>
+
+  <rect class="box" x="1038" y="496" width="190" height="56"/>
+  <text class="text" x="1058" y="519">transpose K_tile^T</text>
+  <text class="tiny" x="1058" y="538">[64,128]</text>
+  <path class="arrow" d="M980 524 L1038 524"/>
+
+  <rect class="b" x="1276" y="496" width="150" height="56"/>
+  <text class="text" x="1294" y="519">K B-pack</text>
+  <text class="tiny" x="1294" y="538">[32,128,2]</text>
+  <path class="arrow" d="M1228 524 L1276 524"/>
+
+  <rect class="hot" x="1012" y="598" width="260" height="66"/>
+  <text class="text" x="1048" y="624">SME QK -> S_tile</text>
+  <text class="tiny" x="1048" y="644">[128,128] BF16 = 32 KiB</text>
+  <path class="arrow" d="M1133 466 L1133 598"/>
+  <path class="arrow" d="M1351 552 C1351 585, 1302 612, 1272 622"/>
+
+  <rect class="state" x="1012" y="706" width="260" height="66"/>
+  <text class="text" x="1032" y="732">online softmax</text>
+  <text class="tiny" x="1032" y="752">direct write P A-pack [64,128,2]</text>
+  <path class="arrow" d="M1142 664 L1142 706"/>
+
+  <rect class="a" x="810" y="814" width="180" height="56"/>
+  <text class="text" x="832" y="837">P packed buffer</text>
+  <text class="tiny" x="832" y="856">already [64,128,2]</text>
+  <path class="arrow" d="M1012 742 C956 742, 900 772, 900 814"/>
+
+  <rect class="box" x="1038" y="814" width="170" height="56"/>
+  <text class="text" x="1060" y="837">V_tile [128,64]</text>
+  <text class="tiny" x="1060" y="856">V[kb:kb+128]</text>
+
+  <rect class="b" x="1256" y="814" width="170" height="56"/>
+  <text class="text" x="1278" y="837">V_tile B-pack</text>
+  <text class="tiny" x="1278" y="856">[64,64,2]</text>
+  <path class="arrow" d="M1208 842 L1256 842"/>
+
+  <path class="arrow" d="M990 842 C1080 895, 1260 895, 1341 870"/>
+  <text class="tiny" x="1088" y="898">PV -> O_partial [128,64] -> O_acc -> O_tile</text>
+
+  <path class="dash" d="M1350 814 C1435 760, 1435 590, 1350 552"/>
+  <text class="tiny" x="1354" y="700">repeat 25 K/V tiles per slice</text>
+</svg>

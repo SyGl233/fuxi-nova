@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="720" viewBox="0 0 1180 720">
+<defs>
+<style>
+.title{font:700 24px sans-serif;fill:#172033}
+.subtitle{font:13px sans-serif;fill:#475569}
+.axis{stroke:#334155;stroke-width:1.2}
+.grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}
+.label{font:12px sans-serif;fill:#334155}
+.small{font:11px sans-serif;fill:#64748b}
+.legend{font:12px sans-serif;fill:#243044}
+</style>
+</defs>
+<text class="title" x="36.0" y="42.0" text-anchor="start">Phase 6B W2-only row blocking Sweep, 8p NUMA8-15</text>
+<text class="subtitle" x="36.0" y="66.0" text-anchor="start">W1/W3/gate tile_rows=512; only W2 is split after gate.</text>
+<line x1="96.0" y1="118.0" x2="96.0" y2="528.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="96.0" y1="528.0" x2="97.0" y2="528.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="96.0" y1="528.0" x2="102.0" y2="528.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="528.0" x2="1056.0" y2="528.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="532.0" text-anchor="end">0ms</text>
+<line x1="96.0" y1="446.0" x2="102.0" y2="446.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="446.0" x2="1056.0" y2="446.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="450.0" text-anchor="end">100ms</text>
+<line x1="96.0" y1="364.0" x2="102.0" y2="364.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="364.0" x2="1056.0" y2="364.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="368.0" text-anchor="end">200ms</text>
+<line x1="96.0" y1="282.0" x2="102.0" y2="282.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="282.0" x2="1056.0" y2="282.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="286.0" text-anchor="end">300ms</text>
+<line x1="96.0" y1="200.0" x2="102.0" y2="200.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="200.0" x2="1056.0" y2="200.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="204.0" text-anchor="end">400ms</text>
+<line x1="96.0" y1="118.0" x2="102.0" y2="118.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="118.0" x2="1056.0" y2="118.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="122.0" text-anchor="end">500ms</text>
+<line x1="96.0" y1="528.0" x2="1056.0" y2="528.0" stroke="#334155" stroke-width="1.4"/>
+<rect x="145.8" y="191.3" width="67.2" height="336.7" fill="#0f766e"/>
+<rect x="219.0" y="364.9" width="67.2" height="163.1" fill="#dc2626"/>
+<text class="label" x="216.0" y="552.0" text-anchor="middle">64</text>
+<text class="small" x="179.4" y="183.3" text-anchor="middle">411</text>
+<text class="small" x="252.6" y="356.9" text-anchor="middle">199</text>
+<rect x="385.8" y="169.6" width="67.2" height="358.4" fill="#0f766e"/>
+<rect x="459.0" y="338.4" width="67.2" height="189.6" fill="#dc2626"/>
+<text class="label" x="456.0" y="552.0" text-anchor="middle">128</text>
+<text class="small" x="419.4" y="161.6" text-anchor="middle">437</text>
+<text class="small" x="492.6" y="330.4" text-anchor="middle">231</text>
+<rect x="625.8" y="207.2" width="67.2" height="320.8" fill="#0f766e"/>
+<rect x="699.0" y="377.9" width="67.2" height="150.1" fill="#dc2626"/>
+<text class="label" x="696.0" y="552.0" text-anchor="middle">256</text>
+<text class="small" x="659.4" y="199.2" text-anchor="middle">391</text>
+<text class="small" x="732.6" y="369.9" text-anchor="middle">183</text>
+<rect x="865.8" y="168.4" width="67.2" height="359.6" fill="#0f766e"/>
+<rect x="939.0" y="337.9" width="67.2" height="190.1" fill="#dc2626"/>
+<text class="label" x="936.0" y="552.0" text-anchor="middle">512</text>
+<text class="small" x="899.4" y="160.4" text-anchor="middle">439</text>
+<text class="small" x="972.6" y="329.9" text-anchor="middle">232</text>
+<rect x="750.0" y="92.0" width="14.0" height="14.0" fill="#0f766e"/>
+<text class="legend" x="770.0" y="104.0" text-anchor="start">FFN total</text>
+<rect x="870.0" y="92.0" width="14.0" height="14.0" fill="#dc2626"/>
+<text class="legend" x="890.0" y="104.0" text-anchor="start">W2</text>
+<text class="label" x="576.0" y="582.0" text-anchor="middle">ffn_w2_tile_rows</text>
+<text class="label" x="96.0" y="612.0" text-anchor="start">Best wall in this sweep: W2 tile_rows=256, 26.90s rank_avg.</text>
+<text class="label" x="96.0" y="636.0" text-anchor="start">Best W2 avg in this sweep: W2 tile_rows=256, 183.0ms/block.</text>
+<text class="small" x="96.0" y="660.0" text-anchor="start">If smaller W2 chunks improve W2 but hurt wall, the extra GEMM launch/pack overhead dominates.</text>
+</svg>

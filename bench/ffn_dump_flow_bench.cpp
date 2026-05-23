@@ -31,6 +31,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -223,6 +224,50 @@ struct ProjectionScratch {
     ~ProjectionScratch() {
         for (void* ptr : raw) {
             std::free(ptr);
+        }
+    }
+};
+
+struct BlockedFfnThreadScratch {
+    std::vector<std::uint16_t> w1_tile;
+    std::vector<std::uint16_t> w3_tile;
+    std::vector<float> c_accum;
+};
+
+struct BlockedFfnScratch {
+    std::vector<BlockedFfnThreadScratch> by_thread;
+
+    BlockedFfnScratch(int threads, int m_block, int k_tile) {
+        by_thread.resize(static_cast<std::size_t>(threads));
+        const std::size_t gate_elems = static_cast<std::size_t>(m_block) * k_tile;
+        const std::size_t accum_elems = static_cast<std::size_t>(m_block) * kHidden;
+        for (BlockedFfnThreadScratch& item : by_thread) {
+            item.w1_tile.resize(gate_elems);
+            item.w3_tile.resize(gate_elems);
+            item.c_accum.resize(accum_elems);
+        }
+    }
+};
+
+struct FusedFfnThreadScratch {
+    std::vector<float> w1_colmajor;
+    std::vector<std::uint16_t> gate_a_packed;
+    std::vector<float> c_accum;
+};
+
+struct FusedFfnScratch {
+    std::vector<FusedFfnThreadScratch> by_thread;
+
+    FusedFfnScratch(int threads, int m_block, int k_tile, bool allocate_w1_colmajor) {
+        by_thread.resize(static_cast<std::size_t>(threads));
+        const std::size_t gate_elems = static_cast<std::size_t>(m_block) * k_tile;
+        const std::size_t accum_elems = static_cast<std::size_t>(m_block) * kHidden;
+        for (FusedFfnThreadScratch& item : by_thread) {
+            if (allocate_w1_colmajor) {
+                item.w1_colmajor.resize(gate_elems);
+            }
+            item.gate_a_packed.resize(gate_elems);
+            item.c_accum.resize(accum_elems);
         }
     }
 };
@@ -485,6 +530,32 @@ double run_silu_gate_inplace(
         }
     });
     return elapsed_ms(begin, Clock::now());
+}
+
+void run_silu_gate_inplace_local(
+    std::uint16_t* w1_gate,
+    const std::uint16_t* w3,
+    std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const float lhs = bf16_to_f32(w1_gate[i]);
+        const float rhs = bf16_to_f32(w3[i]);
+        w1_gate[i] = f32_to_bf16(fuxi_nova::silu_selected(lhs) * rhs);
+    }
+}
+
+void finalize_f32_accum_to_bf16_local(
+    const float* c_accum,
+    std::uint16_t* output,
+    int rows,
+    int cols,
+    int ldc) {
+    for (int row = 0; row < rows; ++row) {
+        const float* src = c_accum + static_cast<std::size_t>(row) * cols;
+        std::uint16_t* dst = output + static_cast<std::size_t>(row) * ldc;
+        for (int col = 0; col < cols; ++col) {
+            dst[col] = f32_to_bf16(src[col]);
+        }
+    }
 }
 
 template <typename GotFn, typename RefFn>
@@ -860,6 +931,179 @@ FfnTimings run_sme_ffn(
     return total;
 }
 
+FfnTimings run_sme_ffn_blocked(
+    int repeat,
+    int m_block,
+    int ffn_k_tile,
+    const std::vector<std::uint16_t>& input,
+    const std::vector<std::uint16_t>& w1_packed,
+    const std::vector<std::uint16_t>& w3_packed,
+    const std::vector<std::uint16_t>& w2_packed,
+    fuxi_nova::RuntimeBuffer<std::uint16_t>& output,
+    ThreadTeam& team,
+    ProjectionScratch& scratch,
+    BlockedFfnScratch& blocked_scratch) {
+    FfnTimings total;
+    const int m_blocks = kTokens / m_block;
+    const int k_blocks = kFfnHidden / ffn_k_tile;
+
+    for (int i = 0; i < repeat; ++i) {
+        const auto total_begin = Clock::now();
+        std::vector<FfnTimings> thread_timings(static_cast<std::size_t>(team.size()));
+
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            FfnTimings local;
+            BlockedFfnThreadScratch& ts = blocked_scratch.by_thread[static_cast<std::size_t>(tid)];
+            for (int block = block_begin; block < block_end; ++block) {
+                const int row_begin = block * m_block;
+                const std::uint16_t* input_block =
+                    input.data() + static_cast<std::size_t>(row_begin) * kHidden;
+                std::uint16_t* output_block =
+                    output.data() + static_cast<std::size_t>(row_begin) * kHidden;
+                std::fill(ts.c_accum.begin(), ts.c_accum.end(), 0.0f);
+
+                for (int kb = 0; kb < k_blocks; ++kb) {
+                    const int k0 = kb * ffn_k_tile;
+
+                    const auto w1_begin = Clock::now();
+                    fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_strided_range(
+                        0,
+                        m_block,
+                        m_block,
+                        ffn_k_tile,
+                        kHidden,
+                        input_block,
+                        kHidden,
+                        w1_packed.data() + static_cast<std::size_t>(2) * k0,
+                        kFfnHidden,
+                        ts.w1_tile.data(),
+                        ffn_k_tile,
+                        scratch.ptrs[static_cast<std::size_t>(tid)]);
+                    local.w1_ms += elapsed_ms(w1_begin, Clock::now());
+
+                    const auto w3_begin = Clock::now();
+                    fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_strided_range(
+                        0,
+                        m_block,
+                        m_block,
+                        ffn_k_tile,
+                        kHidden,
+                        input_block,
+                        kHidden,
+                        w3_packed.data() + static_cast<std::size_t>(2) * k0,
+                        kFfnHidden,
+                        ts.w3_tile.data(),
+                        ffn_k_tile,
+                        scratch.ptrs[static_cast<std::size_t>(tid)]);
+                    local.w3_ms += elapsed_ms(w3_begin, Clock::now());
+
+                    const auto gate_begin = Clock::now();
+                    run_silu_gate_inplace_local(
+                        ts.w1_tile.data(),
+                        ts.w3_tile.data(),
+                        static_cast<std::size_t>(m_block) * ffn_k_tile);
+                    local.gate_ms += elapsed_ms(gate_begin, Clock::now());
+
+                    const auto w2_begin = Clock::now();
+                    fuxi_nova::kernels::sme::gemm_4za_scratch_packed_b_accum_f32_range(
+                        0,
+                        m_block,
+                        m_block,
+                        kHidden,
+                        ffn_k_tile,
+                        ts.w1_tile.data(),
+                        ffn_k_tile,
+                        w2_packed.data() + static_cast<std::size_t>(k0) * kHidden,
+                        kHidden,
+                        ts.c_accum.data(),
+                        kHidden,
+                        scratch.ptrs[static_cast<std::size_t>(tid)]);
+                    local.w2_ms += elapsed_ms(w2_begin, Clock::now());
+                }
+
+                finalize_f32_accum_to_bf16_local(
+                    ts.c_accum.data(),
+                    output_block,
+                    m_block,
+                    kHidden,
+                    kHidden);
+            }
+            thread_timings[static_cast<std::size_t>(tid)] = local;
+        });
+
+        FfnTimings iter;
+        for (const FfnTimings& local : thread_timings) {
+            iter.w1_ms = std::max(iter.w1_ms, local.w1_ms);
+            iter.w3_ms = std::max(iter.w3_ms, local.w3_ms);
+            iter.gate_ms = std::max(iter.gate_ms, local.gate_ms);
+            iter.w2_ms = std::max(iter.w2_ms, local.w2_ms);
+        }
+        iter.total_ms = elapsed_ms(total_begin, Clock::now());
+
+        total.w1_ms += iter.w1_ms;
+        total.w3_ms += iter.w3_ms;
+        total.gate_ms += iter.gate_ms;
+        total.w2_ms += iter.w2_ms;
+        total.total_ms += iter.total_ms;
+    }
+
+    const double inv = 1.0 / static_cast<double>(repeat);
+    total.w1_ms *= inv;
+    total.w3_ms *= inv;
+    total.gate_ms *= inv;
+    total.w2_ms *= inv;
+    total.total_ms *= inv;
+    for (float value : scratch.thread_sinks) {
+        g_sink += value;
+    }
+    return total;
+}
+
+FfnTimings run_sme_ffn_fused4za(
+    int repeat,
+    int m_block,
+    int ffn_k_tile,
+    const std::vector<std::uint16_t>& input,
+    const std::vector<std::uint16_t>& w1_packed,
+    const std::vector<std::uint16_t>& w3_packed,
+    const std::vector<std::uint16_t>& w2_packed,
+    fuxi_nova::RuntimeBuffer<std::uint16_t>& output,
+    ThreadTeam& team,
+    ProjectionScratch& scratch,
+    FusedFfnScratch& fused_scratch) {
+    FfnTimings total;
+    const int m_blocks = kTokens / m_block;
+
+    for (int i = 0; i < repeat; ++i) {
+        const auto begin = Clock::now();
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            FusedFfnThreadScratch& ts = fused_scratch.by_thread[static_cast<std::size_t>(tid)];
+            fuxi_nova::kernels::sme::ffn_fused4za_gate_a_pack_range(
+                block_begin * m_block,
+                block_end * m_block,
+                m_block,
+                kHidden,
+                kFfnHidden,
+                ffn_k_tile,
+                input.data(),
+                kHidden,
+                w1_packed.data(),
+                w3_packed.data(),
+                w2_packed.data(),
+                output.data(),
+                kHidden,
+                scratch.ptrs[static_cast<std::size_t>(tid)],
+                ts.w1_colmajor.data(),
+                ts.gate_a_packed.data(),
+                ts.c_accum.data());
+        });
+        total.total_ms += elapsed_ms(begin, Clock::now());
+    }
+
+    total.total_ms /= static_cast<double>(repeat);
+    return total;
+}
+
 double run_sme_projection(
     int m_block,
     int n,
@@ -893,7 +1137,7 @@ double run_sme_projection(
 void print_usage(const char* argv0) {
     std::cout
         << "Usage:\n"
-        << "  " << argv0 << " dump [dump_root] [weight_root] [block] [repeat] [warmup] [threads] [m_block] [gate] [memory] [numa_domain]\n\n"
+        << "  " << argv0 << " dump [dump_root] [weight_root] [block] [repeat] [warmup] [threads] [m_block] [gate] [memory] [numa_domain] [blocked_k_tile] [fused_mode]\n\n"
         << "Defaults:\n"
         << "  dump_root  = dump/stage4_a/py_ref/latest\n"
         << "  weight_root = .\n"
@@ -904,7 +1148,9 @@ void print_usage(const char* argv0) {
         << "  m_block    = 64\n"
         << "  gate       = scalar (uses compile-selected SiLU implementation)\n"
         << "  memory     = ddr|hbm_w1|hbm_w3|hbm_w1w3|hbm_output|hbm_all, default ddr\n"
-        << "  numa_domain = 0, with DDR node=i and HBM node=16+i on the target machine\n";
+        << "  numa_domain = 0, with DDR node=i and HBM node=16+i on the target machine\n"
+        << "  blocked_k_tile = 0, optional Phase6C FFN hidden K-block prototype; 0 disables\n"
+        << "  fused_mode = none|fused4za, optional Phase6C-B fused streaming worker\n";
 }
 
 int run_dump_mode(int argc, char** argv) {
@@ -918,6 +1164,8 @@ int run_dump_mode(int argc, char** argv) {
     std::string gate = "scalar";
     std::string memory_policy_arg = "ddr";
     int numa_domain = 0;
+    int blocked_k_tile = 0;
+    std::string fused_mode = "none";
 
     if (argc >= 3) {
         dump_root = argv[2];
@@ -949,12 +1197,22 @@ int run_dump_mode(int argc, char** argv) {
     if (argc >= 12) {
         numa_domain = std::max(0, std::stoi(argv[11]));
     }
+    if (argc >= 13) {
+        blocked_k_tile = std::max(0, std::stoi(argv[12]));
+    }
+    if (argc >= 14) {
+        fused_mode = argv[13];
+    }
     if (threads <= 0) {
         threads = 1;
     }
     if (gate != "scalar") {
         throw std::runtime_error("Stage4-B currently supports gate=scalar only; scalar loop uses compile-selected SiLU implementation");
     }
+    if (fused_mode != "none" && fused_mode != "off" && fused_mode != "0" && fused_mode != "fused4za") {
+        throw std::runtime_error("fused_mode must be none|off|0|fused4za");
+    }
+    const bool run_fused4za = fused_mode == "fused4za";
     const FfnMemoryPolicy memory_policy = parse_memory_policy(memory_policy_arg);
     if (uses_hbm(memory_policy) && !fuxi_nova::runtime_numa_enabled()) {
         throw std::runtime_error("HBM memory policy requested but FUXI_NOVA_ENABLE_NUMA=OFF");
@@ -972,7 +1230,9 @@ int run_dump_mode(int argc, char** argv) {
               << " memory=" << memory_policy_name(memory_policy)
               << " numa_domain=" << numa_domain
               << " ddr_node=" << ddr_node
-              << " hbm_node=" << hbm_node << "\n";
+              << " hbm_node=" << hbm_node
+              << " blocked_k_tile=" << blocked_k_tile
+              << " fused_mode=" << fused_mode << "\n";
     std::cout << "build: SME=" << (FUXI_NOVA_ENABLE_SME ? "ON" : "OFF")
               << " NUMA=" << (FUXI_NOVA_ENABLE_NUMA ? "ON" : "OFF")
               << " FAST_SILU=" << (FUXI_NOVA_ENABLE_FAST_SILU ? "ON" : "OFF")
@@ -1000,6 +1260,22 @@ int run_dump_mode(int argc, char** argv) {
     }
     if (!check_sme_projection_shape(kTokens, m_block, kHidden, kFfnHidden, sme_info.svcntw, reason)) {
         throw std::runtime_error("W2 shape not supported by current SME kernel: " + reason);
+    }
+    if ((blocked_k_tile <= 0) && run_fused4za) {
+        throw std::runtime_error("fused4za requires blocked_k_tile > 0; this tile is reused as the fused FFN hidden K tile");
+    }
+    if (blocked_k_tile > 0) {
+        if ((kFfnHidden % blocked_k_tile) != 0 ||
+            (blocked_k_tile % (2 * sme_info.svcntw)) != 0) {
+            throw std::runtime_error(
+                "blocked_k_tile must divide ffn_hidden and be a multiple of 2*svcntw");
+        }
+        if (!check_sme_projection_shape(m_block, m_block, blocked_k_tile, kHidden, sme_info.svcntw, reason)) {
+            throw std::runtime_error("Blocked W1/W3 slice shape is not supported: " + reason);
+        }
+        if (!check_sme_projection_shape(m_block, m_block, kHidden, blocked_k_tile, sme_info.svcntw, reason)) {
+            throw std::runtime_error("Blocked W2 slice shape is not supported: " + reason);
+        }
     }
 
     dump_root = normalize_dump_root(dump_root);
@@ -1061,6 +1337,47 @@ int run_dump_mode(int argc, char** argv) {
               << "(node=" << output.numa_node() << ")"
               << " gate_alias=inplace_w1\n";
     ProjectionScratch scratch(threads, m_block, std::max(kHidden, kFfnHidden));
+    std::unique_ptr<BlockedFfnScratch> blocked_scratch;
+    std::unique_ptr<FusedFfnScratch> fused_scratch;
+    if (blocked_k_tile > 0) {
+        blocked_scratch = std::make_unique<BlockedFfnScratch>(threads, m_block, blocked_k_tile);
+        const double per_thread_gate_kib =
+            static_cast<double>(static_cast<std::size_t>(m_block) * blocked_k_tile * sizeof(std::uint16_t) * 2) /
+            1024.0;
+        const double per_thread_acc_kib =
+            static_cast<double>(static_cast<std::size_t>(m_block) * kHidden * sizeof(float)) /
+            1024.0;
+        std::cout << "  blocked_scratch: k_tile=" << blocked_k_tile
+                  << " gate_pair_per_thread=" << per_thread_gate_kib << " KiB"
+                  << " c_accum_per_thread=" << per_thread_acc_kib << " KiB"
+                  << " note=prototype uses repeated SME calls, not final fused streaming kernel\n";
+    }
+    if (run_fused4za) {
+        const char* fused_gate_impl = fuxi_nova::kernels::sme::fused_ffn_gate_impl_name();
+        const char* fused_za_strategy = fuxi_nova::kernels::sme::fused_ffn_za_strategy_name();
+        const bool allocate_w1_colmajor = std::string(fused_za_strategy) != "2za_pair";
+        fused_scratch = std::make_unique<FusedFfnScratch>(
+            threads,
+            m_block,
+            blocked_k_tile,
+            allocate_w1_colmajor);
+        const double per_thread_w1_kib =
+            static_cast<double>(fused_scratch->by_thread.front().w1_colmajor.size() * sizeof(float)) /
+            1024.0;
+        const double per_thread_gate_kib =
+            static_cast<double>(static_cast<std::size_t>(m_block) * blocked_k_tile * sizeof(std::uint16_t)) /
+            1024.0;
+        const double per_thread_acc_kib =
+            static_cast<double>(static_cast<std::size_t>(m_block) * kHidden * sizeof(float)) /
+            1024.0;
+        std::cout << "  fused4za_scratch: k_tile=" << blocked_k_tile
+                  << " w1_colmajor_per_thread=" << per_thread_w1_kib << " KiB"
+                  << " gate_a_packed_per_thread=" << per_thread_gate_kib << " KiB"
+                  << " c_accum_per_thread=" << per_thread_acc_kib << " KiB"
+                  << " gate_impl=" << fused_gate_impl
+                  << " za_strategy=" << fused_za_strategy
+                  << " note=single streaming worker per thread; gate writes W2 A-pack\n";
+    }
 
     if (warmup > 0) {
         std::cout << "\nRunning warmup...\n";
@@ -1076,6 +1393,34 @@ int run_dump_mode(int argc, char** argv) {
             output,
             team,
             scratch);
+        if (blocked_scratch) {
+            (void)run_sme_ffn_blocked(
+                warmup,
+                m_block,
+                blocked_k_tile,
+                input,
+                w1_packed,
+                w3_packed,
+                w2_packed,
+                output,
+                team,
+                scratch,
+                *blocked_scratch);
+        }
+        if (fused_scratch) {
+            (void)run_sme_ffn_fused4za(
+                warmup,
+                m_block,
+                blocked_k_tile,
+                input,
+                w1_packed,
+                w3_packed,
+                w2_packed,
+                output,
+                team,
+                scratch,
+                *fused_scratch);
+        }
     }
 
     std::cout << "\nVariant block" << block << "_ffn:\n";
@@ -1153,6 +1498,70 @@ int run_dump_mode(int argc, char** argv) {
 
     std::cout << "\nCorrectness: Nova SME FFN output vs PyTorch SwiGLU_FFN output dump\n";
     print_float_check_line("ffn_output_vs_py", compare_bf16_to_f32(output.data(), ref_output.data(), hidden_count), kHidden);
+
+    if (blocked_scratch) {
+        std::cout << "\nVariant block" << block << "_ffn_blocked_k" << blocked_k_tile << ":\n";
+        const FfnTimings blocked =
+            run_sme_ffn_blocked(
+                repeat,
+                m_block,
+                blocked_k_tile,
+                input,
+                w1_packed,
+                w3_packed,
+                w2_packed,
+                output,
+                team,
+                scratch,
+                *blocked_scratch);
+
+        print_timing_line("blocked_w1_projection", blocked.w1_ms);
+        print_timing_line("blocked_w3_projection", blocked.w3_ms);
+        print_timing_line("blocked_silu_gate", blocked.gate_ms);
+        print_timing_line("blocked_w2_accum_fp32", blocked.w2_ms);
+        print_timing_line("blocked_full_total", blocked.total_ms);
+        std::cout << "  " << std::left << std::setw(28) << "blocked_ffn_total_TF/s"
+                  << std::right << std::fixed << std::setprecision(6)
+                  << (3.0 * 2.0 * static_cast<double>(kTokens) * kHidden * kFfnHidden) / (blocked.total_ms * 1.0e9)
+                  << "\n";
+        std::cout << "  nonfinite: blocked_output=" << count_nonfinite_bf16(output.data(), output.size()) << "\n";
+        std::cout << "  checksum_blocked_FFN=" << sparse_checksum_bf16(output.data(), output.size()) << "\n";
+        std::cout << "\nCorrectness: blocked FFN output vs PyTorch SwiGLU_FFN output dump\n";
+        print_float_check_line("blocked_ffn_vs_py", compare_bf16_to_f32(output.data(), ref_output.data(), hidden_count), kHidden);
+    }
+
+    if (fused_scratch) {
+        const char* fused_gate_impl = fuxi_nova::kernels::sme::fused_ffn_gate_impl_name();
+        const char* fused_za_strategy = fuxi_nova::kernels::sme::fused_ffn_za_strategy_name();
+        std::cout << "\nVariant block" << block << "_ffn_fused4za_k" << blocked_k_tile
+                  << "_" << fused_za_strategy << "_" << fused_gate_impl << ":\n";
+        const FfnTimings fused =
+            run_sme_ffn_fused4za(
+                repeat,
+                m_block,
+                blocked_k_tile,
+                input,
+                w1_packed,
+                w3_packed,
+                w2_packed,
+                output,
+                team,
+                scratch,
+                *fused_scratch);
+
+        print_timing_line("fused4za_full_total", fused.total_ms);
+        std::cout << "  " << std::left << std::setw(28) << "fused4za_ffn_total_TF/s"
+                  << std::right << std::fixed << std::setprecision(6)
+                  << (3.0 * 2.0 * static_cast<double>(kTokens) * kHidden * kFfnHidden) / (fused.total_ms * 1.0e9)
+                  << "\n";
+        std::cout << "  nonfinite: fused4za_output=" << count_nonfinite_bf16(output.data(), output.size()) << "\n";
+        std::cout << "  checksum_fused4za_FFN=" << sparse_checksum_bf16(output.data(), output.size()) << "\n";
+        std::cout << "  fused4za_compile_gate_impl=" << fused_gate_impl
+                  << " fused4za_compile_za_strategy=" << fused_za_strategy << "\n";
+        std::cout << "  note: fused4za component timing is intentionally unavailable because W1/W3/gate/W2 are inside one streaming worker\n";
+        std::cout << "\nCorrectness: fused4za FFN output vs PyTorch SwiGLU_FFN output dump\n";
+        print_float_check_line("fused4za_ffn_vs_py", compare_bf16_to_f32(output.data(), ref_output.data(), hidden_count), kHidden);
+    }
 
     g_sink += sparse_checksum_bf16(output.data(), output.size());
     std::cout << "\ng_sink=" << std::fixed << std::setprecision(6) << g_sink << "\n";

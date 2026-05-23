@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
+from typing import Optional
 
 
 @dataclass
@@ -47,6 +48,65 @@ class Phase3Result:
     w2_share: float
     progress_rows: int
     ffn_summary_rows: int
+
+
+@dataclass
+class Phase6BResult:
+    name: str
+    sweep: str
+    mpi_size: int
+    tile_rows: int
+    w2_tile_rows: int
+    path: Path
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    ffn_avg_ms: float
+    ffn_p95_ms: float
+    w1_ms: float
+    w3_ms: float
+    gate_ms: float
+    w2_ms: float
+    w2_share: float
+    rank_rows: int
+
+
+@dataclass
+class Phase6CResult:
+    k_tile: int
+    path: Path
+    fused_gate_impl: str
+    fused_za_strategy: str
+    baseline_total_ms: float
+    baseline_w1_ms: float
+    baseline_w3_ms: float
+    baseline_gate_ms: float
+    baseline_w2_ms: float
+    baseline_tflops: float
+    blocked_total_ms: float
+    blocked_w1_ms: float
+    blocked_w3_ms: float
+    blocked_gate_ms: float
+    blocked_w2_ms: float
+    blocked_tflops: float
+    speedup: float
+    fused_total_ms: Optional[float]
+    fused_tflops: Optional[float]
+    fused_speedup_vs_baseline: Optional[float]
+    fused_speedup_vs_blocked: Optional[float]
+    fused_scratch_w1_kib: Optional[float]
+    fused_scratch_gate_kib: Optional[float]
+    fused_scratch_accum_kib: Optional[float]
+    fused_rmse_ref_std_pct: Optional[float]
+    fused_nonfinite: Optional[int]
+    fused_checksum_delta_abs: Optional[float]
+    scratch_gate_pair_kib: float
+    scratch_c_accum_kib: float
+    baseline_rmse_ref_std_pct: float
+    blocked_rmse_ref_std_pct: float
+    baseline_nonfinite: int
+    blocked_nonfinite: int
+    checksum_delta_abs: float
 
 
 @dataclass
@@ -471,6 +531,186 @@ def parse_phase3(logs_root: Path) -> list[Phase3Result]:
             )
         )
     return sorted(out, key=lambda item: item.tile_rows)
+
+
+def parse_phase6b(logs_root: Path) -> list[Phase6BResult]:
+    out: list[Phase6BResult] = []
+    phase_dir = logs_root / "phase6-b"
+    if not phase_dir.exists():
+        return out
+    for path in sorted(phase_dir.glob("tile*-w2*-*p.log")):
+        match = re.search(r"(tile(\d+)-w2(same|\d+))-(\d+)p", path.name)
+        if not match:
+            continue
+        name = match.group(1)
+        tile_rows = int(match.group(2))
+        w2_token = match.group(3)
+        w2_tile_rows = 0 if w2_token == "same" else int(w2_token)
+        mpi_size = int(match.group(4))
+        sweep = "tile_rows" if w2_tile_rows == 0 else "w2_tile_rows"
+
+        text = read_text(path)
+        wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+        ffn_rows: list[dict[str, float]] = []
+        for line in text.splitlines():
+            if " ffn_timing_summary " not in line:
+                continue
+            values = parse_key_values(line)
+            required = [
+                "ffn_avg_ms",
+                "ffn_p95_ms",
+                "ffn_w1_avg_ms",
+                "ffn_w3_avg_ms",
+                "ffn_gate_avg_ms",
+                "ffn_w2_avg_ms",
+                "ffn_w2_component_share",
+            ]
+            if all(key in values for key in required):
+                ffn_rows.append(values)
+        if not ffn_rows:
+            raise ValueError(f"missing ffn_timing_summary rows in {path}")
+
+        def row_mean(key: str) -> float:
+            return mean(row[key] for row in ffn_rows if key in row)
+
+        out.append(
+            Phase6BResult(
+                name=name,
+                sweep=sweep,
+                mpi_size=mpi_size,
+                tile_rows=tile_rows,
+                w2_tile_rows=w2_tile_rows,
+                path=path,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                ffn_avg_ms=row_mean("ffn_avg_ms"),
+                ffn_p95_ms=row_mean("ffn_p95_ms"),
+                w1_ms=row_mean("ffn_w1_avg_ms"),
+                w3_ms=row_mean("ffn_w3_avg_ms"),
+                gate_ms=row_mean("ffn_gate_avg_ms"),
+                w2_ms=row_mean("ffn_w2_avg_ms"),
+                w2_share=row_mean("ffn_w2_component_share"),
+                rank_rows=len(ffn_rows),
+            )
+        )
+    return sorted(out, key=lambda item: (item.mpi_size, item.sweep, item.tile_rows, item.w2_tile_rows))
+
+
+def parse_phase6c(logs_root: Path) -> list[Phase6CResult]:
+    out: list[Phase6CResult] = []
+    phase_dir = logs_root / "phase6-c-fused-ablation"
+    if not phase_dir.exists() or not list(phase_dir.glob("blocked-k*.log")):
+        phase_dir = logs_root / "phase6-c-fused4za"
+    if not phase_dir.exists() or not list(phase_dir.glob("blocked-k*.log")):
+        phase_dir = logs_root / "phase6-c"
+    if not phase_dir.exists():
+        return out
+
+    def required_float(pattern: str, text: str, path: Path) -> float:
+        match = re.search(pattern, text)
+        if not match:
+            raise ValueError(f"missing pattern {pattern!r} in {path}")
+        return float(match.group(1))
+
+    def required_int(pattern: str, text: str, path: Path) -> int:
+        match = re.search(pattern, text)
+        if not match:
+            raise ValueError(f"missing pattern {pattern!r} in {path}")
+        return int(match.group(1))
+
+    def optional_float(pattern: str, text: str) -> Optional[float]:
+        match = re.search(pattern, text)
+        return float(match.group(1)) if match else None
+
+    def optional_int(pattern: str, text: str) -> Optional[int]:
+        match = re.search(pattern, text)
+        return int(match.group(1)) if match else None
+
+    for path in sorted(phase_dir.glob("blocked-k*.log")):
+        match = re.search(r"blocked-k(\d+)(?:-.+)?\.log", path.name)
+        if not match:
+            continue
+        k_tile = int(match.group(1))
+        text = read_text(path)
+        fused_config = re.search(
+            r"fused4za_compile_gate_impl=(\S+)\s+fused4za_compile_za_strategy=(\S+)",
+            text,
+        )
+        if fused_config:
+            fused_gate_impl = fused_config.group(1)
+            fused_za_strategy = fused_config.group(2)
+        else:
+            header_config = re.search(r"fused_gate=(\S+)\s+fused_za=(\S+)", text)
+            fused_gate_impl = header_config.group(1) if header_config else ""
+            fused_za_strategy = header_config.group(2) if header_config else ""
+
+        scratch = re.search(
+            r"blocked_scratch: k_tile=\d+ gate_pair_per_thread=([0-9.]+) KiB "
+            r"c_accum_per_thread=([0-9.]+) KiB",
+            text,
+        )
+        if not scratch:
+            raise ValueError(f"missing blocked_scratch in {path}")
+
+        baseline_checksum = required_float(r"checksum_FFN=([-+0-9.eE]+)", text, path)
+        blocked_checksum = required_float(r"checksum_blocked_FFN=([-+0-9.eE]+)", text, path)
+        baseline_total_ms = required_float(r"(?m)^  full_total\s+([0-9.]+) ms", text, path)
+        blocked_total_ms = required_float(r"(?m)^  blocked_full_total\s+([0-9.]+) ms", text, path)
+        fused_total_ms = optional_float(r"(?m)^  fused4za_full_total\s+([0-9.]+) ms", text)
+        fused_tflops = optional_float(r"(?m)^  fused4za_ffn_total_TF/s\s+([0-9.]+)", text)
+        fused_rmse = optional_float(r"fused4za_ffn_vs_py.*rmse/ref_std=([0-9.]+)%", text)
+        fused_nonfinite = optional_int(r"nonfinite: fused4za_output=(\d+)", text)
+        fused_checksum = optional_float(r"checksum_fused4za_FFN=([-+0-9.eE]+)", text)
+        fused_scratch = re.search(
+            r"fused4za_scratch: k_tile=\d+ w1_colmajor_per_thread=([0-9.]+) KiB "
+            r"gate_a_packed_per_thread=([0-9.]+) KiB c_accum_per_thread=([0-9.]+) KiB",
+            text,
+        )
+
+        out.append(
+            Phase6CResult(
+                k_tile=k_tile,
+                path=path,
+                fused_gate_impl=fused_gate_impl,
+                fused_za_strategy=fused_za_strategy,
+                baseline_total_ms=baseline_total_ms,
+                baseline_w1_ms=required_float(r"(?m)^  w1_projection\s+([0-9.]+) ms", text, path),
+                baseline_w3_ms=required_float(r"(?m)^  w3_projection\s+([0-9.]+) ms", text, path),
+                baseline_gate_ms=required_float(r"(?m)^  silu_gate\s+([0-9.]+) ms", text, path),
+                baseline_w2_ms=required_float(r"(?m)^  w2_projection\s+([0-9.]+) ms", text, path),
+                baseline_tflops=required_float(r"(?m)^  ffn_total_TF/s\s+([0-9.]+)", text, path),
+                blocked_total_ms=blocked_total_ms,
+                blocked_w1_ms=required_float(r"(?m)^  blocked_w1_projection\s+([0-9.]+) ms", text, path),
+                blocked_w3_ms=required_float(r"(?m)^  blocked_w3_projection\s+([0-9.]+) ms", text, path),
+                blocked_gate_ms=required_float(r"(?m)^  blocked_silu_gate\s+([0-9.]+) ms", text, path),
+                blocked_w2_ms=required_float(r"(?m)^  blocked_w2_accum_fp32\s+([0-9.]+) ms", text, path),
+                blocked_tflops=required_float(r"(?m)^  blocked_ffn_total_TF/s\s+([0-9.]+)", text, path),
+                speedup=baseline_total_ms / blocked_total_ms,
+                fused_total_ms=fused_total_ms,
+                fused_tflops=fused_tflops,
+                fused_speedup_vs_baseline=baseline_total_ms / fused_total_ms if fused_total_ms else None,
+                fused_speedup_vs_blocked=blocked_total_ms / fused_total_ms if fused_total_ms else None,
+                fused_scratch_w1_kib=float(fused_scratch.group(1)) if fused_scratch else None,
+                fused_scratch_gate_kib=float(fused_scratch.group(2)) if fused_scratch else None,
+                fused_scratch_accum_kib=float(fused_scratch.group(3)) if fused_scratch else None,
+                fused_rmse_ref_std_pct=fused_rmse,
+                fused_nonfinite=fused_nonfinite,
+                fused_checksum_delta_abs=abs(fused_checksum - baseline_checksum) if fused_checksum is not None else None,
+                scratch_gate_pair_kib=float(scratch.group(1)),
+                scratch_c_accum_kib=float(scratch.group(2)),
+                baseline_rmse_ref_std_pct=required_float(
+                    r"ffn_output_vs_py.*rmse/ref_std=([0-9.]+)%", text, path
+                ),
+                blocked_rmse_ref_std_pct=required_float(
+                    r"blocked_ffn_vs_py.*rmse/ref_std=([0-9.]+)%", text, path
+                ),
+                baseline_nonfinite=required_int(r"nonfinite: w1_gate_after_silu=\d+ w3=\d+ output=(\d+)", text, path),
+                blocked_nonfinite=required_int(r"nonfinite: blocked_output=(\d+)", text, path),
+                checksum_delta_abs=abs(blocked_checksum - baseline_checksum),
+            )
+        )
+    return sorted(out, key=lambda item: (item.k_tile, item.fused_za_strategy, item.fused_gate_impl))
 
 
 def parse_phase3b(logs_root: Path) -> list[Phase3BResult]:
@@ -1371,6 +1611,245 @@ def plot_phase3_components(results: list[Phase3Result], output: Path) -> None:
         svg.text(legend_x + idx * 86 + 20, 104, name, "legend")
     svg.text(96, 616, "W2 remains the largest FFN component for every tile_rows setting.", "label")
     svg.text(96, 640, "tile_rows=768 has the lowest wall time in this run, but 512/1024 are close enough to need rerun before changing defaults.", "label")
+    svg.save(output)
+
+
+def plot_phase6b_tile_sweep(results: list[Phase6BResult], output: Path) -> None:
+    items = [r for r in results if r.mpi_size == 8 and r.sweep == "tile_rows"]
+    if not items:
+        return
+    items = sorted(items, key=lambda r: r.tile_rows)
+
+    svg = Svg(1180, 720)
+    svg.text(36, 42, "Phase 6B FFN tile_rows Sweep, 8p NUMA8-15", "title")
+    svg.text(36, 66, "Main path: FlashAttention + HBM + FEXPA softmax + FEXPA FFN gate; W2 uses same row tile.", "subtitle")
+
+    x0, y0, w, h = 96, 118, 960, 410
+    y_max = nice_upper(max(max(r.ffn_avg_ms, r.w2_ms) for r in items), 100.0)
+    draw_y_axis(svg, x0, y0, h, 0.0, y_max, 5, "ms", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+
+    n = len(items)
+    band = w / n
+    bar_w = band * 0.28
+    for i, item in enumerate(items):
+        cx = x0 + band * i + band / 2
+        ffn_h = item.ffn_avg_ms / y_max * h
+        w2_h = item.w2_ms / y_max * h
+        svg.rect(cx - bar_w - 3, y0 + h - ffn_h, bar_w, ffn_h, "#2563eb")
+        svg.rect(cx + 3, y0 + h - w2_h, bar_w, w2_h, "#dc2626")
+        svg.text(cx, y0 + h + 24, str(item.tile_rows), "label", "middle")
+        svg.text(cx - bar_w / 2 - 3, y0 + h - ffn_h - 8, f"{item.ffn_avg_ms:.0f}", "small", "middle")
+        svg.text(cx + bar_w / 2 + 3, y0 + h - w2_h - 8, f"{item.w2_ms:.0f}", "small", "middle")
+
+    svg.rect(750, 92, 14, 14, "#2563eb")
+    svg.text(770, 104, "FFN total", "legend")
+    svg.rect(870, 92, 14, 14, "#dc2626")
+    svg.text(890, 104, "W2", "legend")
+    svg.text(x0 + w / 2, y0 + h + 54, "ffn_tile_rows", "label", "middle")
+
+    best_wall = min(items, key=lambda r: r.wall_avg_s)
+    best_ffn = min(items, key=lambda r: r.ffn_avg_ms)
+    svg.text(96, 612, f"Best wall in this sweep: tile_rows={best_wall.tile_rows}, {best_wall.wall_avg_s:.2f}s rank_avg.", "label")
+    svg.text(96, 636, f"Best FFN avg in this sweep: tile_rows={best_ffn.tile_rows}, {best_ffn.ffn_avg_ms:.1f}ms/block.", "label")
+    svg.text(96, 660, "Use this chart to decide whether the old 512 default still holds after FEXPA gate.", "small")
+    svg.save(output)
+
+
+def plot_phase6b_w2_sweep(results: list[Phase6BResult], output: Path) -> None:
+    items = [r for r in results if r.mpi_size == 8 and r.sweep == "w2_tile_rows"]
+    if not items:
+        return
+    items = sorted(items, key=lambda r: (r.tile_rows, r.w2_tile_rows))
+
+    svg = Svg(1180, 720)
+    base_tile = items[0].tile_rows
+    svg.text(36, 42, "Phase 6B W2-only row blocking Sweep, 8p NUMA8-15", "title")
+    svg.text(36, 66, f"W1/W3/gate tile_rows={base_tile}; only W2 is split after gate.", "subtitle")
+
+    x0, y0, w, h = 96, 118, 960, 410
+    y_max = nice_upper(max(max(r.ffn_avg_ms, r.w2_ms) for r in items), 100.0)
+    draw_y_axis(svg, x0, y0, h, 0.0, y_max, 5, "ms", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+
+    n = len(items)
+    band = w / n
+    bar_w = band * 0.28
+    for i, item in enumerate(items):
+        cx = x0 + band * i + band / 2
+        ffn_h = item.ffn_avg_ms / y_max * h
+        w2_h = item.w2_ms / y_max * h
+        svg.rect(cx - bar_w - 3, y0 + h - ffn_h, bar_w, ffn_h, "#0f766e")
+        svg.rect(cx + 3, y0 + h - w2_h, bar_w, w2_h, "#dc2626")
+        svg.text(cx, y0 + h + 24, str(item.w2_tile_rows), "label", "middle")
+        svg.text(cx - bar_w / 2 - 3, y0 + h - ffn_h - 8, f"{item.ffn_avg_ms:.0f}", "small", "middle")
+        svg.text(cx + bar_w / 2 + 3, y0 + h - w2_h - 8, f"{item.w2_ms:.0f}", "small", "middle")
+
+    svg.rect(750, 92, 14, 14, "#0f766e")
+    svg.text(770, 104, "FFN total", "legend")
+    svg.rect(870, 92, 14, 14, "#dc2626")
+    svg.text(890, 104, "W2", "legend")
+    svg.text(x0 + w / 2, y0 + h + 54, "ffn_w2_tile_rows", "label", "middle")
+
+    best_wall = min(items, key=lambda r: r.wall_avg_s)
+    best_w2 = min(items, key=lambda r: r.w2_ms)
+    svg.text(96, 612, f"Best wall in this sweep: W2 tile_rows={best_wall.w2_tile_rows}, {best_wall.wall_avg_s:.2f}s rank_avg.", "label")
+    svg.text(96, 636, f"Best W2 avg in this sweep: W2 tile_rows={best_w2.w2_tile_rows}, {best_w2.w2_ms:.1f}ms/block.", "label")
+    svg.text(96, 660, "If smaller W2 chunks improve W2 but hurt wall, the extra GEMM launch/pack overhead dominates.", "small")
+    svg.save(output)
+
+
+def plot_phase6c_blocked_ffn(results: list[Phase6CResult], output: Path) -> None:
+    if not results:
+        return
+
+    svg = Svg(1220, 760)
+    svg.text(36, 42, "Phase 6C Blocked/Fused FFN hidden-K Prototype", "title")
+    svg.text(
+        36,
+        66,
+        "Microbench: block0, 1p NUMA8, DDR. Fused4ZA keeps one streaming worker and uses fast-rational SiLU.",
+        "subtitle",
+    )
+
+    x0, y0, w, h = 96, 126, 980, 420
+    max_total = nice_upper(
+        max(
+            max(
+                r.baseline_total_ms,
+                r.blocked_total_ms,
+                r.fused_total_ms if r.fused_total_ms is not None else 0.0,
+            )
+            for r in results
+        ),
+        100.0,
+    )
+    draw_y_axis(svg, x0, y0, h, 0.0, max_total, 5, "ms", w)
+    svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+
+    colors = {
+        "W1": "#2563eb",
+        "W3": "#0891b2",
+        "gate": "#f59e0b",
+        "W2": "#dc2626",
+        "fused": "#7c3aed",
+    }
+    band = w / len(results)
+    bar_w = band * 0.15
+    for idx, result in enumerate(results):
+        group_x = x0 + band * idx + band / 2
+        bars = [
+            (
+                group_x - 1.5 * bar_w - 12,
+                "base",
+                result.baseline_total_ms,
+                [
+                    ("W1", result.baseline_w1_ms),
+                    ("W3", result.baseline_w3_ms),
+                    ("gate", result.baseline_gate_ms),
+                    ("W2", result.baseline_w2_ms),
+                ],
+                "#334155",
+            ),
+            (
+                group_x - 0.5 * bar_w,
+                "blocked",
+                result.blocked_total_ms,
+                [
+                    ("W1", result.blocked_w1_ms),
+                    ("W3", result.blocked_w3_ms),
+                    ("gate", result.blocked_gate_ms),
+                    ("W2", result.blocked_w2_ms),
+                ],
+                "#0f766e",
+            ),
+        ]
+        if result.fused_total_ms is not None:
+            bars.append(
+                (
+                    group_x + 0.5 * bar_w + 12,
+                    "fused4za",
+                    result.fused_total_ms,
+                    [("fused", result.fused_total_ms)],
+                    "#7c3aed",
+                )
+            )
+        for x, label, total, parts, label_color in bars:
+            y_cursor = y0 + h
+            for part_name, value in parts:
+                part_h = value / max_total * h
+                y_cursor -= part_h
+                svg.rect(x, y_cursor, bar_w, part_h, colors[part_name])
+            svg.text(x + bar_w / 2, y_cursor - 8, f"{total:.0f}", "small", "middle")
+            svg.text(x + bar_w / 2, y0 + h + 24, label, "small", "middle")
+            svg.line(x, y0 + h + 30, x + bar_w, y0 + h + 30, label_color, 2.0)
+
+        svg.text(group_x, y0 + h + 54, f"K={result.k_tile}", "label", "middle")
+        if result.fused_speedup_vs_baseline is not None:
+            svg.text(
+                group_x,
+                y0 + h + 74,
+                f"B {result.speedup:.2f}x / F {result.fused_speedup_vs_baseline:.2f}x",
+                "small",
+                "middle",
+            )
+        else:
+            svg.text(group_x, y0 + h + 74, f"B {result.speedup:.2f}x", "small", "middle")
+
+    legend_x = 700
+    for i, name in enumerate(["W1", "W3", "gate", "W2", "fused"]):
+        svg.rect(legend_x + i * 86, 94, 14, 14, colors[name])
+        svg.text(legend_x + i * 86 + 20, 106, name, "legend")
+
+    best = max(results, key=lambda r: r.fused_speedup_vs_baseline if r.fused_speedup_vs_baseline is not None else r.speedup)
+    scratch_mib = (best.scratch_gate_pair_kib + best.scratch_c_accum_kib) * 36.0 / 1024.0
+    if best.fused_total_ms is not None:
+        best_line = (
+            f"Best: K={best.k_tile}, fused4za {best.fused_total_ms:.1f} ms vs baseline "
+            f"{best.baseline_total_ms:.1f} ms, speedup {best.fused_speedup_vs_baseline:.2f}x."
+        )
+        correctness_line = (
+            f"Fused4ZA uses fast-rational SiLU: rmse/ref_std {best.fused_rmse_ref_std_pct:.6f}%, "
+            f"nonfinite={best.fused_nonfinite}."
+        )
+        interpretation_line = (
+            "Interpretation: fused streaming removes helper boundaries and Gate row-major materialization, "
+            "but is an approximate-SiLU ablation."
+        )
+    else:
+        best_line = (
+            f"Best in this run: K={best.k_tile}, blocked {best.blocked_total_ms:.1f} ms vs baseline "
+            f"{best.baseline_total_ms:.1f} ms, speedup {best.speedup:.2f}x."
+        )
+        correctness_line = (
+            f"Correctness unchanged: blocked rmse/ref_std {best.blocked_rmse_ref_std_pct:.6f}%, "
+            f"nonfinite={best.blocked_nonfinite}."
+        )
+        interpretation_line = "Interpretation: smaller K increases repeated SME helper calls; K=1024 is the best Phase6C-A prototype point."
+    svg.text(
+        96,
+        642,
+        best_line,
+        "label",
+    )
+    svg.text(
+        96,
+        668,
+        correctness_line,
+        "label",
+    )
+    svg.text(
+        96,
+        694,
+        f"Blocked scratch at K={best.k_tile}: {(best.scratch_gate_pair_kib + best.scratch_c_accum_kib):.0f} KiB/thread, about {scratch_mib:.1f} MiB for 36 threads.",
+        "label",
+    )
+    svg.text(
+        96,
+        720,
+        interpretation_line,
+        "small",
+    )
     svg.save(output)
 
 
@@ -2631,6 +3110,8 @@ def plot_phase5c_fexpa(
 def print_tables(
     phase2: list[Phase2Result],
     phase3: list[Phase3Result],
+    phase6b: list[Phase6BResult],
+    phase6c: list[Phase6CResult],
     phase3b: list[Phase3BResult],
     phase3c: list[Phase3CResult],
     phase3d: list[Phase3DResult],
@@ -2659,6 +3140,46 @@ def print_tables(
             f"{item.w1_ms:.1f},{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
             f"{item.w2_share * 100:.1f}%,{item.progress_rows},{item.ffn_summary_rows}"
         )
+    if phase6b:
+        print()
+        print("Phase6B FFN W2 row-blocking sweep")
+        print("name,sweep,mpi_size,tile_rows,w2_tile_rows,wall_avg_s,wall_min_s,wall_max_s,ffn_avg_ms,ffn_p95_ms,w1_ms,w3_ms,gate_ms,w2_ms,w2_share,rank_rows")
+        for item in phase6b:
+            print(
+                f"{item.name},{item.sweep},{item.mpi_size},{item.tile_rows},{item.w2_tile_rows},"
+                f"{item.wall_avg_s:.3f},{item.wall_min_s:.3f},{item.wall_max_s:.3f},"
+                f"{item.ffn_avg_ms:.1f},{item.ffn_p95_ms:.1f},{item.w1_ms:.1f},"
+                f"{item.w3_ms:.1f},{item.gate_ms:.1f},{item.w2_ms:.1f},"
+                f"{item.w2_share * 100:.1f}%,{item.rank_rows}"
+            )
+    if phase6c:
+        print()
+        print("Phase6C blocked/fused FFN hidden-K prototype")
+        print("k_tile,fused_za_strategy,fused_gate_impl,baseline_total_ms,blocked_total_ms,blocked_speedup,fused_total_ms,fused_speedup_vs_baseline,fused_speedup_vs_blocked,baseline_w1_ms,baseline_w3_ms,baseline_gate_ms,baseline_w2_ms,blocked_w1_ms,blocked_w3_ms,blocked_gate_ms,blocked_w2_ms,blocked_tflops,fused_tflops,scratch_gate_pair_kib,scratch_c_accum_kib,fused_scratch_w1_kib,fused_scratch_gate_kib,fused_scratch_accum_kib,baseline_rmse_ref_std_pct,blocked_rmse_ref_std_pct,fused_rmse_ref_std_pct,baseline_nonfinite,blocked_nonfinite,fused_nonfinite,checksum_delta_abs,fused_checksum_delta_abs")
+        for item in phase6c:
+            def fmt(value: Optional[float], digits: int = 3) -> str:
+                return f"{value:.{digits}f}" if value is not None else ""
+
+            print(
+                f"{item.k_tile},{item.fused_za_strategy},{item.fused_gate_impl},"
+                f"{item.baseline_total_ms:.3f},{item.blocked_total_ms:.3f},"
+                f"{item.speedup:.4f},"
+                f"{fmt(item.fused_total_ms)},{fmt(item.fused_speedup_vs_baseline, 4)},"
+                f"{fmt(item.fused_speedup_vs_blocked, 4)},"
+                f"{item.baseline_w1_ms:.3f},{item.baseline_w3_ms:.3f},"
+                f"{item.baseline_gate_ms:.3f},{item.baseline_w2_ms:.3f},"
+                f"{item.blocked_w1_ms:.3f},{item.blocked_w3_ms:.3f},"
+                f"{item.blocked_gate_ms:.3f},{item.blocked_w2_ms:.3f},"
+                f"{item.blocked_tflops:.3f},{fmt(item.fused_tflops)},"
+                f"{item.scratch_gate_pair_kib:.1f},{item.scratch_c_accum_kib:.1f},"
+                f"{fmt(item.fused_scratch_w1_kib, 1)},{fmt(item.fused_scratch_gate_kib, 1)},"
+                f"{fmt(item.fused_scratch_accum_kib, 1)},"
+                f"{item.baseline_rmse_ref_std_pct:.6f},{item.blocked_rmse_ref_std_pct:.6f},"
+                f"{fmt(item.fused_rmse_ref_std_pct, 6)},"
+                f"{item.baseline_nonfinite},{item.blocked_nonfinite},"
+                f"{item.fused_nonfinite if item.fused_nonfinite is not None else ''},"
+                f"{item.checksum_delta_abs:.6f},{fmt(item.fused_checksum_delta_abs, 6)}"
+            )
     if phase3b:
         print()
         print("Phase3B W2 gate-pack fusion")
@@ -2795,6 +3316,8 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     phase2 = parse_phase2(args.logs_root)
     phase3 = parse_phase3(args.logs_root)
+    phase6b = parse_phase6b(args.logs_root)
+    phase6c = parse_phase6c(args.logs_root)
     phase3b = parse_phase3b(args.logs_root)
     phase3c = parse_phase3c(args.logs_root)
     phase3d = parse_phase3d(args.logs_root)
@@ -2807,6 +3330,9 @@ def main() -> None:
     plot_phase2(phase2, args.output_dir / "phase2d_attention_packing_perf_8p.svg")
     plot_phase3_wall(phase3, args.output_dir / "phase3a_ffn_tile_sweep_wall_8p.svg")
     plot_phase3_components(phase3, args.output_dir / "phase3a_ffn_tile_sweep_components_8p.svg")
+    plot_phase6b_tile_sweep(phase6b, args.output_dir / "phase6b_ffn_tile_rows_8p.svg")
+    plot_phase6b_w2_sweep(phase6b, args.output_dir / "phase6b_ffn_w2_tile_rows_8p.svg")
+    plot_phase6c_blocked_ffn(phase6c, args.output_dir / "phase6c_blocked_ffn_k_tile.svg")
     plot_phase3b(phase3b, args.output_dir / "phase3b_w2_gate_pack_8p.svg")
     plot_phase3c(phase3c, args.output_dir / "phase3c_ffn_weight_hbm_stage_8p.svg")
     plot_phase3d(phase3d, args.output_dir / "phase3d_ffn_weight_prefetch_8p.svg")
@@ -2819,6 +3345,8 @@ def main() -> None:
     print_tables(
         phase2,
         phase3,
+        phase6b,
+        phase6c,
         phase3b,
         phase3c,
         phase3d,

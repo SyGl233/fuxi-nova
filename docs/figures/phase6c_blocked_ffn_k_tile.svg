@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="760" viewBox="0 0 1220 760">
+<defs>
+<style>
+.title{font:700 24px sans-serif;fill:#172033}
+.subtitle{font:13px sans-serif;fill:#475569}
+.axis{stroke:#334155;stroke-width:1.2}
+.grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}
+.label{font:12px sans-serif;fill:#334155}
+.small{font:11px sans-serif;fill:#64748b}
+.legend{font:12px sans-serif;fill:#243044}
+</style>
+</defs>
+<text class="title" x="36.0" y="42.0" text-anchor="start">Phase 6C Blocked/Fused FFN hidden-K Prototype</text>
+<text class="subtitle" x="36.0" y="66.0" text-anchor="start">Microbench: block0, 1p NUMA8, DDR. Fused4ZA keeps one streaming worker and uses fast-rational SiLU.</text>
+<line x1="96.0" y1="126.0" x2="96.0" y2="546.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="96.0" y1="546.0" x2="97.0" y2="546.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="96.0" y1="546.0" x2="102.0" y2="546.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="546.0" x2="1076.0" y2="546.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="550.0" text-anchor="end">0ms</text>
+<line x1="96.0" y1="462.0" x2="102.0" y2="462.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="462.0" x2="1076.0" y2="462.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="466.0" text-anchor="end">160ms</text>
+<line x1="96.0" y1="378.0" x2="102.0" y2="378.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="378.0" x2="1076.0" y2="378.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="382.0" text-anchor="end">320ms</text>
+<line x1="96.0" y1="294.0" x2="102.0" y2="294.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="294.0" x2="1076.0" y2="294.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="298.0" text-anchor="end">480ms</text>
+<line x1="96.0" y1="210.0" x2="102.0" y2="210.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="210.0" x2="1076.0" y2="210.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="214.0" text-anchor="end">640ms</text>
+<line x1="96.0" y1="126.0" x2="102.0" y2="126.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="102.0" y1="126.0" x2="1076.0" y2="126.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="88.0" y="130.0" text-anchor="end">800ms</text>
+<line x1="96.0" y1="546.0" x2="1076.0" y2="546.0" stroke="#334155" stroke-width="1.4"/>
+<rect x="151.4" y="438.7" width="36.8" height="107.3" fill="#2563eb"/>
+<rect x="151.4" y="365.1" width="36.8" height="73.6" fill="#0891b2"/>
+<rect x="151.4" y="284.0" width="36.8" height="81.1" fill="#f59e0b"/>
+<rect x="151.4" y="146.6" width="36.8" height="137.3" fill="#dc2626"/>
+<text class="small" x="169.8" y="138.6" text-anchor="middle">761</text>
+<text class="small" x="169.8" y="570.0" text-anchor="middle">base</text>
+<line x1="151.4" y1="576.0" x2="188.1" y2="576.0" stroke="#334155" stroke-width="2.0"/>
+<rect x="200.1" y="463.9" width="36.8" height="82.1" fill="#2563eb"/>
+<rect x="200.1" y="384.9" width="36.8" height="79.1" fill="#0891b2"/>
+<rect x="200.1" y="295.1" width="36.8" height="89.8" fill="#f59e0b"/>
+<rect x="200.1" y="220.0" width="36.8" height="75.1" fill="#dc2626"/>
+<text class="small" x="218.5" y="212.0" text-anchor="middle">621</text>
+<text class="small" x="218.5" y="570.0" text-anchor="middle">blocked</text>
+<line x1="200.1" y1="576.0" x2="236.9" y2="576.0" stroke="#0f766e" stroke-width="2.0"/>
+<rect x="248.9" y="253.1" width="36.8" height="292.9" fill="#7c3aed"/>
+<text class="small" x="267.2" y="245.1" text-anchor="middle">558</text>
+<text class="small" x="267.2" y="570.0" text-anchor="middle">fused4za</text>
+<line x1="248.9" y1="576.0" x2="285.6" y2="576.0" stroke="#7c3aed" stroke-width="2.0"/>
+<text class="label" x="218.5" y="600.0" text-anchor="middle">K=1024</text>
+<text class="small" x="218.5" y="620.0" text-anchor="middle">B 1.22x / F 1.36x</text>
+<rect x="396.4" y="462.2" width="36.8" height="83.8" fill="#2563eb"/>
+<rect x="396.4" y="381.0" width="36.8" height="81.2" fill="#0891b2"/>
+<rect x="396.4" y="300.0" width="36.8" height="81.0" fill="#f59e0b"/>
+<rect x="396.4" y="174.2" width="36.8" height="125.8" fill="#dc2626"/>
+<text class="small" x="414.8" y="166.2" text-anchor="middle">708</text>
+<text class="small" x="414.8" y="570.0" text-anchor="middle">base</text>
+<line x1="396.4" y1="576.0" x2="433.1" y2="576.0" stroke="#334155" stroke-width="2.0"/>
+<rect x="445.1" y="463.3" width="36.8" height="82.7" fill="#2563eb"/>
+<rect x="445.1" y="378.8" width="36.8" height="84.6" fill="#0891b2"/>
+<rect x="445.1" y="300.0" width="36.8" height="78.8" fill="#f59e0b"/>
+<rect x="445.1" y="238.3" width="36.8" height="61.8" fill="#dc2626"/>
+<text class="small" x="463.5" y="230.3" text-anchor="middle">582</text>
+<text class="small" x="463.5" y="570.0" text-anchor="middle">blocked</text>
+<line x1="445.1" y1="576.0" x2="481.9" y2="576.0" stroke="#0f766e" stroke-width="2.0"/>
+<rect x="493.9" y="235.0" width="36.8" height="311.0" fill="#7c3aed"/>
+<text class="small" x="512.2" y="227.0" text-anchor="middle">592</text>
+<text class="small" x="512.2" y="570.0" text-anchor="middle">fused4za</text>
+<line x1="493.9" y1="576.0" x2="530.6" y2="576.0" stroke="#7c3aed" stroke-width="2.0"/>
+<text class="label" x="463.5" y="600.0" text-anchor="middle">K=1024</text>
+<text class="small" x="463.5" y="620.0" text-anchor="middle">B 1.22x / F 1.20x</text>
+<rect x="641.4" y="437.4" width="36.8" height="108.6" fill="#2563eb"/>
+<rect x="641.4" y="358.8" width="36.8" height="78.6" fill="#0891b2"/>
+<rect x="641.4" y="277.7" width="36.8" height="81.1" fill="#f59e0b"/>
+<rect x="641.4" y="153.6" width="36.8" height="124.2" fill="#dc2626"/>
+<text class="small" x="659.8" y="145.6" text-anchor="middle">748</text>
+<text class="small" x="659.8" y="570.0" text-anchor="middle">base</text>
+<line x1="641.4" y1="576.0" x2="678.1" y2="576.0" stroke="#334155" stroke-width="2.0"/>
+<rect x="690.1" y="460.4" width="36.8" height="85.6" fill="#2563eb"/>
+<rect x="690.1" y="377.8" width="36.8" height="82.6" fill="#0891b2"/>
+<rect x="690.1" y="300.0" width="36.8" height="77.8" fill="#f59e0b"/>
+<rect x="690.1" y="238.6" width="36.8" height="61.4" fill="#dc2626"/>
+<text class="small" x="708.5" y="230.6" text-anchor="middle">585</text>
+<text class="small" x="708.5" y="570.0" text-anchor="middle">blocked</text>
+<line x1="690.1" y1="576.0" x2="726.9" y2="576.0" stroke="#0f766e" stroke-width="2.0"/>
+<rect x="738.9" y="291.7" width="36.8" height="254.3" fill="#7c3aed"/>
+<text class="small" x="757.2" y="283.7" text-anchor="middle">484</text>
+<text class="small" x="757.2" y="570.0" text-anchor="middle">fused4za</text>
+<line x1="738.9" y1="576.0" x2="775.6" y2="576.0" stroke="#7c3aed" stroke-width="2.0"/>
+<text class="label" x="708.5" y="600.0" text-anchor="middle">K=1024</text>
+<text class="small" x="708.5" y="620.0" text-anchor="middle">B 1.28x / F 1.54x</text>
+<rect x="886.4" y="456.4" width="36.8" height="89.6" fill="#2563eb"/>
+<rect x="886.4" y="378.1" width="36.8" height="78.3" fill="#0891b2"/>
+<rect x="886.4" y="296.8" width="36.8" height="81.3" fill="#f59e0b"/>
+<rect x="886.4" y="168.9" width="36.8" height="127.9" fill="#dc2626"/>
+<text class="small" x="904.8" y="160.9" text-anchor="middle">718</text>
+<text class="small" x="904.8" y="570.0" text-anchor="middle">base</text>
+<line x1="886.4" y1="576.0" x2="923.1" y2="576.0" stroke="#334155" stroke-width="2.0"/>
+<rect x="935.1" y="454.5" width="36.8" height="91.5" fill="#2563eb"/>
+<rect x="935.1" y="365.5" width="36.8" height="89.0" fill="#0891b2"/>
+<rect x="935.1" y="279.9" width="36.8" height="85.6" fill="#f59e0b"/>
+<rect x="935.1" y="213.1" width="36.8" height="66.8" fill="#dc2626"/>
+<text class="small" x="953.5" y="205.1" text-anchor="middle">621</text>
+<text class="small" x="953.5" y="570.0" text-anchor="middle">blocked</text>
+<line x1="935.1" y1="576.0" x2="971.9" y2="576.0" stroke="#0f766e" stroke-width="2.0"/>
+<rect x="983.9" y="309.5" width="36.8" height="236.5" fill="#7c3aed"/>
+<text class="small" x="1002.2" y="301.5" text-anchor="middle">450</text>
+<text class="small" x="1002.2" y="570.0" text-anchor="middle">fused4za</text>
+<line x1="983.9" y1="576.0" x2="1020.6" y2="576.0" stroke="#7c3aed" stroke-width="2.0"/>
+<text class="label" x="953.5" y="600.0" text-anchor="middle">K=1024</text>
+<text class="small" x="953.5" y="620.0" text-anchor="middle">B 1.16x / F 1.59x</text>
+<rect x="700.0" y="94.0" width="14.0" height="14.0" fill="#2563eb"/>
+<text class="legend" x="720.0" y="106.0" text-anchor="start">W1</text>
+<rect x="786.0" y="94.0" width="14.0" height="14.0" fill="#0891b2"/>
+<text class="legend" x="806.0" y="106.0" text-anchor="start">W3</text>
+<rect x="872.0" y="94.0" width="14.0" height="14.0" fill="#f59e0b"/>
+<text class="legend" x="892.0" y="106.0" text-anchor="start">gate</text>
+<rect x="958.0" y="94.0" width="14.0" height="14.0" fill="#dc2626"/>
+<text class="legend" x="978.0" y="106.0" text-anchor="start">W2</text>
+<rect x="1044.0" y="94.0" width="14.0" height="14.0" fill="#7c3aed"/>
+<text class="legend" x="1064.0" y="106.0" text-anchor="start">fused</text>
+<text class="label" x="96.0" y="642.0" text-anchor="start">Best: K=1024, fused4za 450.4 ms vs baseline 718.3 ms, speedup 1.59x.</text>
+<text class="label" x="96.0" y="668.0" text-anchor="start">Fused4ZA uses fast-rational SiLU: rmse/ref_std 0.241939%, nonfinite=0.</text>
+<text class="label" x="96.0" y="694.0" text-anchor="start">Blocked scratch at K=1024: 640 KiB/thread, about 22.5 MiB for 36 threads.</text>
+<text class="small" x="96.0" y="720.0" text-anchor="start">Interpretation: fused streaming removes helper boundaries and Gate row-major materialization, but is an approximate-SiLU ablation.</text>
+</svg>

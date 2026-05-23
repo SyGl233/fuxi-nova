@@ -1165,6 +1165,8 @@ struct OneStepWorkspace {
     int lower_selected_config = 0;
     bool ffn_tiled_config = false;
     int ffn_tile_rows_config = 0;
+    bool ffn_fused_config = false;
+    int ffn_fused_k_tile_config = 0;
     bool ffn_weight_stage_config = false;
     bool ffn_weight_prefetch_config = false;
     bool attention_weight_stage_config = false;
@@ -1204,6 +1206,9 @@ struct OneStepWorkspace {
     std::vector<std::uint16_t> w1_gate;
     std::vector<std::uint16_t> w3_out;
     std::vector<std::uint16_t> ffn_output;
+    std::vector<float> ffn_fused_w1_colmajor;
+    std::vector<std::uint16_t> ffn_fused_gate_a_packed;
+    std::vector<float> ffn_fused_c_accum;
 
     std::vector<std::uint16_t> final_block_token_major;
     std::vector<std::uint16_t> final_h;
@@ -1251,6 +1256,7 @@ struct OneStepWorkspace {
     std::vector<AttentionScratch> attention_scratch;
     std::vector<fuxi_nova::model::sme::AttentionPipelineScratchView> attention_pipeline_scratch;
     std::vector<fuxi_nova::model::sme::FfnTileScratchView> ffn_tile_scratch;
+    std::vector<fuxi_nova::model::sme::FfnFusedScratchView> ffn_fused_scratch;
 
     OneStepWorkspace(
         int threads,
@@ -1261,6 +1267,8 @@ struct OneStepWorkspace {
         int lower_selected,
         bool ffn_tiled,
         int ffn_tile_rows,
+        bool ffn_fused,
+        int ffn_fused_k_tile,
         bool ffn_weight_stage,
         bool ffn_weight_prefetch,
         bool attention_weight_stage,
@@ -1276,6 +1284,8 @@ struct OneStepWorkspace {
           lower_selected_config(lower_selected),
           ffn_tiled_config(ffn_tiled),
           ffn_tile_rows_config(ffn_tile_rows),
+          ffn_fused_config(ffn_fused),
+          ffn_fused_k_tile_config(ffn_fused_k_tile),
           ffn_weight_stage_config(ffn_weight_stage),
           ffn_weight_prefetch_config(ffn_weight_prefetch),
           attention_weight_stage_config(attention_weight_stage),
@@ -1308,11 +1318,19 @@ struct OneStepWorkspace {
           attn_canonical_output(use_hbm_workspace ? 0 : hidden_count()),
           after_attn(use_hbm_workspace ? 0 : hidden_count()),
           norm2_out(use_hbm_workspace ? 0 : hidden_count()),
-          w1_gate((use_hbm_workspace && ffn_tiled) ? 0 :
-                  (ffn_tiled ? ffn_tile_count(threads, ffn_tile_rows) : ffn_count())),
-          w3_out((use_hbm_workspace && ffn_tiled) ? 0 :
-                 (ffn_tiled ? ffn_tile_count(threads, ffn_tile_rows) : ffn_count())),
+          w1_gate(ffn_fused ? 0 :
+                  ((use_hbm_workspace && ffn_tiled) ? 0 :
+                   (ffn_tiled ? ffn_tile_count(threads, ffn_tile_rows) : ffn_count()))),
+          w3_out(ffn_fused ? 0 :
+                 ((use_hbm_workspace && ffn_tiled) ? 0 :
+                  (ffn_tiled ? ffn_tile_count(threads, ffn_tile_rows) : ffn_count()))),
           ffn_output(use_hbm_workspace ? 0 : hidden_count()),
+          ffn_fused_w1_colmajor(
+              ffn_fused ? static_cast<std::size_t>(threads) * m_block * ffn_fused_k_tile : 0),
+          ffn_fused_gate_a_packed(
+              ffn_fused ? static_cast<std::size_t>(threads) * m_block * ffn_fused_k_tile : 0),
+          ffn_fused_c_accum(
+              ffn_fused ? static_cast<std::size_t>(threads) * m_block * StaticConfig::kHidden : 0),
           final_block_token_major(use_hbm_workspace ? 0 : hidden_count()),
           final_h(use_hbm_workspace ? 0 : hidden_count()),
           upper_gemm(use_hbm_workspace ? 0 :
@@ -1331,7 +1349,8 @@ struct OneStepWorkspace {
           rope_scratch(static_cast<std::size_t>(threads)),
           attention_scratch(static_cast<std::size_t>(threads)),
           attention_pipeline_scratch(static_cast<std::size_t>(threads)),
-          ffn_tile_scratch(static_cast<std::size_t>(threads)) {
+          ffn_tile_scratch(static_cast<std::size_t>(threads)),
+          ffn_fused_scratch(static_cast<std::size_t>(threads)) {
         patch_im2col_ptr = patch_im2col.data();
         const_im2col_ptr = const_im2col.data();
         patch_gemm_ptr = patch_gemm.data();
@@ -1579,6 +1598,21 @@ struct OneStepWorkspace {
                         w3_out_ptr + static_cast<std::size_t>(tid) * tile_elements,
                     };
             }
+            if (ffn_fused) {
+                const std::size_t fused_gate_elements =
+                    static_cast<std::size_t>(m_block) * ffn_fused_k_tile;
+                const std::size_t fused_accum_elements =
+                    static_cast<std::size_t>(m_block) * StaticConfig::kHidden;
+                ffn_fused_scratch[static_cast<std::size_t>(tid)] =
+                    fuxi_nova::model::sme::FfnFusedScratchView{
+                        ffn_fused_w1_colmajor.data() +
+                            static_cast<std::size_t>(tid) * fused_gate_elements,
+                        ffn_fused_gate_a_packed.data() +
+                            static_cast<std::size_t>(tid) * fused_gate_elements,
+                        ffn_fused_c_accum.data() +
+                            static_cast<std::size_t>(tid) * fused_accum_elements,
+                    };
+            }
         }
     }
 
@@ -1617,6 +1651,9 @@ struct OneStepWorkspace {
         add_vector_record(records, "w1_gate", w1_gate);
         add_vector_record(records, "w3_out", w3_out);
         add_vector_record(records, "ffn_output", ffn_output);
+        add_vector_record(records, "ffn_fused_w1_colmajor", ffn_fused_w1_colmajor);
+        add_vector_record(records, "ffn_fused_gate_a_packed", ffn_fused_gate_a_packed);
+        add_vector_record(records, "ffn_fused_c_accum", ffn_fused_c_accum);
 
         add_vector_record(records, "final_block_token_major", final_block_token_major);
         add_vector_record(records, "final_h", final_h);
@@ -1625,6 +1662,7 @@ struct OneStepWorkspace {
         add_vector_record(records, "block_timings", block_timings);
         add_vector_record(records, "attention_pipeline_scratch_views", attention_pipeline_scratch);
         add_vector_record(records, "ffn_tile_scratch_views", ffn_tile_scratch);
+        add_vector_record(records, "ffn_fused_scratch_views", ffn_fused_scratch);
 
         add_workspace_record(
             records,
@@ -1773,6 +1811,9 @@ struct OneStepWorkspace {
     int m_block,
     bool ffn_tiled,
     int ffn_tile_rows,
+    int ffn_w2_tile_rows,
+    bool ffn_fused,
+    int ffn_fused_k_tile,
     bool ffn_gate_pack,
     FfnGateImpl ffn_gate_impl,
     bool ffn_weight_stage,
@@ -1782,6 +1823,7 @@ struct OneStepWorkspace {
     bool flash_attention,
     bool flash_qkv_prepack,
     bool flash_kv_cache,
+    int flash_kv_tile,
     bool attention_core_detail_timing,
     AttentionSoftmaxImpl attention_softmax_impl,
     bool patch_gemm_kblocked,
@@ -1890,13 +1932,18 @@ struct OneStepWorkspace {
     runtime.workspace.attention_scratch_by_thread = workspace.attention_pipeline_scratch.data();
     runtime.workspace.ffn_tile_scratch_by_thread =
         ffn_tiled ? workspace.ffn_tile_scratch.data() : nullptr;
+    runtime.workspace.ffn_fused_scratch_by_thread =
+        ffn_fused ? workspace.ffn_fused_scratch.data() : nullptr;
     runtime.team = &team;
     runtime.m_block = m_block;
     runtime.measure_projection_pack_only = true;
     runtime.use_tiled_ffn = ffn_tiled;
     runtime.ffn_tile_rows = ffn_tiled ? ffn_tile_rows : 0;
+    runtime.ffn_w2_tile_rows = ffn_tiled ? ffn_w2_tile_rows : 0;
     runtime.use_ffn_gate_pack_fusion = ffn_tiled && ffn_gate_pack;
     runtime.ffn_gate_impl = ffn_gate_impl;
+    runtime.use_fused_ffn = ffn_fused;
+    runtime.ffn_fused_k_tile = ffn_fused ? ffn_fused_k_tile : 0;
     runtime.use_ffn_weight_hbm_stage = ffn_weight_stage;
     runtime.use_ffn_weight_prefetch = ffn_weight_prefetch;
     runtime.use_ffn_weight_prefetch_async = ffn_weight_prefetch_async;
@@ -1904,6 +1951,7 @@ struct OneStepWorkspace {
     runtime.use_flash_attention = flash_attention;
     runtime.use_flash_qkv_prepack = flash_qkv_prepack;
     runtime.use_flash_kv_cache = flash_kv_cache;
+    runtime.flash_kv_tile = flash_kv_tile;
     runtime.use_attention_core_detail_timing = attention_core_detail_timing;
     runtime.attention_softmax_impl = attention_softmax_impl;
     runtime.use_patch_gemm_kblocked = patch_gemm_kblocked;
@@ -1925,6 +1973,7 @@ struct AppConfig {
     int threads = 36;
     int m_block = 64;
     int ffn_tile_rows = kDefaultFfnTileRows;
+    int ffn_w2_tile_rows = 0;
     int hbm_node = -1;
     int hbm_node_base = kHbmNodeBase;
     int cpu_stride = kDefaultCpuStride;
@@ -1942,6 +1991,8 @@ struct AppConfig {
     bool patch_embed_detail = false;
     bool print_affinity = false;
     bool ffn_tiled = true;
+    bool ffn_fused = false;
+    int ffn_fused_k_tile = 1024;
     bool ffn_gate_pack = false;
     FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
     bool ffn_weight_stage = false;
@@ -1951,6 +2002,7 @@ struct AppConfig {
     bool flash_attention = false;
     bool flash_qkv_prepack = false;
     bool flash_kv_cache = false;
+    int flash_kv_tile = StaticConfig::kAttnTile;
     bool attention_core_detail_timing = false;
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     bool patch_gemm_kblocked = false;
@@ -2243,6 +2295,10 @@ float parse_float(const std::string& value, const char* name) {
     return parsed;
 }
 
+bool is_supported_flash_kv_tile(int tile) {
+    return tile == 64 || tile == 128 || tile == 256 || tile == 320 || tile == 640;
+}
+
 void print_usage(const char* argv0) {
     std::cout
         << "Usage: " << argv0 << " [options]\n\n"
@@ -2267,6 +2323,9 @@ void print_usage(const char* argv0) {
         << "  --ffn-tiled 0|1         Phase2A tiled FFN; default: 1\n"
         << "  --ffn-tile-rows N       tiled FFN row tile, m-block aligned; default: "
         << kDefaultFfnTileRows << "\n"
+        << "  --ffn-w2-tile-rows N    Phase6B W2-only row tile, 0 means ffn-tile-rows; default: 0\n"
+        << "  --ffn-fused 0|1         Phase6C-C fused streaming FFN worker; default: 0\n"
+        << "  --ffn-fused-k-tile N    FFN hidden K tile for fused worker; default: 1024\n"
         << "  --ffn-gate-pack 0|1     Phase3B: write SiLU gate directly into W2 A-pack scratch; default: 0\n"
         << "  --ffn-gate-impl NAME    FFN SiLU gate impl: scalar_selected|fast_rational|sve_fast_rational|sve_fexpa; default: scalar_selected\n"
         << "  --ffn-weight-stage 0|1  Phase3C: stage current block packed FFN weights in HBM; default: 0\n"
@@ -2276,6 +2335,7 @@ void print_usage(const char* argv0) {
         << "  --flash-attention 0|1   Phase2D FlashAttention core path; requires build option; default: 0\n"
         << "  --flash-qkv-prepack 0|1 Phase2D-B2 RoPE emits Flash-packed Q/K/V; default: 0\n"
         << "  --flash-kv-cache 0|1    Phase2D-B3 cache packed K/V tiles inside Flash core; default: 0\n"
+        << "  --flash-kv-tile N       Phase7A FlashAttention KV tile: 64|128|256|320|640; default: 128\n"
         << "  --attention-core-detail-timing 0|1 Phase4A: split Flash core timing; default: 0\n"
         << "  --attention-softmax-impl NAME FlashAttention softmax impl: prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2; default: prod_double\n"
         << "  --patch-gemm-kblocked 0|1 Phase4C-A: K-blocked Patch Embed GEMM; default: 0\n"
@@ -2355,6 +2415,14 @@ AppConfig parse_args(int argc, char** argv) {
         } else if (key == "--ffn-tile-rows") {
             cfg.ffn_tile_rows =
                 std::max(1, parse_int(require_value("--ffn-tile-rows"), "--ffn-tile-rows"));
+        } else if (key == "--ffn-w2-tile-rows") {
+            cfg.ffn_w2_tile_rows =
+                std::max(0, parse_int(require_value("--ffn-w2-tile-rows"), "--ffn-w2-tile-rows"));
+        } else if (key == "--ffn-fused") {
+            cfg.ffn_fused = parse_int(require_value("--ffn-fused"), "--ffn-fused") != 0;
+        } else if (key == "--ffn-fused-k-tile") {
+            cfg.ffn_fused_k_tile =
+                std::max(1, parse_int(require_value("--ffn-fused-k-tile"), "--ffn-fused-k-tile"));
         } else if (key == "--ffn-gate-pack") {
             cfg.ffn_gate_pack = parse_int(require_value("--ffn-gate-pack"), "--ffn-gate-pack") != 0;
         } else if (key == "--ffn-gate-impl") {
@@ -2380,6 +2448,9 @@ AppConfig parse_args(int argc, char** argv) {
         } else if (key == "--flash-kv-cache") {
             cfg.flash_kv_cache =
                 parse_int(require_value("--flash-kv-cache"), "--flash-kv-cache") != 0;
+        } else if (key == "--flash-kv-tile") {
+            cfg.flash_kv_tile =
+                parse_int(require_value("--flash-kv-tile"), "--flash-kv-tile");
         } else if (key == "--attention-core-detail-timing") {
             cfg.attention_core_detail_timing =
                 parse_int(require_value("--attention-core-detail-timing"),
@@ -2554,6 +2625,9 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
     int count,
     bool ffn_tiled,
     int ffn_tile_rows,
+    int ffn_w2_tile_rows,
+    bool ffn_fused,
+    int ffn_fused_k_tile,
     bool ffn_gate_pack,
     FfnGateImpl ffn_gate_impl,
     bool ffn_weight_stage,
@@ -2613,6 +2687,8 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
          << " blocks=" << count
          << " ffn_tiled=" << (ffn_tiled ? 1 : 0)
          << " ffn_tile_rows=" << ffn_tile_rows
+         << " ffn_fused=" << (ffn_fused ? 1 : 0)
+         << " ffn_fused_k_tile=" << (ffn_fused ? ffn_fused_k_tile : 0)
          << " ffn_avg_ms=" << std::fixed << std::setprecision(6) << ffn_avg
          << " ffn_min_ms=" << totals.front()
          << " ffn_p50_ms=" << percentile(0.50)
@@ -2629,7 +2705,8 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
          << " ffn_weight_stage=" << (ffn_weight_stage ? 1 : 0)
          << " ffn_weight_prefetch=" << (ffn_weight_prefetch ? 1 : 0)
          << " ffn_weight_prefetch_async=" << (ffn_weight_prefetch_async ? 1 : 0)
-         << " ffn_gate_impl=" << ffn_gate_impl_name(ffn_gate_impl);
+         << " ffn_gate_impl=" << ffn_gate_impl_name(ffn_gate_impl)
+         << " ffn_w2_tile_rows=" << ffn_w2_tile_rows;
     std::cout << line.str() << "\n";
 }
 
@@ -3220,6 +3297,9 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " m_block=" << cfg.m_block
               << " ffn_tiled=" << (cfg.ffn_tiled ? 1 : 0)
               << " ffn_tile_rows=" << cfg.ffn_tile_rows
+              << " ffn_w2_tile_rows=" << cfg.ffn_w2_tile_rows
+              << " ffn_fused=" << (cfg.ffn_fused ? 1 : 0)
+              << " ffn_fused_k_tile=" << cfg.ffn_fused_k_tile
               << " ffn_gate_pack=" << (cfg.ffn_gate_pack ? 1 : 0)
               << " ffn_gate_impl=" << ffn_gate_impl_name(cfg.ffn_gate_impl)
               << " ffn_weight_stage=" << (cfg.ffn_weight_stage ? 1 : 0)
@@ -3229,6 +3309,7 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " flash_attention=" << (cfg.flash_attention ? 1 : 0)
               << " flash_qkv_prepack=" << (cfg.flash_qkv_prepack ? 1 : 0)
               << " flash_kv_cache=" << (cfg.flash_kv_cache ? 1 : 0)
+              << " flash_kv_tile=" << cfg.flash_kv_tile
               << " attention_core_detail_timing="
               << (cfg.attention_core_detail_timing ? 1 : 0)
               << " attention_softmax_impl=" << attention_softmax_impl_name(cfg.attention_softmax_impl)
@@ -3236,6 +3317,15 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " patch_gemm_k_tile=" << cfg.patch_gemm_k_tile
               << " repeat=" << cfg.repeat
               << " warmup=" << cfg.warmup << "\n";
+#if FUXI_NOVA_ENABLE_SME
+    if (cfg.ffn_fused) {
+        std::cout << "fused_ffn_compile_gate="
+                  << fuxi_nova::kernels::sme::fused_ffn_gate_impl_name()
+                  << " fused_ffn_compile_za="
+                  << fuxi_nova::kernels::sme::fused_ffn_za_strategy_name()
+                  << "\n";
+    }
+#endif
     std::cout << "dida_input=" << cfg.dida_input_path
               << " forcing=" << cfg.forcing_path
               << " buffer_root=" << cfg.buffer_root
@@ -3290,6 +3380,16 @@ int main(int argc, char** argv) {
             throw std::logic_error(
                 "--flash-attention 1 requires a binary built with "
                 "-DFUXI_NOVA_ENABLE_FLASH_ATTENTION=ON");
+        }
+        if (cfg.flash_attention) {
+            if (!is_supported_flash_kv_tile(cfg.flash_kv_tile)) {
+                throw std::invalid_argument(
+                    "--flash-kv-tile must be one of 64,128,256,320,640");
+            }
+            if (cfg.flash_qkv_prepack && cfg.flash_kv_tile != StaticConfig::kAttnTile) {
+                throw std::invalid_argument(
+                    "--flash-qkv-prepack currently requires --flash-kv-tile 128");
+            }
         }
         if (cfg.attention_softmax_impl != AttentionSoftmaxImpl::ProdDouble) {
             if (!cfg.flash_attention) {
@@ -3351,8 +3451,23 @@ int main(int argc, char** argv) {
             throw std::invalid_argument(
                 "ffn_tile_rows must be >= m_block, <= token count, and divisible by m_block");
         }
+        if (cfg.ffn_tiled && cfg.ffn_w2_tile_rows > 0 &&
+            (cfg.ffn_w2_tile_rows < cfg.m_block ||
+             cfg.ffn_w2_tile_rows > cfg.ffn_tile_rows ||
+             (cfg.ffn_w2_tile_rows % cfg.m_block) != 0)) {
+            throw std::invalid_argument(
+                "ffn_w2_tile_rows must be 0 or an m_block-aligned row count <= ffn_tile_rows");
+        }
         if (cfg.ffn_gate_pack && !cfg.ffn_tiled) {
             throw std::invalid_argument("ffn_gate_pack requires ffn_tiled=1");
+        }
+        if (cfg.ffn_fused) {
+            if (cfg.ffn_fused_k_tile <= 0 ||
+                (StaticConfig::kFfnHidden % cfg.ffn_fused_k_tile) != 0 ||
+                (cfg.ffn_fused_k_tile % (2 * sme_info.svcntw)) != 0) {
+                throw std::invalid_argument(
+                    "ffn_fused_k_tile must divide ffn_hidden and be a multiple of 2*svcntw");
+            }
         }
         if (cfg.ffn_gate_pack &&
             (cfg.ffn_gate_impl == FfnGateImpl::SveFastRational ||
@@ -3435,6 +3550,7 @@ int main(int argc, char** argv) {
             print_rank_progress(mpi.rank, "thread_team_done", elapsed_ms(app_begin, Clock::now()));
             print_rank_progress(mpi.rank, "workspace_alloc_begin", elapsed_ms(app_begin, Clock::now()));
         }
+        const bool effective_ffn_tiled = cfg.ffn_tiled && !cfg.ffn_fused;
         OneStepWorkspace workspace(
             cfg.threads,
             cfg.m_block,
@@ -3442,8 +3558,10 @@ int main(int argc, char** argv) {
             const_k,
             static_cast<int>(assets.upper_selected.size()),
             static_cast<int>(assets.lower_selected.size()),
-            cfg.ffn_tiled,
+            effective_ffn_tiled,
             cfg.ffn_tile_rows,
+            cfg.ffn_fused,
+            cfg.ffn_fused_k_tile,
             cfg.ffn_weight_stage,
             cfg.ffn_weight_prefetch,
             cfg.attention_weight_stage,
@@ -3467,8 +3585,11 @@ int main(int argc, char** argv) {
                 workspace,
                 team,
                 cfg.m_block,
-                cfg.ffn_tiled,
+                effective_ffn_tiled,
                 cfg.ffn_tile_rows,
+                cfg.ffn_w2_tile_rows,
+                cfg.ffn_fused,
+                cfg.ffn_fused_k_tile,
                 cfg.ffn_gate_pack,
                 cfg.ffn_gate_impl,
                 cfg.ffn_weight_stage,
@@ -3478,6 +3599,7 @@ int main(int argc, char** argv) {
                 cfg.flash_attention,
                 cfg.flash_qkv_prepack,
                 cfg.flash_kv_cache,
+                cfg.flash_kv_tile,
                 cfg.attention_core_detail_timing,
                 cfg.attention_softmax_impl,
                 cfg.patch_gemm_kblocked,
@@ -3594,8 +3716,11 @@ int main(int argc, char** argv) {
                     iter,
                     workspace.block_timings.data(),
                     StaticConfig::kBlocks,
-                    cfg.ffn_tiled,
-                    cfg.ffn_tiled ? cfg.ffn_tile_rows : 0,
+                    effective_ffn_tiled,
+                    effective_ffn_tiled ? cfg.ffn_tile_rows : 0,
+                    effective_ffn_tiled ? cfg.ffn_w2_tile_rows : 0,
+                    cfg.ffn_fused,
+                    cfg.ffn_fused_k_tile,
                     cfg.ffn_gate_pack,
                     cfg.ffn_gate_impl,
                     cfg.ffn_weight_stage,

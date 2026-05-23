@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="760" viewBox="0 0 1220 760">
+<defs>
+<style>
+.bg{fill:#f8fafc}
+.panel{fill:#ffffff;stroke:#d8e0ea;stroke-width:1.2}
+.title{font:700 24px sans-serif;fill:#172033}
+.subtitle{font:13px sans-serif;fill:#475569}
+.axis{stroke:#334155;stroke-width:1.3}
+.grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}
+.label{font:12px sans-serif;fill:#334155}
+.small{font:11px sans-serif;fill:#64748b}
+.tiny{font:10px sans-serif;fill:#64748b}
+.legend{font:12px sans-serif;fill:#243044}
+.note{font:13px sans-serif;fill:#243044}
+</style>
+</defs>
+<rect class="bg" x="0" y="0" width="1220" height="760"/>
+<text class="title" x="36" y="42">Phase 6C-D Production Full-Flow Result</text>
+<text class="subtitle" x="36" y="68">Production one-step, 4za_alt + poly5 fused FFN, HBM workspace, FlashAttention, attention/FFN weight staging, Patch K-blocking.</text>
+
+<rect class="panel" x="36" y="92" width="560" height="460" rx="10"/>
+<text class="legend" x="60" y="122">Full-flow wall time</text>
+<text class="small" x="60" y="144">Lower is better, seconds</text>
+<line class="axis" x1="96" y1="435" x2="560" y2="435"/>
+<line class="axis" x1="96" y1="135" x2="96" y2="435"/>
+<line class="grid" x1="96" y1="435" x2="560" y2="435"/>
+<line class="grid" x1="96" y1="360" x2="560" y2="360"/>
+<line class="grid" x1="96" y1="285" x2="560" y2="285"/>
+<line class="grid" x1="96" y1="210" x2="560" y2="210"/>
+<line class="grid" x1="96" y1="135" x2="560" y2="135"/>
+<text class="small" x="88" y="439" text-anchor="end">0</text>
+<text class="small" x="88" y="364" text-anchor="end">8</text>
+<text class="small" x="88" y="289" text-anchor="end">16</text>
+<text class="small" x="88" y="214" text-anchor="end">24</text>
+<text class="small" x="88" y="139" text-anchor="end">32</text>
+
+<rect x="128" y="161.6" width="54" height="273.4" fill="#64748b"/>
+<text class="small" x="155" y="153.6" text-anchor="middle">29.160s</text>
+<text class="tiny" x="155" y="462" text-anchor="middle">Phase5C</text>
+<text class="tiny" x="155" y="478" text-anchor="middle">1p</text>
+
+<rect x="216" y="221.9" width="54" height="213.1" fill="#0f766e"/>
+<text class="small" x="243" y="213.9" text-anchor="middle">22.732s</text>
+<text class="tiny" x="243" y="462" text-anchor="middle">Phase6C-D</text>
+<text class="tiny" x="243" y="478" text-anchor="middle">1p</text>
+
+<rect x="316" y="145.5" width="54" height="289.5" fill="#64748b"/>
+<text class="small" x="343" y="137.5" text-anchor="middle">30.877s</text>
+<text class="tiny" x="343" y="462" text-anchor="middle">Phase5C</text>
+<text class="tiny" x="343" y="478" text-anchor="middle">8p avg</text>
+
+<rect x="404" y="176.3" width="54" height="258.7" fill="#2563eb"/>
+<text class="small" x="431" y="168.3" text-anchor="middle">27.592s</text>
+<text class="tiny" x="431" y="462" text-anchor="middle">Phase6A</text>
+<text class="tiny" x="431" y="478" text-anchor="middle">8p avg</text>
+
+<rect x="492" y="199.2" width="54" height="235.8" fill="#dc2626"/>
+<text class="small" x="519" y="191.2" text-anchor="middle">25.154s</text>
+<text class="tiny" x="519" y="462" text-anchor="middle">Phase6C-D</text>
+<text class="tiny" x="519" y="478" text-anchor="middle">8p avg</text>
+
+<text class="note" x="60" y="512">1p speedup: 29.160s to 22.732s = 1.28x</text>
+<text class="note" x="60" y="534">8p speedup: 30.877s to 25.154s = 1.23x; 8p wall range 24.505-25.411s.</text>
+
+<rect class="panel" x="624" y="92" width="560" height="460" rx="10"/>
+<text class="legend" x="648" y="122">Per-block component time</text>
+<text class="small" x="648" y="144">Attention and FFN averages, milliseconds/block</text>
+<line class="axis" x1="684" y1="435" x2="1148" y2="435"/>
+<line class="axis" x1="684" y1="135" x2="684" y2="435"/>
+<line class="grid" x1="684" y1="435" x2="1148" y2="435"/>
+<line class="grid" x1="684" y1="360" x2="1148" y2="360"/>
+<line class="grid" x1="684" y1="285" x2="1148" y2="285"/>
+<line class="grid" x1="684" y1="210" x2="1148" y2="210"/>
+<line class="grid" x1="684" y1="135" x2="1148" y2="135"/>
+<text class="small" x="676" y="439" text-anchor="end">0</text>
+<text class="small" x="676" y="364" text-anchor="end">140</text>
+<text class="small" x="676" y="289" text-anchor="end">280</text>
+<text class="small" x="676" y="214" text-anchor="end">420</text>
+<text class="small" x="676" y="139" text-anchor="end">560</text>
+
+<rect x="712" y="216.7" width="22" height="218.3" fill="#0891b2"/>
+<rect x="738" y="184.0" width="22" height="251.0" fill="#f97316"/>
+<text class="tiny" x="736" y="462" text-anchor="middle">P5C 1p</text>
+
+<rect x="802" y="233.2" width="22" height="201.8" fill="#0891b2"/>
+<rect x="828" y="282.9" width="22" height="152.1" fill="#f97316"/>
+<text class="tiny" x="826" y="462" text-anchor="middle">P6C 1p</text>
+
+<rect x="892" y="231.5" width="22" height="203.5" fill="#0891b2"/>
+<rect x="918" y="151.9" width="22" height="283.1" fill="#f97316"/>
+<text class="tiny" x="916" y="462" text-anchor="middle">P5C 8p</text>
+
+<rect x="982" y="227.5" width="22" height="207.5" fill="#0891b2"/>
+<rect x="1008" y="216.5" width="22" height="218.5" fill="#f97316"/>
+<text class="tiny" x="1006" y="462" text-anchor="middle">P6A 8p</text>
+
+<rect x="1072" y="225.7" width="22" height="209.3" fill="#0891b2"/>
+<rect x="1098" y="262.9" width="22" height="172.1" fill="#f97316"/>
+<text class="tiny" x="1096" y="462" text-anchor="middle">P6C 8p</text>
+
+<rect x="902" y="112" width="12" height="12" fill="#0891b2"/>
+<text class="legend" x="920" y="123">Attention/block</text>
+<rect x="1042" y="112" width="12" height="12" fill="#f97316"/>
+<text class="legend" x="1060" y="123">FFN/block</text>
+
+<text class="note" x="648" y="512">FFN 1p: 468.466ms to 283.932ms = 1.65x faster.</text>
+<text class="note" x="648" y="534">FFN 8p: 528.498ms to 321.261ms = 1.65x faster vs Phase5C, 1.27x vs Phase6A.</text>
+
+<rect class="panel" x="36" y="584" width="1148" height="118" rx="10"/>
+<text class="note" x="60" y="620">Correctness: final DIDA vs Stage10-C reference rmse/ref_std = 0.008941%, nonfinite = 0; all 8p rank checksums are equal.</text>
+<text class="note" x="60" y="648">HBM workspace: logical 8777.221 MiB, physical capacity 3878.915 MiB; HBM capacity 3392.000 MiB after reuse.</text>
+<text class="note" x="60" y="676">Interpretation: fused FFN removes large W1/W3/gate materialization and ordinary W2 A-pack pass; Attention remains the next large block-chain cost.</text>
+</svg>

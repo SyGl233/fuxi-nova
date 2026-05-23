@@ -41,16 +41,19 @@ constexpr float kAttentionScale = 1.0f / 8.0f;
 constexpr int kSoftmaxDiagRowStride = 16;
 constexpr int kSoftmaxDiagColStride = 16;
 constexpr int kFlashTileQ = StaticConfig::kAttnTile;
+// 预打包 Q/K/V layout 仍固定按 128-token tile 组织；Phase7A 只让运行时
+// canonical Q/K/V 路径的 Flash KV tile 可调。
 constexpr int kFlashTileK = StaticConfig::kAttnTile;
-constexpr int kFlashTileCount = StaticConfig::kWindowTokensPadded / kFlashTileK;
-constexpr std::size_t kFlashPackedTileElements =
-    static_cast<std::size_t>(kFlashTileK) * StaticConfig::kHeadDim;
 constexpr std::size_t kFfnPackedWeightElements =
     static_cast<std::size_t>(StaticConfig::kHidden) * StaticConfig::kFfnHidden;
 constexpr std::size_t kAttentionQkvPackedWeightElements =
     static_cast<std::size_t>(StaticConfig::kHidden) * 3 * StaticConfig::kHidden;
 constexpr std::size_t kAttentionWoPackedWeightElements =
     static_cast<std::size_t>(StaticConfig::kHidden) * StaticConfig::kHidden;
+
+constexpr bool is_supported_flash_kv_tile(int tile) {
+    return tile == 64 || tile == 128 || tile == 256 || tile == 320 || tile == 640;
+}
 
 double elapsed_ms(Clock::time_point begin, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
@@ -817,7 +820,7 @@ void validate_ffn_args(const FfnSmeArgs& args) {
         args.output == nullptr) {
         throw std::invalid_argument("FfnSmeArgs contains null buffer");
     }
-    if (!args.tiled && (args.w1_gate == nullptr || args.w3_out == nullptr)) {
+    if (!args.fused && !args.tiled && (args.w1_gate == nullptr || args.w3_out == nullptr)) {
         throw std::invalid_argument("FfnSmeArgs full path contains null intermediate buffer");
     }
     if (args.rows <= 0 || args.m_block <= 0 || (args.rows % args.m_block) != 0) {
@@ -827,12 +830,30 @@ void validate_ffn_args(const FfnSmeArgs& args) {
         args.ffn_hidden != StaticConfig::kFfnHidden) {
         throw std::invalid_argument("FfnSmeArgs shape must match StaticConfig");
     }
-    if (args.tiled) {
+    if (args.fused) {
+        if (args.fused_k_tile <= 0 ||
+            (args.ffn_hidden % args.fused_k_tile) != 0 ||
+            (args.fused_k_tile % 2) != 0) {
+            throw std::invalid_argument(
+                "FfnSmeArgs fused_k_tile must be positive, even, and divide ffn_hidden");
+        }
+        if (args.fused_scratch_by_thread == nullptr) {
+            throw std::invalid_argument("FfnSmeArgs fused path missing thread scratch table");
+        }
+    }
+    if (args.tiled && !args.fused) {
         const int tile_rows = args.tile_rows > 0 ? args.tile_rows : args.m_block;
         if (tile_rows < args.m_block ||
             tile_rows > args.rows ||
             (tile_rows % args.m_block) != 0) {
             throw std::invalid_argument("FfnSmeArgs tile_rows must be an m_block-aligned row count");
+        }
+        const int w2_tile_rows = args.w2_tile_rows > 0 ? args.w2_tile_rows : tile_rows;
+        if (w2_tile_rows < args.m_block ||
+            w2_tile_rows > tile_rows ||
+            (w2_tile_rows % args.m_block) != 0) {
+            throw std::invalid_argument(
+                "FfnSmeArgs w2_tile_rows must be m_block-aligned and <= tile_rows");
         }
         if (args.tile_scratch_by_thread == nullptr) {
             throw std::invalid_argument("FfnSmeArgs tiled path missing thread scratch table");
@@ -849,7 +870,7 @@ void validate_ffn_args(const FfnSmeArgs& args) {
 }
 
 void validate_ffn_tile_scratch_table(ThreadTeam& team, const FfnSmeArgs& args) {
-    if (!args.tiled) {
+    if (!args.tiled || args.fused) {
         return;
     }
     if (args.tile_scratch_by_thread == nullptr) {
@@ -859,6 +880,23 @@ void validate_ffn_tile_scratch_table(ThreadTeam& team, const FfnSmeArgs& args) {
         const FfnTileScratchView& scratch = args.tile_scratch_by_thread[tid];
         if (scratch.w1_gate == nullptr || scratch.w3_out == nullptr) {
             throw std::invalid_argument("FFN tile scratch contains null thread buffer");
+        }
+    }
+}
+
+void validate_ffn_fused_scratch_table(ThreadTeam& team, const FfnSmeArgs& args) {
+    if (!args.fused) {
+        return;
+    }
+    if (args.fused_scratch_by_thread == nullptr) {
+        throw std::invalid_argument("FFN fused scratch pointer table is null");
+    }
+    for (int tid = 0; tid < team.size(); ++tid) {
+        const FfnFusedScratchView& scratch = args.fused_scratch_by_thread[tid];
+        if (scratch.w1_colmajor == nullptr ||
+            scratch.gate_a_packed == nullptr ||
+            scratch.c_accum == nullptr) {
+            throw std::invalid_argument("FFN fused scratch contains null thread buffer");
         }
     }
 }
@@ -877,6 +915,16 @@ void validate_attention_core_args(const AttentionCoreSmeArgs& args) {
     if (args.softmax_impl != AttentionSoftmaxImpl::ProdDouble && !args.use_flash_attention) {
         throw std::invalid_argument(
             "AttentionCoreSmeArgs non-default softmax implementation requires FlashAttention");
+    }
+    if (args.use_flash_attention) {
+        if (!is_supported_flash_kv_tile(args.flash_kv_tile)) {
+            throw std::invalid_argument(
+                "AttentionCoreSmeArgs flash_kv_tile must be one of 64,128,256,320,640");
+        }
+        if (args.qkv_flash_packed && args.flash_kv_tile != kFlashTileK) {
+            throw std::invalid_argument(
+                "AttentionCoreSmeArgs qkv_flash_packed currently requires flash_kv_tile=128");
+        }
     }
 #if !FUXI_NOVA_ENABLE_SVE
     if (args.softmax_impl == AttentionSoftmaxImpl::SvePolyExp5 ||
@@ -1011,10 +1059,12 @@ void validate_swin_block_args(const SwinBlockSmeArgs& args) {
         workspace.attention_canonical_output == nullptr ||
         workspace.after_attention == nullptr ||
         workspace.norm2_out == nullptr ||
-        workspace.w1_gate == nullptr ||
-        workspace.w3_out == nullptr ||
         workspace.ffn_output == nullptr) {
         throw std::invalid_argument("SwinBlockWorkspaceView contains null buffer");
+    }
+    if (!args.ffn_fused &&
+        (workspace.w1_gate == nullptr || workspace.w3_out == nullptr)) {
+        throw std::invalid_argument("SwinBlockWorkspaceView contains null FFN intermediate buffer");
     }
     if (workspace.packed_qkv.windows != args.windows) {
         throw std::invalid_argument("SwinBlockWorkspaceView packed QKV windows is invalid");
@@ -1064,6 +1114,17 @@ void validate_swin_block_chain_args(const SwinBlockChainSmeArgs& args) {
         throw std::invalid_argument(
             "SwinBlockChainSmeArgs attention weight staging with FFN prefetch missing second HBM buffer");
     }
+    if (args.ffn_fused) {
+        if (args.ffn_fused_scratch_by_thread == nullptr) {
+            throw std::invalid_argument("SwinBlockChainSmeArgs fused FFN missing scratch table");
+        }
+        if (args.ffn_fused_k_tile <= 0 ||
+            (StaticConfig::kFfnHidden % args.ffn_fused_k_tile) != 0 ||
+            (args.ffn_fused_k_tile % 2) != 0) {
+            throw std::invalid_argument(
+                "SwinBlockChainSmeArgs fused FFN k_tile must be positive, even, and divide ffn_hidden");
+        }
+    }
 }
 
 void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) {
@@ -1091,6 +1152,17 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
     }
     if (runtime.use_tiled_ffn && runtime.workspace.ffn_tile_scratch_by_thread == nullptr) {
         throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN missing scratch table");
+    }
+    if (runtime.use_fused_ffn) {
+        if (runtime.workspace.ffn_fused_scratch_by_thread == nullptr) {
+            throw std::invalid_argument("DecoderOneStepSmeRuntime fused FFN missing scratch table");
+        }
+        if (runtime.ffn_fused_k_tile <= 0 ||
+            (StaticConfig::kFfnHidden % runtime.ffn_fused_k_tile) != 0 ||
+            (runtime.ffn_fused_k_tile % 2) != 0) {
+            throw std::invalid_argument(
+                "DecoderOneStepSmeRuntime fused FFN k_tile must be positive, even, and divide ffn_hidden");
+        }
     }
     if (runtime.use_ffn_gate_pack_fusion && ffn_gate_impl_requires_sve(runtime.ffn_gate_impl)) {
         throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
@@ -1130,6 +1202,13 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
             tile_rows > StaticConfig::kTokens ||
             (tile_rows % runtime.m_block) != 0) {
             throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN tile_rows is invalid");
+        }
+        const int w2_tile_rows =
+            runtime.ffn_w2_tile_rows > 0 ? runtime.ffn_w2_tile_rows : tile_rows;
+        if (w2_tile_rows < runtime.m_block ||
+            w2_tile_rows > tile_rows ||
+            (w2_tile_rows % runtime.m_block) != 0) {
+            throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN w2_tile_rows is invalid");
         }
     }
 
@@ -1449,12 +1528,13 @@ void pack_flash_q_tile(
 void pack_flash_k_tile_to(
     const std::uint16_t* k,
     int kb,
+    int flash_kv_tile,
     AttentionCoreScratchView& scratch,
     std::uint16_t* packed_out) {
     for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
-        for (int token = 0; token < kFlashTileK; ++token) {
+        for (int token = 0; token < flash_kv_tile; ++token) {
             scratch.kt_rowmajor[
-                static_cast<std::size_t>(dim) * kFlashTileK +
+                static_cast<std::size_t>(dim) * flash_kv_tile +
                 static_cast<std::size_t>(token)] =
                 k[static_cast<std::size_t>(kb + token) * StaticConfig::kHeadDim +
                   static_cast<std::size_t>(dim)];
@@ -1464,35 +1544,51 @@ void pack_flash_k_tile_to(
         scratch.kt_rowmajor,
         packed_out,
         StaticConfig::kHeadDim,
-        kFlashTileK);
+        flash_kv_tile);
 }
 
 void pack_flash_v_tile_to(
     const std::uint16_t* v,
     int kb,
+    int flash_kv_tile,
     std::uint16_t* packed_out) {
     pack_b_2way(
         v + static_cast<std::size_t>(kb) * StaticConfig::kHeadDim,
         packed_out,
-        kFlashTileK,
+        flash_kv_tile,
         StaticConfig::kHeadDim);
 }
 
 void prepare_flash_kv_tile_cache(
     const std::uint16_t* k,
     const std::uint16_t* v,
+    int flash_kv_tile,
     AttentionCoreScratchView& scratch) {
-    // B3 keeps RoPE output canonical, but caches the five packed K/V tiles once
-    // per (window, head).  Q tiles then reuse these buffers across all qb blocks.
-    for (int tile = 0; tile < kFlashTileCount; ++tile) {
-        const int kb = tile * kFlashTileK;
+    // B3 keeps RoPE output canonical, but caches the packed K/V tiles once per
+    // (window, head). Q tiles then reuse these buffers across all qb blocks.
+    for (int kb = 0; kb < StaticConfig::kWindowTokensPadded; kb += flash_kv_tile) {
+        const int tile_cols =
+            std::min(flash_kv_tile, StaticConfig::kWindowTokensPadded - kb);
         std::uint16_t* k_tile_packed =
-            scratch.kt_packed + static_cast<std::size_t>(tile) * kFlashPackedTileElements;
+            scratch.kt_packed + static_cast<std::size_t>(kb) * StaticConfig::kHeadDim;
         std::uint16_t* v_tile_packed =
-            scratch.v_packed + static_cast<std::size_t>(tile) * kFlashPackedTileElements;
-        pack_flash_k_tile_to(k, kb, scratch, k_tile_packed);
-        pack_flash_v_tile_to(v, kb, v_tile_packed);
+            scratch.v_packed + static_cast<std::size_t>(kb) * StaticConfig::kHeadDim;
+        pack_flash_k_tile_to(k, kb, tile_cols, scratch, k_tile_packed);
+        pack_flash_v_tile_to(v, kb, tile_cols, v_tile_packed);
     }
+}
+
+bool flash_tile_has_valid_columns(int qb, int kb, int flash_kv_tile, bool masked) {
+    const int row_end = std::min(qb + kFlashTileQ, StaticConfig::kWindowTokens);
+    for (int row = qb; row < row_end; ++row) {
+        int col_begin = 0;
+        int col_end = 0;
+        shifted_attention_col_range(row, masked, col_begin, col_end);
+        if (std::max(col_begin, kb) < std::min(col_end, kb + flash_kv_tile)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::size_t flash_p_tile_a_packed_offset(int row, int col) {
@@ -1729,10 +1825,11 @@ void run_attention_slice_flash(
 
     const bool use_flash_kv_cache =
         !args.qkv_flash_packed && args.use_flash_kv_cache;
+    const int flash_kv_tile = args.flash_kv_tile;
 
     if (use_flash_kv_cache) {
         const auto kv_cache_begin = Clock::now();
-        prepare_flash_kv_tile_cache(k, v, scratch);
+        prepare_flash_kv_tile_cache(k, v, flash_kv_tile, scratch);
         const auto kv_cache_end = Clock::now();
         const double kv_cache_ms = elapsed_ms(kv_cache_begin, kv_cache_end);
         timings.input_pack_ms += kv_cache_ms;
@@ -1772,8 +1869,15 @@ void run_attention_slice_flash(
                 static_cast<std::size_t>(kFlashTileQ) * StaticConfig::kHeadDim,
             0.0f);
 
-        for (int kb = 0; kb < StaticConfig::kWindowTokensPadded; kb += kFlashTileK) {
+        for (int kb = 0; kb < StaticConfig::kWindowTokensPadded; kb += flash_kv_tile) {
+            const int tile_cols =
+                std::min(flash_kv_tile, StaticConfig::kWindowTokensPadded - kb);
             ++timings.flash_kv_tiles;
+            if (!flash_tile_has_valid_columns(qb, kb, tile_cols, masked)) {
+                ++timings.flash_skipped_pv_tiles;
+                continue;
+            }
+
             const std::uint16_t* k_tile_packed = scratch.kt_packed;
             const std::uint16_t* v_tile_packed = scratch.v_packed;
             if (args.qkv_flash_packed) {
@@ -1782,17 +1886,16 @@ void run_attention_slice_flash(
                 v_tile_packed =
                     args.v + attention_flash_v_packed_index(window, head, kb, 0);
             } else if (use_flash_kv_cache) {
-                const int tile = kb / kFlashTileK;
                 k_tile_packed =
                     scratch.kt_packed +
-                    static_cast<std::size_t>(tile) * kFlashPackedTileElements;
+                    static_cast<std::size_t>(kb) * StaticConfig::kHeadDim;
                 v_tile_packed =
                     scratch.v_packed +
-                    static_cast<std::size_t>(tile) * kFlashPackedTileElements;
+                    static_cast<std::size_t>(kb) * StaticConfig::kHeadDim;
             } else {
                 const auto kv_pack_begin = Clock::now();
-                pack_flash_k_tile_to(k, kb, scratch, scratch.kt_packed);
-                pack_flash_v_tile_to(v, kb, scratch.v_packed);
+                pack_flash_k_tile_to(k, kb, tile_cols, scratch, scratch.kt_packed);
+                pack_flash_v_tile_to(v, kb, tile_cols, scratch.v_packed);
                 const auto kv_pack_end = Clock::now();
                 const double kv_pack_ms = elapsed_ms(kv_pack_begin, kv_pack_end);
                 timings.input_pack_ms += kv_pack_ms;
@@ -1804,19 +1907,19 @@ void run_attention_slice_flash(
             const auto qk_begin = Clock::now();
             kernels::sme::gemm_4za_packed(
                 kFlashTileQ,
-                kFlashTileK,
+                tile_cols,
                 StaticConfig::kHeadDim,
                 q_tile_packed,
                 k_tile_packed,
                 scratch.s,
-                kFlashTileK);
+                tile_cols);
             const auto qk_end = Clock::now();
             timings.qk_ms += elapsed_ms(qk_begin, qk_end);
 
             const auto softmax_begin = Clock::now();
             std::fill(
                 scratch.p_packed,
-                scratch.p_packed + static_cast<std::size_t>(kFlashTileQ) * kFlashTileK,
+                scratch.p_packed + static_cast<std::size_t>(kFlashTileQ) * tile_cols,
                 zero);
             Clock::time_point p_zero_end = softmax_begin;
             if (detail_timing) {
@@ -1834,13 +1937,13 @@ void run_attention_slice_flash(
                 int col_end = 0;
                 shifted_attention_col_range(row, masked, col_begin, col_end);
                 const int tile_col_begin = std::max(col_begin, kb);
-                const int tile_col_end = std::min(col_end, kb + kFlashTileK);
+                const int tile_col_end = std::min(col_end, kb + tile_cols);
                 if (tile_col_begin >= tile_col_end) {
                     continue;
                 }
 
                 const std::uint16_t* score_row =
-                    scratch.s + static_cast<std::size_t>(r) * kFlashTileK;
+                    scratch.s + static_cast<std::size_t>(r) * tile_cols;
                 switch (args.softmax_impl) {
                     case AttentionSoftmaxImpl::ProdDouble:
                         any_probability |= run_flash_softmax_row_prod_double(
@@ -1916,7 +2019,7 @@ void run_attention_slice_flash(
             kernels::sme::gemm_4za_packed(
                 kFlashTileQ,
                 StaticConfig::kHeadDim,
-                kFlashTileK,
+                tile_cols,
                 scratch.p_packed,
                 v_tile_packed,
                 scratch.o_partial,
@@ -2459,13 +2562,42 @@ FfnSmeTimings run_ffn_token_flow(
     validate_ffn_args(args);
     validate_scratch_table(team, scratch_by_thread);
     validate_ffn_tile_scratch_table(team, args);
+    validate_ffn_fused_scratch_table(team, args);
 
     FfnSmeTimings timings;
     const int m_blocks = args.rows / args.m_block;
     const auto total_begin = Clock::now();
 
+    if (args.fused) {
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            const FfnFusedScratchView scratch = args.fused_scratch_by_thread[tid];
+            kernels::sme::ffn_fused4za_gate_a_pack_range(
+                block_begin * args.m_block,
+                block_end * args.m_block,
+                args.m_block,
+                args.hidden,
+                args.ffn_hidden,
+                args.fused_k_tile,
+                args.input,
+                args.hidden,
+                args.w1_packed,
+                args.w3_packed,
+                args.w2_packed,
+                args.output,
+                args.hidden,
+                scratch_by_thread[tid],
+                scratch.w1_colmajor,
+                scratch.gate_a_packed,
+                scratch.c_accum);
+        });
+        timings.total_ms = elapsed_ms(total_begin, Clock::now());
+        return timings;
+    }
+
     if (args.tiled) {
         const int tile_rows = args.tile_rows > 0 ? args.tile_rows : args.m_block;
+        const int w2_tile_rows =
+            args.w2_tile_rows > 0 ? args.w2_tile_rows : tile_rows;
         const int tile_blocks = tile_rows / args.m_block;
         std::vector<FfnWorkerTimings> worker_timings(static_cast<std::size_t>(team.size()));
 
@@ -2543,20 +2675,23 @@ FfnSmeTimings run_ffn_token_flow(
                         args.gate_impl);
                     local.gate_ms += elapsed_ms(gate_begin, Clock::now());
 
-                    const auto w2_begin = Clock::now();
-                    gemm_4za_scratch_packed_b_range(
-                        0,
-                        current_rows,
-                        args.m_block,
-                        args.hidden,
-                        args.ffn_hidden,
-                        scratch.w1_gate,
-                        args.ffn_hidden,
-                        args.w2_packed,
-                        output_tile,
-                        args.hidden,
-                        scratch_by_thread[tid]);
-                    local.w2_ms += elapsed_ms(w2_begin, Clock::now());
+                    for (int row0 = 0; row0 < current_rows; row0 += w2_tile_rows) {
+                        const int rows_this_w2 = std::min(w2_tile_rows, current_rows - row0);
+                        const auto w2_begin = Clock::now();
+                        gemm_4za_scratch_packed_b_range(
+                            0,
+                            rows_this_w2,
+                            args.m_block,
+                            args.hidden,
+                            args.ffn_hidden,
+                            scratch.w1_gate + static_cast<std::size_t>(row0) * args.ffn_hidden,
+                            args.ffn_hidden,
+                            args.w2_packed,
+                            output_tile + static_cast<std::size_t>(row0) * args.hidden,
+                            args.hidden,
+                            scratch_by_thread[tid]);
+                        local.w2_ms += elapsed_ms(w2_begin, Clock::now());
+                    }
                 }
             }
             worker_timings[static_cast<std::size_t>(tid)] = local;
@@ -2804,6 +2939,7 @@ AttentionPipelineSmeTimings run_attention_pipeline_window_major(
             args.use_flash_kv_cache,
             args.attention_core_detail_timing,
             args.attention_softmax_impl,
+            args.flash_kv_tile,
         },
         team,
         core_scratch.data());
@@ -2901,6 +3037,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.use_flash_kv_cache,
             args.attention_core_detail_timing,
             args.attention_softmax_impl,
+            args.flash_kv_tile,
         },
         team,
         gemm_scratch_by_thread,
@@ -2952,9 +3089,13 @@ SwinBlockSmeTimings run_swin_block_window_major(
             StaticConfig::kFfnHidden,
             args.ffn_tiled,
             args.ffn_tile_rows,
+            args.ffn_w2_tile_rows,
             args.ffn_tile_scratch_by_thread,
             args.ffn_gate_pack_fusion,
             args.ffn_gate_impl,
+            args.ffn_fused,
+            args.ffn_fused_k_tile,
+            args.ffn_fused_scratch_by_thread,
         },
         team,
         gemm_scratch_by_thread);
@@ -3006,6 +3147,7 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
             args.measure_projection_pack_only,
             args.ffn_tiled,
             args.ffn_tile_rows,
+            args.ffn_w2_tile_rows,
             args.ffn_tile_scratch_by_thread,
             args.use_flash_attention,
             args.use_flash_qkv_prepack,
@@ -3014,6 +3156,10 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
             args.ffn_gate_pack_fusion,
             args.attention_softmax_impl,
             args.ffn_gate_impl,
+            args.ffn_fused,
+            args.ffn_fused_k_tile,
+            args.ffn_fused_scratch_by_thread,
+            args.flash_kv_tile,
         });
     validate_scratch_table(team, gemm_scratch_by_thread);
     validate_attention_pipeline_scratch_table(
@@ -3133,6 +3279,7 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
                 args.measure_projection_pack_only,
                 args.ffn_tiled,
                 args.ffn_tile_rows,
+                args.ffn_w2_tile_rows,
                 args.ffn_tile_scratch_by_thread,
                 args.use_flash_attention,
                 args.use_flash_qkv_prepack,
@@ -3141,6 +3288,10 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
                 args.ffn_gate_pack_fusion,
                 args.attention_softmax_impl,
                 args.ffn_gate_impl,
+                args.ffn_fused,
+                args.ffn_fused_k_tile,
+                args.ffn_fused_scratch_by_thread,
+                args.flash_kv_tile,
             },
             team,
             gemm_scratch_by_thread,
@@ -3287,6 +3438,7 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             runtime.progress_user,
             runtime.use_tiled_ffn,
             runtime.ffn_tile_rows,
+            runtime.ffn_w2_tile_rows,
             workspace.ffn_tile_scratch_by_thread,
             runtime.use_flash_attention,
             runtime.use_flash_qkv_prepack,
@@ -3303,6 +3455,10 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             workspace.attention_weight_stage,
             workspace.attention_weight_stage_next,
             runtime.attention_softmax_impl,
+            runtime.use_fused_ffn,
+            runtime.ffn_fused_k_tile,
+            workspace.ffn_fused_scratch_by_thread,
+            runtime.flash_kv_tile,
         },
         team,
         workspace.gemm_scratch_by_thread,

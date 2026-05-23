@@ -122,6 +122,12 @@ struct FfnTileScratchView {
     std::uint16_t* w3_out = nullptr;  // [tile_rows, ffn_hidden]
 };
 
+struct FfnFusedScratchView {
+    float* w1_colmajor = nullptr;           // [m_block, fused_k_tile] in column-major form
+    std::uint16_t* gate_a_packed = nullptr; // packed [m_block, fused_k_tile] for W2 A side
+    float* c_accum = nullptr;               // [m_block, hidden] FP32 partial accumulation
+};
+
 struct FfnSmeArgs {
     const std::uint16_t* input = nullptr;     // [rows, hidden]
     const std::uint16_t* w1_packed = nullptr; // packed [hidden, ffn_hidden]
@@ -139,9 +145,13 @@ struct FfnSmeArgs {
 
     bool tiled = false;
     int tile_rows = 0; // 0 means m_block; must be m_block-aligned when tiled
+    int w2_tile_rows = 0; // 0 means tile_rows; Phase6B W2-only row blocking diagnostic
     FfnTileScratchView* tile_scratch_by_thread = nullptr; // [ThreadTeam::size()]
     bool gate_pack_fusion = false; // tiled path: write SiLU(w1)*w3 directly into W2 A-pack scratch
     FfnGateImpl gate_impl = FfnGateImpl::ScalarSelected;
+    bool fused = false; // Phase6C-C: fused W1/W3/gate/W2 worker
+    int fused_k_tile = 1024;
+    FfnFusedScratchView* fused_scratch_by_thread = nullptr; // [ThreadTeam::size()]
 };
 
 struct SoftmaxDiagStats {
@@ -220,6 +230,7 @@ struct AttentionCoreSmeArgs {
     bool use_flash_kv_cache = false;
     bool detail_timing = false;
     AttentionSoftmaxImpl softmax_impl = AttentionSoftmaxImpl::ProdDouble;
+    int flash_kv_tile = StaticConfig::kAttnTile;
 };
 
 struct AttentionWoSmeTimings {
@@ -268,6 +279,7 @@ struct AttentionPipelineSmeArgs {
     bool use_flash_kv_cache = false;
     bool attention_core_detail_timing = false;
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
+    int flash_kv_tile = StaticConfig::kAttnTile;
 };
 
 struct SwinBlockSmeTimings {
@@ -328,6 +340,7 @@ struct SwinBlockSmeArgs {
     bool measure_projection_pack_only = true;
     bool ffn_tiled = false;
     int ffn_tile_rows = 0;
+    int ffn_w2_tile_rows = 0;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
     bool use_flash_attention = false;
     bool use_flash_qkv_prepack = false;
@@ -336,6 +349,10 @@ struct SwinBlockSmeArgs {
     bool ffn_gate_pack_fusion = false;
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
+    bool ffn_fused = false;
+    int ffn_fused_k_tile = 1024;
+    FfnFusedScratchView* ffn_fused_scratch_by_thread = nullptr;
+    int flash_kv_tile = StaticConfig::kAttnTile;
 };
 
 struct SwinBlockParameterView {
@@ -405,6 +422,7 @@ struct SwinBlockChainSmeArgs {
 
     bool ffn_tiled = false;
     int ffn_tile_rows = 0;
+    int ffn_w2_tile_rows = 0;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
     bool use_flash_attention = false;
     bool use_flash_qkv_prepack = false;
@@ -421,6 +439,10 @@ struct SwinBlockChainSmeArgs {
     AttentionWeightStageView attention_weight_stage{};
     AttentionWeightStageView attention_weight_stage_next{};
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
+    bool ffn_fused = false;
+    int ffn_fused_k_tile = 1024;
+    FfnFusedScratchView* ffn_fused_scratch_by_thread = nullptr;
+    int flash_kv_tile = StaticConfig::kAttnTile;
 };
 
 struct DeconvHeadSmeArgs {
@@ -534,6 +556,7 @@ struct DecoderOneStepSmeWorkspace {
     float* const* patch_gemm_accum_by_thread = nullptr;
     AttentionPipelineScratchView* attention_scratch_by_thread = nullptr;
     FfnTileScratchView* ffn_tile_scratch_by_thread = nullptr;
+    FfnFusedScratchView* ffn_fused_scratch_by_thread = nullptr;
 };
 
 struct DecoderOneStepSmeTimings {
@@ -559,13 +582,17 @@ struct DecoderOneStepSmeRuntime {
     bool measure_projection_pack_only = true;
     bool use_tiled_ffn = false;
     int ffn_tile_rows = 0;
+    int ffn_w2_tile_rows = 0;
     bool use_flash_attention = false;
     bool use_flash_qkv_prepack = false;
     bool use_flash_kv_cache = false;
+    int flash_kv_tile = StaticConfig::kAttnTile;
     bool use_attention_core_detail_timing = false;
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     bool use_ffn_gate_pack_fusion = false;
     FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
+    bool use_fused_ffn = false;
+    int ffn_fused_k_tile = 1024;
     bool use_ffn_weight_hbm_stage = false;
     bool use_ffn_weight_prefetch = false;
     bool use_ffn_weight_prefetch_async = false;

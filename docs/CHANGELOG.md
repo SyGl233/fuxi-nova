@@ -12,6 +12,534 @@
 
 ## 2026-05-23
 
+### Phase 7A：FlashAttention KV tile sweep 与 masked 空 tile 跳过
+
+本轮新增 Phase7A，用于在当前最佳生产路径上研究 Attention core 的 tile 粒度，而不是直接替换默认路径。
+
+新增文档和脚本：
+
+```text
+docs/phase7a_attention_tile_sweep.md
+scripts/run_phase7a_attention_tile_sweep.sh
+```
+
+代码变更：
+
+- `AttentionCoreSmeArgs`、`AttentionPipelineSmeArgs`、`SwinBlockSmeArgs`、`SwinBlockChainSmeArgs`、`DecoderOneStepSmeRuntime` 新增 `flash_kv_tile` 字段，默认仍为 `StaticConfig::kAttnTile=128`。
+- `fuxi_nova_one_step` 新增运行参数 `--flash-kv-tile N`，脚本环境变量为 `FUXI_NOVA_FLASH_KV_TILE`。
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 已透传 `flash_kv_tile` 并在日志配置行中打印。
+- FlashAttention 内核保持 Q tile 固定 `128`，KV tile 支持 `64/128/256/320/640`；其中 `256` 会产生最后一个 `128` 列的 tail tile，K/V cache 使用 `kb * head_dim` 紧凑偏移，不扩大 scratch。
+- `qkv_flash_prepack=1` 的 B2 layout 仍固定为 `128` tile；因此运行时强制 `--flash-qkv-prepack 1` 只能搭配 `--flash-kv-tile 128`。
+- shifted odd block 的 masked attention 新增空 tile 提前跳过：如果一个 Q/KV tile 对所有有效 row 都没有合法 column，就不再做 QK、softmax 和 PV。该优化只减少无效计算，不改变数值语义。
+
+默认 sweep 使用当前最佳栈：
+
+```text
+HBM workspace=1
+FFN weight staging=1
+Attention weight staging=1
+FlashAttention=1
+Flash KV cache=1
+Attention softmax=sve_fexpa_exp2
+Patch GEMM K-blocking=1, K_TILE=1536
+FFN fused=1, K_TILE=1024
+Fused FFN=4za_alt + poly5
+```
+
+运行方式：
+
+```bash
+./scripts/run_phase7a_attention_tile_sweep.sh
+```
+
+默认输出：
+
+```text
+logs_nova/phase7-a/kv64-8p.log
+logs_nova/phase7-a/kv128-8p.log
+logs_nova/phase7-a/kv256-8p.log
+logs_nova/phase7-a/kv320-8p.log
+logs_nova/phase7-a/kv640-8p.log
+```
+
+本地验证只做脚本语法和静态检查；SME/MPI 目标性能仍需要在 920F 上运行后拉取日志分析。
+
+### 阶段性优化总结：整理 Phase2D 到 Phase6C-D 的主路径收益
+
+新增阶段性总结文档和总览图：
+
+```text
+docs/phase_summary_optimization.md
+docs/figures/phase_summary_progression.svg
+```
+
+总结口径：
+
+- 主性能曲线采用稳定的 `8p NUMA8-15` rank average，避免把早期 `NUMA0/Die1` 异常混入连续优化曲线。
+- 曲线起点为 `Phase2D materialized rerun = 66.576s`，终点为 `Phase6C-D hbm-best = 25.154s`，约 `2.65x` 加速，wall time 下降约 `62.2%`。
+- 文档把优化分为数据流/生产化、HBM 与内存复用、Attention、Patch Embed/Deconv、FFN、MPI 稳定性六类，并单独记录 QKV prepack、gate-pack、CPU worker async prefetch、W2-only blocking、`2za_pair` 等中性或负向 ablation。
+- 当前瓶颈判断更新为：最佳 8p 下 Attention/block `390.657ms`，FFN/block `321.261ms`，Patch Embed `1039.479ms`；后续主线应优先回到 Attention softmax/P-packed 写入和进一步 fused kernel 设计。
+
+### Phase 6C-D：将 `4za_alt + poly5` fused FFN 接入生产 one-step 入口
+
+本轮把 Phase6C-C 中表现最好的 `4za_alt + poly5` fused FFN worker 接入生产 `fuxi_nova_one_step` 路径，目标是直接在 full-flow 上验证总耗时和最终 DIDA 输出误差，而不再只看 `ffn_dump_flow_bench`。
+
+新增生产运行选项：
+
+```text
+--ffn-fused 0|1
+--ffn-fused-k-tile N
+```
+
+对应脚本环境变量：
+
+```text
+FUXI_NOVA_FFN_FUSED=1
+FUXI_NOVA_FFN_FUSED_K_TILE=1024
+FUXI_NOVA_FUSED_FFN_ZA=4za_alt
+FUXI_NOVA_FUSED_FFN_GATE=poly5
+```
+
+实现范围：
+
+```text
+include/fuxi_nova/model_sme.h
+src/model/sme_model.cpp
+src/app/fuxi_nova_one_step.cpp
+scripts/run_one_step.sh
+scripts/run_one_step_mpi.sh
+docs/phase6c_blocked_ffn.md
+```
+
+关键设计：
+
+- `FfnSmeArgs` 新增 `fused`、`fused_k_tile` 和 `FfnFusedScratchView`，生产 block 可以直接调用 `ffn_fused4za_gate_a_pack_range()`。
+- fused FFN 启用时不再分配 `w1_gate/w3_out` 的大中间张量，也不启用 Phase2A tiled FFN scratch；这避免了 full-flow 中继续物化 GiB 级 FFN 中间结果。
+- `4za_alt + poly5` 仍然是编译期选择，不是运行期分派；运行脚本会在 `FUXI_NOVA_FFN_FUSED=1` 且用户没有显式指定 gate 时默认使用 `poly5`，ZA 默认 `4za_alt`。
+- `ffn_timing_summary` 中 `ffn_avg_ms` 仍然有效，但 fused worker 当前没有拆分 W1/W3/gate/W2 内部阶段，因此 `ffn_w1_avg_ms`、`ffn_w3_avg_ms`、`ffn_gate_avg_ms`、`ffn_w2_avg_ms` 在 fused 模式下预计为 `0`。
+
+验证说明：
+
+- 本地只做脚本语法、diff whitespace 和非目标语法检查；SME ACLE 编译和运行必须在 920F 目标机完成。
+- 生产 1p 正确性建议继续对拍 `dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin`。
+- 8p/16p 性能测试可以先不开最终正确性校验，避免多 rank 重复读 reference dump。
+
+补充：第一次给出的 Phase6C-D 运行命令只开启了 fused FFN，没有开启 HBM/FlashAttention/Patch K-blocking/Attention FEXPA softmax，因此它只能作为 fused FFN 隔离验证，不能代表当前最佳 full-flow 路径。`docs/phase6c_blocked_ffn.md` 已补充 `hbm-best` 生产命令，包含：
+
+```text
+FUXI_NOVA_HBM_WORKSPACE=1
+FUXI_NOVA_FFN_WEIGHT_STAGE=1
+FUXI_NOVA_ATTENTION_WEIGHT_STAGE=1
+FUXI_NOVA_FLASH_ATTENTION=1
+FUXI_NOVA_FLASH_KV_CACHE=1
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_fexpa_exp2
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=1
+FUXI_NOVA_PATCH_GEMM_K_TILE=1536
+```
+
+目标机 `hbm-best` 生产结果已拉取：
+
+```text
+logs_nova/phase6-c-production/fused4za-poly5-hbm-best-1p.log
+logs_nova/phase6-c-production/fused4za-poly5-hbm-best-8p.log
+docs/figures/phase6c_production_fullflow.svg
+```
+
+结果汇总：
+
+| 路径 | wall | block chain | Attention/block | FFN/block | Patch embed | 最终误差 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase6C-D `hbm-best` 1p | `22.732s` | `21.622s` | `376.774ms` | `283.932ms` | `572.121ms` | `0.008941%` |
+| Phase6C-D `hbm-best` 8p avg | `25.154s` | `23.411s` | `390.657ms` | `321.261ms` | `1039.479ms` | 未做多 rank reference check |
+| Phase6C-D `hbm-best` 8p range | `24.505-25.411s` | `22.783-23.596s` | `385.925-396.716ms` | `293.682-331.767ms` | `1033.046-1047.012ms` | `nonfinite=0` |
+
+关键对比：
+
+- 相比 Phase5C 1p FEXPA full-flow `29.160s`，Phase6C-D 1p 降到 `22.732s`，约 `1.28x`，主要来自 FFN/block `468.466ms -> 283.932ms`。
+- 相比 Phase5C 8p attention-stage full-flow avg `30.877s`，Phase6C-D 8p avg 降到 `25.154s`，约 `1.23x`。
+- 相比 Phase6A 8p SVE-FEXPA FFN full-flow avg `27.592s`，Phase6C-D 8p avg 进一步降到 `25.154s`，约 `1.10x`；FFN/block 从 `407.936ms` 降到 `321.261ms`。
+- 8p 下 `wall max/min = 25.411s / 24.505s = 1.04x`，rank 间同步性很好，没有之前 NUMA0/NUMA4 式长尾。
+- 1p 最终 DIDA 对 Stage10-C dump 的 `rmse/ref_std=0.008941%`，与之前 `0.00879%` 量级一致，说明 fused `poly5` FFN 没有引入明显全流程误差放大。
+
+### Phase 6C-C：新增 fused FFN 四组合 ablation
+
+本轮把 Phase6C fused FFN 的两个核心设计点改成编译期选项：
+
+```text
+FUXI_NOVA_FUSED_FFN_ZA=4za_alt|2za_pair
+FUXI_NOVA_FUSED_FFN_GATE=fast_rational|poly5
+```
+
+形成四个目标机 ablation 组合：
+
+| ZA strategy | Gate impl | 目的 |
+| --- | --- | --- |
+| `4za_alt` | `fast_rational` | Phase6C-B 已验证路径，作为 fused approximate FFN 性能基线。 |
+| `4za_alt` | `poly5` | 保持 W1/W3 交替 4ZA 结构，只替换为更接近 exp-SiLU 的 streaming-safe gate。 |
+| `2za_pair` | `fast_rational` | 用 ZA0/ZA1 算 W1、ZA2/ZA3 算 W3，共享 A 读取并取消 W1 FP32 col-major temp。 |
+| `2za_pair` | `poly5` | 同时验证 2ZA pair 结构和 polynomial SiLU 的精度/性能权衡。 |
+
+新增/修改范围：
+
+```text
+CMakeLists.txt
+include/fuxi_nova/kernels/sme_kernel.h
+src/kernels/sme/sme_kernel.cpp
+bench/ffn_dump_flow_bench.cpp
+scripts/compile.sh
+scripts/run_phase6c_ffn_blocked.sh
+scripts/run_phase6c_fused_ablation.sh
+docs/phase6c_blocked_ffn.md
+```
+
+`poly5` 的背景是：目标编译器不允许在 SME streaming mode 内调用 `svexpa_f32`，因此 fused FFN worker 不能直接使用 Phase5/Phase6 生产路径中的 FEXPA SiLU。本轮实现的 `poly5` 完全由 streaming-safe SVE arithmetic 组成：
+
+```text
+scaled = x / ln(2)
+n      = round(scaled)
+r      = x - n * ln(2)
+exp(x) ~= 2^n * (1 + r + r^2/2! + r^3/3! + r^4/4! + r^5/5!)
+```
+
+多项式使用 Horner 形式，并用 `svmla_f32_x(pg, coeff, r, tail)` 表达 `coeff + r * tail`，目的是让目标编译器生成 fused multiply-add，同时保持 `__arm_streaming` 可用。
+
+`2za_pair` 的关键区别是：
+
+```text
+4za_alt:
+    4ZA compute W1 tile -> store W1 FP32 col-major temp
+    4ZA compute W3 tile -> read W3 ZA vertically
+    load W1 temp -> gate -> W2 A-pack
+
+2za_pair:
+    ZA0/ZA1 accumulate W1
+    ZA2/ZA3 accumulate W3
+    read W1/W3 vertically
+    gate -> W2 A-pack
+```
+
+这个版本减少了 W1 FP32 临时区的写回/读回，并共享 A 侧输入读取；代价是同一个 reduction loop 中同时读取 W1/W3 两套 B 侧权重。实际优劣需要目标机日志判断。
+
+新增脚本：
+
+```bash
+FUXI_NOVA_PHASE6C_LOG_DIR=../logs_nova/phase6-c-fused-ablation \
+FUXI_NOVA_DUMP_ROOT=dump/stage4_a/py_ref/latest \
+FUXI_NOVA_WEIGHT_ROOT=. \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_phase6c_fused_ablation.sh
+```
+
+默认只跑 `k_tile=1024` 的四组合；如需扫更多 K tile，可设置：
+
+```bash
+FUXI_NOVA_PHASE6C_K_TILES="512 1024" \
+./scripts/run_phase6c_fused_ablation.sh
+```
+
+注意：本轮本地只能验证 CMake 配置、脚本语法和非 SME target 的可构建性；`poly5`/`2za_pair` 的 ACLE streaming 兼容性和数值正确性必须由目标机 SME 编译运行确认。
+
+目标机结果已拉取：
+
+```text
+logs_nova/phase6-c-fused-ablation/blocked-k1024-4za_alt-fast_rational.log
+logs_nova/phase6-c-fused-ablation/blocked-k1024-4za_alt-poly5.log
+logs_nova/phase6-c-fused-ablation/blocked-k1024-2za_pair-fast_rational.log
+logs_nova/phase6-c-fused-ablation/blocked-k1024-2za_pair-poly5.log
+docs/figures/phase6c_blocked_ffn_k_tile.svg
+```
+
+汇总：
+
+| ZA strategy | Gate impl | baseline total | blocked total | fused total | fused speedup | fused vs blocked | fused TF/s | fused rmse/ref_std | nonfinite |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `4za_alt` | `fast_rational` | `747.521ms` | `585.118ms` | `484.424ms` | `1.54x` | `1.21x` | `6.234` | `2.213844%` | `0` |
+| `4za_alt` | `poly5` | `718.305ms` | `620.742ms` | `450.392ms` | `1.59x` | `1.38x` | `6.705` | `0.241939%` | `0` |
+| `2za_pair` | `fast_rational` | `760.672ms` | `621.246ms` | `557.993ms` | `1.36x` | `1.11x` | `5.412` | `2.213844%` | `0` |
+| `2za_pair` | `poly5` | `708.229ms` | `582.002ms` | `592.335ms` | `1.20x` | `0.98x` | `5.098` | `0.241939%` | `0` |
+
+结论：
+
+- `4za_alt + poly5` 是当前最佳组合，`450.392ms`，比同日志 baseline 快 `1.59x`，比 blocked helper 快 `1.38x`。
+- `poly5` 相比 fast-rational 把 fused FFN 误差从 `2.213844%` 降到 `0.241939%`，且没有 NaN/Inf。
+- `poly5` fused 误差低于普通 baseline 的 `0.283117%`，原因很可能是 fused worker 在 ZA FP32 accumulator 读出后直接做 SiLU/gate，最后才转 BF16 给 W2 A-pack；普通 baseline 先把 W1/W3 中间结果物化为 BF16。
+- `2za_pair` 虽然把 `w1_colmajor_per_thread` 从 `256KiB` 降到 `0KiB`，但性能明显差于 `4za_alt`。它节省的是 A scratch 读取，代价是 B 侧 W1/W3 权重读取压力上升；在当前 workload 下 B 侧更关键。
+- 后续生产化应优先接入 `4za_alt + poly5`，`fast_rational` 只保留为近似 SiLU ablation，`2za_pair` 暂时搁置。
+
+### Phase 6C-B：新增 fused4za FFN streaming worker 初版
+
+本轮开始实现真正的 fused streaming FFN worker。第一版选择更保守的 `4ZA W1/W3 交替`，而不是直接做 `2ZA W1 + 2ZA W3`：
+
+```text
+X block pack once
+for FFN hidden K tile:
+    4ZA compute W1 tile
+    store W1 as FP32 col-major temp
+    4ZA compute W3 tile
+    read W3 ZA vertically
+    streaming-safe SVE fast-rational gate with W1 FP32 temp
+    write gate directly into W2 A-pack scratch
+    W2 partial GEMM accumulates into FP32 C_accum
+final bf16 store
+```
+
+新增 SME kernel 接口：
+
+```text
+include/fuxi_nova/kernels/sme_kernel.h
+src/kernels/sme/sme_kernel.cpp
+
+ffn_fused4za_gate_a_pack_range()
+```
+
+这个 worker 使用 `__arm_streaming __arm_new("za")` 包住 thread-owned M-block range，不再每个 M-block 或每个 K-block 反复进入 streaming helper。Gate 使用 streaming-safe SVE fast-rational SiLU，且直接写入 W2 A-pack scratch。
+
+目标机编译确认：`svexpa_f32` 不能在 SME streaming mode 中调用，因此 fused worker 不能直接复用生产非 streaming 路径中的 `sve_fexpa` gate。当前版本改用与 `sve_fast_rational` ablation 同语义的截断 rational SiLU；这会带来更激进的近似误差，但能保持整个 FFN worker 不退出 streaming mode。
+
+`ffn_dump_flow_bench` 新增第 13 个可选参数：
+
+```text
+fused_mode = none|fused4za
+```
+
+脚本 `scripts/run_phase6c_ffn_blocked.sh` 默认启用：
+
+```text
+FUXI_NOVA_PHASE6C_FUSED_MODE=fused4za
+```
+
+如需只跑 Phase6C-A helper 原型，可设置：
+
+```bash
+FUXI_NOVA_PHASE6C_FUSED_MODE=none
+```
+
+阶段判断：
+
+- 如果 `fused4za_ffn_vs_py` 健康，说明 ZA 纵向读出、W1 FP32 col-major temp、gate-to-A-pack layout 和 W2 FP32 accumulation 的组合是正确的。
+- 如果性能优于 Phase6C-A `blocked_k1024`，下一步做 `2ZA W1 + 2ZA W3` 对照版本。
+- 如果性能不优，先不要否定 fused FFN；需要看成本是否来自 W1 FP32 temp 写入、fast-rational gate、或 W2 A-pack 写入。
+
+目标机结果已拉取：
+
+```text
+logs_nova/phase6-c-fused4za/blocked-k256.log
+logs_nova/phase6-c-fused4za/blocked-k512.log
+logs_nova/phase6-c-fused4za/blocked-k1024.log
+docs/figures/phase6c_blocked_ffn_k_tile.svg
+```
+
+汇总：
+
+| k_tile | baseline total | blocked total | fused4za total | fused speedup | fused vs blocked | fused TF/s | fused rmse/ref_std | nonfinite |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `256` | `727.902ms` | `753.894ms` | `508.923ms` | `1.43x` | `1.48x` | `5.934` | `2.213845%` | `0` |
+| `512` | `716.447ms` | `623.682ms` | `447.128ms` | `1.60x` | `1.39x` | `6.754` | `2.213847%` | `0` |
+| `1024` | `697.821ms` | `607.981ms` | `439.345ms` | `1.59x` | `1.38x` | `6.874` | `2.213844%` | `0` |
+
+结果判断：
+
+- `fused4za` 方向成立：`k1024` 下同日志内从 baseline `697.821ms` 降到 `439.345ms`，约 `1.59x`；相比 Phase6C-A blocked `607.981ms` 也有 `1.38x`。
+- `fused4za_output nonfinite=0`，说明 ZA 纵向读出、gate-to-A-pack layout 和 W2 FP32 accumulation 没有暴露明显 layout/数值错误。
+- 误差口径必须单独说明：`fused4za_ffn_vs_py rmse/ref_std=2.2138%`，显著高于 baseline/blocked 的 `0.2831%`，主要来自 streaming worker 内只能使用 fast-rational SiLU，不能使用 `svexpa_f32` FEXPA。
+- 该版本暂定位为“高性能 approximate-SiLU fused FFN ablation”，不直接替代默认高精度生产路径。
+- 下一步建议做 `2ZA W1 + 2ZA W3` 对照版本，重点验证共享 A 读取和取消 W1 FP32 col-major temp 是否继续带来收益。
+
+### Phase 6C-A：新增 Blocked FFN 原型，验证 FFN hidden 维度分块和 FP32 partial accumulation
+
+本轮开始研究 FFN 的二维分块方案：
+
+```text
+Y = sum_j (silu(X @ W1_j) * (X @ W3_j)) @ W2_j
+```
+
+其中 `j` 是 FFN hidden 维度 block。这个方向比 Phase 6B 的 row blocking 更接近“减少中间张量物化、提高缓存局部性”的结构性优化。
+
+关键设计判断：
+
+- W2 的 K 维被拆开后，partial GEMM 不能先写 BF16 再相加，否则会引入额外舍入误差。
+- 正确路径是 `C_accum_fp32 += Gate_j @ W2_j`，最后只做一次 BF16 转换。
+- SME 可以支持这个口径：`svmopa_za32_bf16_m` 在 ZA 中做 FP32 累加；从 ZA 读出 `svfloat32_t` 后，用 SVE `svadd` 累加到 `float* C_accum`。
+
+新增 SME kernel 边界：
+
+```text
+include/fuxi_nova/kernels/sme_kernel.h
+src/kernels/sme/sme_kernel.cpp
+
+gemm_4za_scratch_packed_b_strided_range()
+gemm_4za_scratch_packed_b_accum_f32_range()
+```
+
+用途：
+
+- `gemm_4za_scratch_packed_b_strided_range()`：从完整 packed B 中按列切出 W1/W3 的 FFN-hidden block，不需要运行时 repack W1/W3。
+- `gemm_4za_scratch_packed_b_accum_f32_range()`：把 W2 partial GEMM 直接累加到 FP32 `C_accum`，不产生 BF16 partial output。
+
+`ffn_dump_flow_bench` 新增 `blocked_k_tile` 参数，作为第 12 个可选参数：
+
+```text
+ffn_dump_flow_bench dump ... [numa_domain] [blocked_k_tile]
+```
+
+当 `blocked_k_tile=0` 时只运行原 baseline；当 `blocked_k_tile>0` 时额外运行 blocked FFN prototype。
+
+新增脚本和文档：
+
+```text
+scripts/run_phase6c_ffn_blocked.sh
+docs/phase6c_blocked_ffn.md
+```
+
+默认运行：
+
+```bash
+FUXI_NOVA_PHASE6C_LOG_DIR=../logs_nova/phase6-c \
+FUXI_NOVA_DUMP_ROOT=dump/stage4_a/py_ref/latest \
+FUXI_NOVA_WEIGHT_ROOT=. \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_phase6c_ffn_blocked.sh
+```
+
+默认 sweep：
+
+```text
+blocked_k_tile=256/512/1024
+```
+
+重要限制：
+
+- 这只是 Phase 6C-A 诊断原型，不是最终 fused FFN kernel。
+- 当前原型仍然对每个 K block 多次调用 SME helper，因此会包含反复 streaming transition 和函数边界开销。
+- 如果原型很慢，不能直接否定 blocked FFN 思路；要看 `blocked_k_tile=512/1024` 是否接近 baseline，并判断开销是否来自 repeated helper calls。
+- 真正的目标形态应是一个 streaming FFN worker：在一个 SME streaming 区域内完成 `W1/W3 slice -> gate -> W2 partial accumulate -> final store`。
+- `C_accum` 可以保持 FP32；但如果 W2 继续走 BF16 SME MOPA，Gate 仍需作为 BF16 输入。可优化的是从 W1/W3 的 ZA FP32 结果读出后，用 SVE 直接生成 W2 A-pack layout，避免普通 row-major Gate 和后续 A-pack。
+- “2ZA 算 W1、2ZA 算 W3”理论上可用于共享 A 侧读取和减少 streaming helper 调用，但它不是 W1/W3/W2 三个 GEMM 同时并行；W2 必须等待 `silu(W1) * W3` 形成后才能做 partial GEMM。
+- 修正 `scripts/run_phase6c_ffn_blocked.sh`：默认 `FUXI_NOVA_ENABLE_NUMA=ON`。Phase 6C 默认 `numa_domain=8`，即使 `memory=ddr` 也会显式请求 DDR NUMA allocation；如果用 `NUMA=OFF` binary 运行会触发 `explicit DDR NUMA allocation requested` 错误。
+
+目标机结果已拉取：
+
+```text
+logs_nova/phase6-c/blocked-k256.log
+logs_nova/phase6-c/blocked-k512.log
+logs_nova/phase6-c/blocked-k1024.log
+docs/figures/phase6c_blocked_ffn_k_tile.svg
+```
+
+结果口径为 `block=0, repeat=1, threads=36, m_block=64, memory=ddr, numa_domain=8, FAST_SILU=OFF/reference_exp`。汇总：
+
+| blocked_k_tile | baseline total | blocked total | speedup | blocked W1 | blocked W3 | blocked gate | blocked W2 accum | rmse/ref_std | nonfinite |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `256` | `690.086ms` | `729.935ms` | `0.95x` | `224.393ms` | `217.152ms` | `130.440ms` | `160.205ms` | `0.283106%` | `0` |
+| `512` | `759.533ms` | `634.761ms` | `1.20x` | `191.401ms` | `190.083ms` | `137.169ms` | `138.653ms` | `0.283104%` | `0` |
+| `1024` | `718.272ms` | `564.587ms` | `1.27x` | `148.370ms` | `160.066ms` | `150.362ms` | `119.401ms` | `0.283108%` | `0` |
+
+阶段结论：
+
+- Correctness 健康：blocked 输出与 PyTorch FFN dump 的 `rmse/ref_std` 和原 baseline 基本一致，且 `blocked_output nonfinite=0`。
+- `blocked_k_tile=1024` 是当前最优点，同日志内比 baseline 快 `1.27x`。
+- `blocked_k_tile=256` 变慢，说明过小 K block 会被 repeated SME helper calls、A scratch packing 和函数边界开销吞掉收益。
+- 当前最强信号来自 W2：`k1024` 下 W2 partial accumulation 为 `119.4ms`，明显低于 baseline W2 约 `245.6ms`。
+- 内存收益明确：baseline 需要物化 `ffn_w1=625MiB` 和 `ffn_w3=625MiB`，blocked 原型在 `k1024` 时只需要约 `640KiB/thread` scratch，36 线程约 `22.5MiB`。
+- 下一步不应继续在 helper 拼装原型上做细碎优化，而应进入 Phase6C-B：写专用 fused streaming FFN worker，把 `W1/W3 slice -> streaming-safe SVE gate -> W2 A-pack scratch -> W2 FP32 accumulation` 放在一个 streaming 区域内。
+
+### Phase 6B 结果：FFN row blocking 有小幅收益，W2-only 分块不是明确主线
+
+本轮目标机 8p 日志：
+
+```text
+logs_nova/phase6-b/tile256-w2same-8p.log
+logs_nova/phase6-b/tile384-w2same-8p.log
+logs_nova/phase6-b/tile512-w2same-8p.log
+logs_nova/phase6-b/tile768-w2same-8p.log
+logs_nova/phase6-b/tile1024-w2same-8p.log
+logs_nova/phase6-b/tile512-w264-8p.log
+logs_nova/phase6-b/tile512-w2128-8p.log
+logs_nova/phase6-b/tile512-w2256-8p.log
+logs_nova/phase6-b/tile512-w2512-8p.log
+docs/figures/phase6b_ffn_tile_rows_8p.svg
+docs/figures/phase6b_ffn_w2_tile_rows_8p.svg
+```
+
+汇总结果：
+
+| case | sweep | wall avg | wall max | FFN avg | W2 avg | W2 share |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `tile256-w2same` | full tile | `27.666s` | `28.025s` | `408.5ms/block` | `197.1ms/block` | `47.0%` |
+| `tile384-w2same` | full tile | `27.007s` | `27.616s` | `388.4ms/block` | `175.9ms/block` | `44.0%` |
+| `tile512-w2same` | full tile | `27.869s` | `28.242s` | `415.8ms/block` | `208.2ms/block` | `48.9%` |
+| `tile768-w2same` | full tile | `27.302s` | `28.276s` | `401.2ms/block` | `187.3ms/block` | `45.8%` |
+| `tile1024-w2same` | full tile | `28.450s` | `28.948s` | `437.3ms/block` | `228.7ms/block` | `51.4%` |
+| `tile512-w264` | W2-only | `27.728s` | `28.339s` | `410.6ms/block` | `198.9ms/block` | `47.3%` |
+| `tile512-w2128` | W2-only | `28.367s` | `28.541s` | `437.0ms/block` | `231.2ms/block` | `51.9%` |
+| `tile512-w2256` | W2-only | `26.898s` | `27.349s` | `391.2ms/block` | `183.0ms/block` | `45.6%` |
+| `tile512-w2512` | W2-only | `28.476s` | `28.894s` | `438.6ms/block` | `231.9ms/block` | `51.8%` |
+
+阶段判断：
+
+- 相比当前 `tile512-w2same`，`tile384-w2same` 的 wall 从 `27.869s` 降到 `27.007s`，约 `3.1%`；FFN 从 `415.8ms/block` 降到 `388.4ms/block`，W2 从 `208.2ms/block` 降到 `175.9ms/block`。这说明 FFN row tile 粒度确实会影响 W2 和总 FFN 性能。
+- `tile512-w2256` 的 wall 最低，为 `26.898s`，比 `tile512-w2same` 快约 `3.5%`；但它的 FFN/W2 分项不如 `tile384-w2same`，且只比 `tile384-w2same` 快 `0.109s`，这个差距已经接近一次运行的机器波动范围。
+- `w2_tile_rows=64/128/512` 都不理想，尤其 `128/512` 明显退化，说明把 W2 单独切得更碎并不是稳定收益来源；过多 W2 GEMM 调用和 A packing/函数边界开销会抵消甚至超过局部性收益。
+- `tile1024` 明显退化，符合预期：每线程 FFN tile scratch 和 W2 活跃集过大，HBM/L2 局部性变差。
+- 暂不建议把 `FFN_W2_TILE_ROWS=256` 固化为默认。更稳妥的下一步是保留默认 `FFN_W2_TILE_ROWS=0`，优先考虑把 `FUXI_NOVA_FFN_TILE_ROWS` 从 `512` 调整到 `384` 或对 `384/512-w2256` 做 repeat 验证。
+- 从论文角度，Phase 6B 可以作为“tile 粒度影响 FFN/W2 局部性”的小优化结果；但它不是新的大收益主线。若继续深挖 FFN，下一阶段应考虑 W2 K-blocking 或 gate 输出直接生成 W2 A-pack layout。
+
+### Phase 6B：新增 FFN W2 行分块诊断参数和 sweep 脚本
+
+Phase 6A 后，`sve_fexpa` 已经把 FFN gate 降到约 `17ms/block`，FFN 的主要热点转移到 W2 GEMM。因此本轮新增一个低风险诊断参数，用来区分“W2 tile 行数过大”与“W2 本身 GEMM/权重读取仍是主瓶颈”：
+
+```text
+FUXI_NOVA_FFN_W2_TILE_ROWS=0|64|128|256|512...
+--ffn-w2-tile-rows 0|64|128|256|512...
+```
+
+语义：
+
+- 默认 `0` 表示保持原行为：W2 使用 `FUXI_NOVA_FFN_TILE_ROWS`。
+- 非零时只在 tiled FFN 的非 gate-pack 路径生效：W1/W3/gate 仍按 `FFN_TILE_ROWS` 处理，gate 后的 W2 GEMM 再按 `FFN_W2_TILE_ROWS` 拆成更小 row chunks。
+- 约束为 `m_block` 对齐，且 `FFN_W2_TILE_ROWS <= FFN_TILE_ROWS`。
+- 该参数不改变数学结果，只改变 W2 GEMM 的 row blocking 粒度。
+
+新增脚本和文档：
+
+```text
+scripts/run_phase6b_ffn_w2_tile_sweep.sh
+docs/phase6b_ffn_w2_tile_sweep.md
+```
+
+默认 Phase6B 运行路径固定为当前推荐主优化组合：
+
+```text
+FlashAttention=1
+Flash KV cache=1
+Attention softmax=sve_fexpa_exp2
+HBM workspace=1
+FFN weight staging=1
+Attention weight staging=1
+Patch GEMM K-blocked=1, k_tile=1536
+FFN gate impl=sve_fexpa
+```
+
+脚本默认生成两组 8p sweep：
+
+```text
+tile256/384/512/768/1024 + W2 same tile
+base tile512 + W2 tile64/128/256/512
+```
+
+图表脚本新增 Phase6B 解析和输出：
+
+```text
+docs/figures/phase6b_ffn_tile_rows_8p.svg
+docs/figures/phase6b_ffn_w2_tile_rows_8p.svg
+```
+
+阶段判断标准：
+
+- 如果更小的 W2 row chunk 同时降低 `ffn_w2_avg_ms` 和 wall，说明 W2 当前 row tile 过大，可以固化 W2 独立 row blocking。
+- 如果 W2 分项下降但 wall 不降，要优先怀疑额外 pack/kernel 调用开销或 rank spread 抵消收益。
+- 如果 W2 分项也不降，则 Phase6B 后续应转向 W2 K-blocking 或预取策略，而不是继续缩小 row tile。
+
 ### Phase 6A 结果：推荐 `sve_fexpa` 作为 FFN gate 主路径，`sve_fast_rational` 保留为激进近似 ablation
 
 本轮目标机结果：

@@ -7438,6 +7438,10 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
                 ffn_output.data(),
             },
             production_block_timings.data(),
+            fuxi_nova::model::sme::FfnWeightStageView{},
+            fuxi_nova::model::sme::FfnWeightStageView{},
+            fuxi_nova::model::sme::AttentionWeightStageView{},
+            fuxi_nova::model::sme::AttentionWeightStageView{},
             final_block_token_major.data(),
             final_h.data(),
             final_modulation.data(),
@@ -7445,7 +7449,10 @@ int run_stage10c_dida_direct_full_flow_mode(int argc, char** argv) {
             upper_gemm.data(),
             lower_gemm.data(),
             projection_scratch.ptrs.data(),
+            nullptr,
             attention_pipeline_scratch.data(),
+            nullptr,
+            nullptr,
         };
     production_runtime.team = &team;
     production_runtime.m_block = m_block;

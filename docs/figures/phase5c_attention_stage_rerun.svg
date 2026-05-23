@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="880" viewBox="0 0 1480 880">
+<style>text{font-family:Arial,Helvetica,sans-serif;fill:#0f172a}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#475569}.label{font-size:15px;font-weight:700}.tiny{font-size:11px;fill:#475569}</style>
+<rect width="100%" height="100%" fill="#fff"/>
+<text x="36" y="42" class="title">Phase5C Attention Weight Staging Rerun</text>
+<text x="36" y="68" class="sub">The new attn-stage rerun removes the previous rank3/NUMA11 outlier; staging still reduces QKV/Wo projection time.</text>
+<text x="380.0" y="112" class="label" text-anchor="middle">Wall time per rank</text>
+<line x1="80" y1="380" x2="680" y2="380" stroke="#334155"/>
+<line x1="80" y1="130" x2="80" y2="380" stroke="#334155"/>
+<line x1="76" y1="380.0" x2="680" y2="380.0" stroke="#e2e8f0"/>
+<text x="72" y="384.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="317.5" x2="680" y2="317.5" stroke="#e2e8f0"/>
+<text x="72" y="321.5" class="tiny" text-anchor="end">15</text>
+<line x1="76" y1="255.0" x2="680" y2="255.0" stroke="#e2e8f0"/>
+<text x="72" y="259.0" class="tiny" text-anchor="end">30</text>
+<line x1="76" y1="192.5" x2="680" y2="192.5" stroke="#e2e8f0"/>
+<text x="72" y="196.5" class="tiny" text-anchor="end">45</text>
+<line x1="76" y1="130.0" x2="680" y2="130.0" stroke="#e2e8f0"/>
+<text x="72" y="134.0" class="tiny" text-anchor="end">60</text>
+<rect x="99.5" y="250.0" width="10" height="130.0" fill="#2563eb"/>
+<rect x="112.5" y="254.0" width="10" height="126.0" fill="#dc2626"/>
+<rect x="125.5" y="258.4" width="10" height="121.6" fill="#0891b2"/>
+<text x="117.5" y="400" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="174.5" y="247.4" width="10" height="132.6" fill="#2563eb"/>
+<rect x="187.5" y="254.0" width="10" height="126.0" fill="#dc2626"/>
+<rect x="200.5" y="255.6" width="10" height="124.4" fill="#0891b2"/>
+<text x="192.5" y="400" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="249.5" y="246.2" width="10" height="133.8" fill="#2563eb"/>
+<rect x="262.5" y="253.3" width="10" height="126.7" fill="#dc2626"/>
+<rect x="275.5" y="251.5" width="10" height="128.5" fill="#0891b2"/>
+<text x="267.5" y="400" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="324.5" y="245.6" width="10" height="134.4" fill="#2563eb"/>
+<rect x="337.5" y="161.0" width="10" height="219.0" fill="#dc2626"/>
+<text x="342.5" y="156.0" class="tiny" text-anchor="middle" fill="#dc2626">52.6</text>
+<rect x="350.5" y="251.3" width="10" height="128.7" fill="#0891b2"/>
+<text x="342.5" y="400" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="399.5" y="248.7" width="10" height="131.3" fill="#2563eb"/>
+<rect x="412.5" y="250.7" width="10" height="129.3" fill="#dc2626"/>
+<rect x="425.5" y="246.8" width="10" height="133.2" fill="#0891b2"/>
+<text x="417.5" y="400" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="474.5" y="246.0" width="10" height="134.0" fill="#2563eb"/>
+<rect x="487.5" y="255.0" width="10" height="125.0" fill="#dc2626"/>
+<rect x="500.5" y="253.5" width="10" height="126.5" fill="#0891b2"/>
+<text x="492.5" y="400" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="549.5" y="246.0" width="10" height="134.0" fill="#2563eb"/>
+<rect x="562.5" y="250.0" width="10" height="130.0" fill="#dc2626"/>
+<rect x="575.5" y="246.8" width="10" height="133.2" fill="#0891b2"/>
+<text x="567.5" y="400" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="624.5" y="245.9" width="10" height="134.1" fill="#2563eb"/>
+<rect x="637.5" y="251.7" width="10" height="128.3" fill="#dc2626"/>
+<rect x="650.5" y="246.9" width="10" height="133.1" fill="#0891b2"/>
+<text x="642.5" y="400" class="tiny" text-anchor="middle">r7/n15</text>
+<text x="672" y="144" class="tiny" text-anchor="end">s</text>
+<text x="1100.0" y="112" class="label" text-anchor="middle">Attention avg per block</text>
+<line x1="800" y1="380" x2="1400" y2="380" stroke="#334155"/>
+<line x1="800" y1="130" x2="800" y2="380" stroke="#334155"/>
+<line x1="796" y1="380.0" x2="1400" y2="380.0" stroke="#e2e8f0"/>
+<text x="792" y="384.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="317.5" x2="1400" y2="317.5" stroke="#e2e8f0"/>
+<text x="792" y="321.5" class="tiny" text-anchor="end">200</text>
+<line x1="796" y1="255.0" x2="1400" y2="255.0" stroke="#e2e8f0"/>
+<text x="792" y="259.0" class="tiny" text-anchor="end">400</text>
+<line x1="796" y1="192.5" x2="1400" y2="192.5" stroke="#e2e8f0"/>
+<text x="792" y="196.5" class="tiny" text-anchor="end">600</text>
+<line x1="796" y1="130.0" x2="1400" y2="130.0" stroke="#e2e8f0"/>
+<text x="792" y="134.0" class="tiny" text-anchor="end">800</text>
+<rect x="819.5" y="242.7" width="10" height="137.3" fill="#2563eb"/>
+<rect x="832.5" y="262.3" width="10" height="117.7" fill="#dc2626"/>
+<rect x="845.5" y="262.1" width="10" height="117.9" fill="#0891b2"/>
+<text x="837.5" y="400" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="894.5" y="243.6" width="10" height="136.4" fill="#2563eb"/>
+<rect x="907.5" y="262.1" width="10" height="117.9" fill="#dc2626"/>
+<rect x="920.5" y="262.5" width="10" height="117.5" fill="#0891b2"/>
+<text x="912.5" y="400" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="969.5" y="242.1" width="10" height="137.9" fill="#2563eb"/>
+<rect x="982.5" y="261.3" width="10" height="118.7" fill="#dc2626"/>
+<rect x="995.5" y="261.3" width="10" height="118.7" fill="#0891b2"/>
+<text x="987.5" y="400" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="1044.5" y="241.8" width="10" height="138.2" fill="#2563eb"/>
+<rect x="1057.5" y="164.8" width="10" height="215.2" fill="#dc2626"/>
+<rect x="1070.5" y="261.9" width="10" height="118.1" fill="#0891b2"/>
+<text x="1062.5" y="400" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="1119.5" y="241.7" width="10" height="138.3" fill="#2563eb"/>
+<rect x="1132.5" y="260.1" width="10" height="119.9" fill="#dc2626"/>
+<rect x="1145.5" y="259.9" width="10" height="120.1" fill="#0891b2"/>
+<text x="1137.5" y="400" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="1194.5" y="243.8" width="10" height="136.2" fill="#2563eb"/>
+<rect x="1207.5" y="260.1" width="10" height="119.9" fill="#dc2626"/>
+<rect x="1220.5" y="261.9" width="10" height="118.1" fill="#0891b2"/>
+<text x="1212.5" y="400" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="1269.5" y="243.4" width="10" height="136.6" fill="#2563eb"/>
+<rect x="1282.5" y="259.1" width="10" height="120.9" fill="#dc2626"/>
+<rect x="1295.5" y="260.3" width="10" height="119.7" fill="#0891b2"/>
+<text x="1287.5" y="400" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="1344.5" y="241.7" width="10" height="138.3" fill="#2563eb"/>
+<rect x="1357.5" y="260.8" width="10" height="119.2" fill="#dc2626"/>
+<rect x="1370.5" y="260.5" width="10" height="119.5" fill="#0891b2"/>
+<text x="1362.5" y="400" class="tiny" text-anchor="middle">r7/n15</text>
+<text x="1392" y="144" class="tiny" text-anchor="end">ms</text>
+<text x="380.0" y="482" class="label" text-anchor="middle">Attention QKV projection per block</text>
+<line x1="80" y1="750" x2="680" y2="750" stroke="#334155"/>
+<line x1="80" y1="500" x2="80" y2="750" stroke="#334155"/>
+<line x1="76" y1="750.0" x2="680" y2="750.0" stroke="#e2e8f0"/>
+<text x="72" y="754.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="687.5" x2="680" y2="687.5" stroke="#e2e8f0"/>
+<text x="72" y="691.5" class="tiny" text-anchor="end">40</text>
+<line x1="76" y1="625.0" x2="680" y2="625.0" stroke="#e2e8f0"/>
+<text x="72" y="629.0" class="tiny" text-anchor="end">80</text>
+<line x1="76" y1="562.5" x2="680" y2="562.5" stroke="#e2e8f0"/>
+<text x="72" y="566.5" class="tiny" text-anchor="end">120</text>
+<line x1="76" y1="500.0" x2="680" y2="500.0" stroke="#e2e8f0"/>
+<text x="72" y="504.0" class="tiny" text-anchor="end">160</text>
+<rect x="99.5" y="553.0" width="10" height="197.0" fill="#2563eb"/>
+<rect x="112.5" y="617.8" width="10" height="132.2" fill="#dc2626"/>
+<rect x="125.5" y="618.8" width="10" height="131.2" fill="#0891b2"/>
+<text x="117.5" y="770" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="174.5" y="553.5" width="10" height="196.5" fill="#2563eb"/>
+<rect x="187.5" y="617.6" width="10" height="132.4" fill="#dc2626"/>
+<rect x="200.5" y="618.7" width="10" height="131.3" fill="#0891b2"/>
+<text x="192.5" y="770" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="249.5" y="556.2" width="10" height="193.8" fill="#2563eb"/>
+<rect x="262.5" y="617.0" width="10" height="133.0" fill="#dc2626"/>
+<rect x="275.5" y="618.4" width="10" height="131.6" fill="#0891b2"/>
+<text x="267.5" y="770" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="324.5" y="556.1" width="10" height="193.9" fill="#2563eb"/>
+<rect x="337.5" y="533.6" width="10" height="216.4" fill="#dc2626"/>
+<rect x="350.5" y="618.2" width="10" height="131.8" fill="#0891b2"/>
+<text x="342.5" y="770" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="399.5" y="546.9" width="10" height="203.1" fill="#2563eb"/>
+<rect x="412.5" y="616.7" width="10" height="133.3" fill="#dc2626"/>
+<rect x="425.5" y="618.0" width="10" height="132.0" fill="#0891b2"/>
+<text x="417.5" y="770" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="474.5" y="553.6" width="10" height="196.4" fill="#2563eb"/>
+<rect x="487.5" y="618.8" width="10" height="131.2" fill="#dc2626"/>
+<rect x="500.5" y="618.3" width="10" height="131.7" fill="#0891b2"/>
+<text x="492.5" y="770" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="549.5" y="564.9" width="10" height="185.1" fill="#2563eb"/>
+<rect x="562.5" y="617.7" width="10" height="132.3" fill="#dc2626"/>
+<rect x="575.5" y="613.8" width="10" height="136.2" fill="#0891b2"/>
+<text x="567.5" y="770" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="624.5" y="553.8" width="10" height="196.2" fill="#2563eb"/>
+<rect x="637.5" y="617.5" width="10" height="132.5" fill="#dc2626"/>
+<rect x="650.5" y="616.6" width="10" height="133.4" fill="#0891b2"/>
+<text x="642.5" y="770" class="tiny" text-anchor="middle">r7/n15</text>
+<text x="672" y="514" class="tiny" text-anchor="end">ms</text>
+<text x="1100.0" y="482" class="label" text-anchor="middle">FFN avg per block</text>
+<line x1="800" y1="750" x2="1400" y2="750" stroke="#334155"/>
+<line x1="800" y1="500" x2="800" y2="750" stroke="#334155"/>
+<line x1="796" y1="750.0" x2="1400" y2="750.0" stroke="#e2e8f0"/>
+<text x="792" y="754.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="687.5" x2="1400" y2="687.5" stroke="#e2e8f0"/>
+<text x="792" y="691.5" class="tiny" text-anchor="end">225</text>
+<line x1="796" y1="625.0" x2="1400" y2="625.0" stroke="#e2e8f0"/>
+<text x="792" y="629.0" class="tiny" text-anchor="end">450</text>
+<line x1="796" y1="562.5" x2="1400" y2="562.5" stroke="#e2e8f0"/>
+<text x="792" y="566.5" class="tiny" text-anchor="end">675</text>
+<line x1="796" y1="500.0" x2="1400" y2="500.0" stroke="#e2e8f0"/>
+<text x="792" y="504.0" class="tiny" text-anchor="end">900</text>
+<rect x="819.5" y="615.3" width="10" height="134.7" fill="#2563eb"/>
+<rect x="832.5" y="607.5" width="10" height="142.5" fill="#dc2626"/>
+<rect x="845.5" y="617.9" width="10" height="132.1" fill="#0891b2"/>
+<text x="837.5" y="770" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="894.5" y="609.2" width="10" height="140.8" fill="#2563eb"/>
+<rect x="907.5" y="607.6" width="10" height="142.4" fill="#dc2626"/>
+<rect x="920.5" y="610.3" width="10" height="139.7" fill="#0891b2"/>
+<text x="912.5" y="770" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="969.5" y="608.1" width="10" height="141.9" fill="#2563eb"/>
+<rect x="982.5" y="607.2" width="10" height="142.8" fill="#dc2626"/>
+<rect x="995.5" y="603.1" width="10" height="146.9" fill="#0891b2"/>
+<text x="987.5" y="770" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="1044.5" y="607.0" width="10" height="143.0" fill="#2563eb"/>
+<rect x="1057.5" y="514.6" width="10" height="235.4" fill="#dc2626"/>
+<rect x="1070.5" y="602.5" width="10" height="147.5" fill="#0891b2"/>
+<text x="1062.5" y="770" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="1119.5" y="614.3" width="10" height="135.7" fill="#2563eb"/>
+<rect x="1132.5" y="602.4" width="10" height="147.6" fill="#dc2626"/>
+<rect x="1145.5" y="594.9" width="10" height="155.1" fill="#0891b2"/>
+<text x="1137.5" y="770" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="1194.5" y="606.7" width="10" height="143.3" fill="#2563eb"/>
+<rect x="1207.5" y="611.8" width="10" height="138.2" fill="#dc2626"/>
+<rect x="1220.5" y="607.3" width="10" height="142.7" fill="#0891b2"/>
+<text x="1212.5" y="770" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="1269.5" y="607.2" width="10" height="142.8" fill="#2563eb"/>
+<rect x="1282.5" y="602.5" width="10" height="147.5" fill="#dc2626"/>
+<rect x="1295.5" y="595.0" width="10" height="155.0" fill="#0891b2"/>
+<text x="1287.5" y="770" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="1344.5" y="608.4" width="10" height="141.6" fill="#2563eb"/>
+<rect x="1357.5" y="604.3" width="10" height="145.7" fill="#dc2626"/>
+<rect x="1370.5" y="594.7" width="10" height="155.3" fill="#0891b2"/>
+<text x="1362.5" y="770" class="tiny" text-anchor="middle">r7/n15</text>
+<text x="1392" y="514" class="tiny" text-anchor="end">ms</text>
+<rect x="1120" y="48" width="12" height="12" fill="#2563eb"/>
+<text x="1138" y="58" class="tiny">No attn stage</text>
+<rect x="1120" y="68" width="12" height="12" fill="#dc2626"/>
+<text x="1138" y="78" class="tiny">Attn stage outlier</text>
+<rect x="1120" y="88" width="12" height="12" fill="#0891b2"/>
+<text x="1138" y="98" class="tiny">Attn stage rerun</text>
+<text x="36" y="830" class="sub">Rerun summary: wall spread 2.79s, attention spread 8.25ms/block, projection spread 3.17ms/block. Previous rank3 outlier is not reproducible.</text>
+</svg>

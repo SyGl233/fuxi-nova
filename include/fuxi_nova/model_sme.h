@@ -64,7 +64,7 @@ struct PatchEmbedSmeArgs {
     int m_block = 64;
     int hidden = StaticConfig::kHidden;
     bool use_kblocked_gemm = false;
-    int k_tile = 1024;
+    int k_tile = 1536;
 };
 
 struct ConvEmbedSmeArgs {
@@ -110,6 +110,13 @@ struct FfnSmeTimings {
     double total_ms = 0.0;
 };
 
+enum class FfnGateImpl {
+    ScalarSelected = 0,  // 当前编译期 SiLU 选择：reference exp 或 fast poly5。
+    FastRational = 1,   // FuxiCpp rational SiLU: x>=4 -> x, x<=-4 -> 0, else x*(0.5+x/(4+|x|))。
+    SveFastRational = 2,
+    SveFexpa = 3,
+};
+
 struct FfnTileScratchView {
     std::uint16_t* w1_gate = nullptr; // [tile_rows, ffn_hidden]
     std::uint16_t* w3_out = nullptr;  // [tile_rows, ffn_hidden]
@@ -134,6 +141,7 @@ struct FfnSmeArgs {
     int tile_rows = 0; // 0 means m_block; must be m_block-aligned when tiled
     FfnTileScratchView* tile_scratch_by_thread = nullptr; // [ThreadTeam::size()]
     bool gate_pack_fusion = false; // tiled path: write SiLU(w1)*w3 directly into W2 A-pack scratch
+    FfnGateImpl gate_impl = FfnGateImpl::ScalarSelected;
 };
 
 struct SoftmaxDiagStats {
@@ -191,6 +199,13 @@ struct AttentionCoreScratchView {
     float* flash_o_acc = nullptr;         // [flash_q_tile, head_dim]
 };
 
+enum class AttentionSoftmaxImpl {
+    ProdDouble = 0,  // 原生产路径：double std::exp，最高保守性
+    SvePolyExp5 = 1, // Phase5B：SVE 5阶 polynomial exp，FlashAttention online softmax 专用
+    SvePolyExp7 = 2, // 保守备选：更准但略慢
+    SveFexpaExp2 = 3, // Phase5C：Arm FEXPA + 2阶残差，速度更高且精度接近 poly7
+};
+
 struct AttentionCoreSmeArgs {
     const std::uint16_t* q = nullptr; // canonical row-major, or Flash tile-packed when qkv_flash_packed
     const std::uint16_t* k = nullptr; // canonical row-major, or Flash tile-packed when qkv_flash_packed
@@ -204,6 +219,7 @@ struct AttentionCoreSmeArgs {
     bool qkv_flash_packed = false;
     bool use_flash_kv_cache = false;
     bool detail_timing = false;
+    AttentionSoftmaxImpl softmax_impl = AttentionSoftmaxImpl::ProdDouble;
 };
 
 struct AttentionWoSmeTimings {
@@ -251,6 +267,7 @@ struct AttentionPipelineSmeArgs {
     bool use_flash_qkv_prepack = false;
     bool use_flash_kv_cache = false;
     bool attention_core_detail_timing = false;
+    AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
 };
 
 struct SwinBlockSmeTimings {
@@ -317,6 +334,8 @@ struct SwinBlockSmeArgs {
     bool use_flash_kv_cache = false;
     bool attention_core_detail_timing = false;
     bool ffn_gate_pack_fusion = false;
+    AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
+    FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
 };
 
 struct SwinBlockParameterView {
@@ -392,6 +411,7 @@ struct SwinBlockChainSmeArgs {
     bool use_flash_kv_cache = false;
     bool attention_core_detail_timing = false;
     bool ffn_gate_pack_fusion = false;
+    FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
     bool ffn_weight_hbm_stage = false;
     FfnWeightStageView ffn_weight_stage{};
     bool ffn_weight_prefetch = false;
@@ -400,6 +420,7 @@ struct SwinBlockChainSmeArgs {
     bool attention_weight_hbm_stage = false;
     AttentionWeightStageView attention_weight_stage{};
     AttentionWeightStageView attention_weight_stage_next{};
+    AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
 };
 
 struct DeconvHeadSmeArgs {
@@ -542,13 +563,15 @@ struct DecoderOneStepSmeRuntime {
     bool use_flash_qkv_prepack = false;
     bool use_flash_kv_cache = false;
     bool use_attention_core_detail_timing = false;
+    AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     bool use_ffn_gate_pack_fusion = false;
+    FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
     bool use_ffn_weight_hbm_stage = false;
     bool use_ffn_weight_prefetch = false;
     bool use_ffn_weight_prefetch_async = false;
     bool use_attention_weight_hbm_stage = false;
     bool use_patch_gemm_kblocked = false;
-    int patch_gemm_k_tile = 1024;
+    int patch_gemm_k_tile = 1536;
     bool can_update_forcing = false;
 
     SwinBlockProgressCallback progress_callback = nullptr;

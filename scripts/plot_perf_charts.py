@@ -200,6 +200,64 @@ class Phase4BResult:
 
 
 @dataclass
+class Phase4CResult:
+    name: str
+    path: Path
+    mpi_size: int
+    k_tile: int
+    wall_avg_s: float
+    wall_min_s: float
+    wall_max_s: float
+    block_chain_ms: float
+    attention_avg_ms: float
+    ffn_avg_ms: float
+    patch_total_ms: float
+    patch_im2col_ms: float
+    patch_gemm_ms: float
+    patch_bias_ms: float
+    patch_layernorm_ms: float
+    patch_gemm_gflops: float
+    patch_effective_a_scratch_kib: float
+    final_rmse_ref_std_pct: float
+    rank_rows: int
+
+
+@dataclass
+class Phase5AResult:
+    case: str
+    impl: str
+    mode: str
+    path: Path
+    wall_ms: float
+    thread_avg_ms: float
+    thread_min_ms: float
+    thread_max_ms: float
+    thread_max_over_avg: float
+    per_slice_us: float
+    active_elements: int
+    active_row_tiles: int
+    melem_per_s: float
+    p_zero_mib: float
+    p_write_mib: float
+    acc_scale_rw_mib: float
+    checksum: float
+
+
+@dataclass
+class Phase5ACheck:
+    case: str
+    impl: str
+    path: Path
+    count: int
+    nonfinite: int
+    max_abs: float
+    mean_abs: float
+    rmse: float
+    max_rel: float
+    row_sum_max_abs: float
+
+
+@dataclass
 class FuxiCppStage17Result:
     name: str
     path: Path
@@ -273,7 +331,7 @@ HBM_CAPACITY_RE = re.compile(r'hbm_capacity_mib="([0-9.]+) MiB"')
 
 def parse_key_values(line_tail: str) -> dict[str, float]:
     values: dict[str, float] = {}
-    for key, value in re.findall(r"([A-Za-z0-9_]+)=([0-9.]+)", line_tail):
+    for key, value in re.findall(r"([A-Za-z0-9_]+)=([-+0-9.eE]+)", line_tail):
         try:
             values[key] = float(value)
         except ValueError:
@@ -845,6 +903,158 @@ def parse_phase4b(logs_root: Path) -> list[Phase4BResult]:
             )
         )
     return out
+
+
+def parse_phase4c(logs_root: Path) -> list[Phase4CResult]:
+    phase_dir = logs_root / "phase4-c"
+    if not phase_dir.exists():
+        return []
+    out: list[Phase4CResult] = []
+    for path in sorted(phase_dir.glob("*.log")):
+        if "-1p" not in path.name and "-8p" not in path.name:
+            continue
+        mpi_size = 1 if "-1p" in path.name else 8
+        if path.name.startswith("baseline"):
+            k_tile = 0
+            name = "full-K"
+        else:
+            match = re.search(r"ktile(\d+)", path.name)
+            if not match:
+                continue
+            k_tile = int(match.group(1))
+            name = f"K{k_tile}"
+
+        text = read_text(path)
+        measured_walls = [float(match.group(2)) / 1000.0 for match in MEASURED_WALL_RE.finditer(text)]
+        if measured_walls:
+            wall_avg_s = mean(measured_walls)
+            wall_min_s = min(measured_walls)
+            wall_max_s = max(measured_walls)
+        else:
+            wall_avg_s, wall_min_s, wall_max_s = parse_wall_seconds(text, path)
+
+        iter_rows: list[dict[str, float]] = []
+        attention_rows: list[dict[str, float]] = []
+        ffn_rows: list[dict[str, float]] = []
+        patch_rows: list[dict[str, float]] = []
+        for line in text.splitlines():
+            if re.match(r"rank=\d+ iter=0 measured=yes ", line):
+                iter_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ attention_timing_summary ", line):
+                attention_rows.append(parse_key_values(line))
+            elif re.match(r"rank=\d+ ffn_timing_summary ", line):
+                ffn_rows.append(parse_key_values(line))
+            match = re.match(r"rank=\d+ patch_embed_timing_summary .*label=patch_dida_direct (.*)", line)
+            if match:
+                patch_rows.append(parse_key_values(match.group(1)))
+
+        if not patch_rows:
+            raise ValueError(f"missing Phase4C patch rows in {path}")
+
+        def row_mean(rows: list[dict[str, float]], key: str) -> float:
+            values = [row[key] for row in rows if key in row]
+            return mean(values) if values else 0.0
+
+        patch_k = row_mean(patch_rows, "k_padded")
+        m_block = row_mean(patch_rows, "m_block")
+        kblocked = row_mean(patch_rows, "patch_gemm_kblocked") > 0.5
+        effective_k = row_mean(patch_rows, "patch_gemm_k_tile") if kblocked else patch_k
+        if effective_k <= 0.0:
+            effective_k = patch_k
+        effective_scratch_kib = m_block * effective_k * 2.0 / 1024.0
+        rmse_match = re.search(r"rmse/ref_std=([0-9.]+)%", text)
+        final_rmse_ref_std_pct = float(rmse_match.group(1)) if rmse_match else 0.0
+
+        out.append(
+            Phase4CResult(
+                name=name,
+                path=path,
+                mpi_size=mpi_size,
+                k_tile=k_tile,
+                wall_avg_s=wall_avg_s,
+                wall_min_s=wall_min_s,
+                wall_max_s=wall_max_s,
+                block_chain_ms=row_mean(iter_rows, "block_chain_ms"),
+                attention_avg_ms=row_mean(attention_rows, "attention_avg_ms"),
+                ffn_avg_ms=row_mean(ffn_rows, "ffn_avg_ms"),
+                patch_total_ms=row_mean(patch_rows, "total_ms"),
+                patch_im2col_ms=row_mean(patch_rows, "im2col_ms"),
+                patch_gemm_ms=row_mean(patch_rows, "gemm_ms"),
+                patch_bias_ms=row_mean(patch_rows, "bias_ms"),
+                patch_layernorm_ms=row_mean(patch_rows, "layernorm_ms"),
+                patch_gemm_gflops=row_mean(patch_rows, "gemm_gflops"),
+                patch_effective_a_scratch_kib=effective_scratch_kib,
+                final_rmse_ref_std_pct=final_rmse_ref_std_pct,
+                rank_rows=len(patch_rows),
+            )
+        )
+    return sorted(out, key=lambda item: (item.mpi_size, item.k_tile))
+
+
+def parse_phase5a(logs_root: Path) -> tuple[list[Phase5AResult], list[Phase5ACheck]]:
+    phase_dir = logs_root / "phase5-a"
+    if not phase_dir.exists():
+        return [], []
+    paths = sorted(
+        phase_dir.glob("attention_softmax*.log"),
+        key=lambda item: item.stat().st_mtime,
+        reverse=True,
+    )
+    if not paths:
+        return [], []
+    path = paths[0]
+    results: list[Phase5AResult] = []
+    checks: list[Phase5ACheck] = []
+    for line in read_text(path).splitlines():
+        if line.startswith("phase5a_result "):
+            row = parse_key_values(line)
+            case_match = re.search(r"case=([^ ]+)", line)
+            impl_match = re.search(r"impl=([^ ]+)", line)
+            mode_match = re.search(r"mode=([^ ]+)", line)
+            if not case_match or not impl_match or not mode_match:
+                continue
+            results.append(
+                Phase5AResult(
+                    case=case_match.group(1),
+                    impl=impl_match.group(1),
+                    mode=mode_match.group(1),
+                    path=path,
+                    wall_ms=row.get("wall_ms", 0.0),
+                    thread_avg_ms=row.get("thread_avg_ms", 0.0),
+                    thread_min_ms=row.get("thread_min_ms", 0.0),
+                    thread_max_ms=row.get("thread_max_ms", 0.0),
+                    thread_max_over_avg=row.get("thread_max_over_avg", 0.0),
+                    per_slice_us=row.get("per_slice_us", 0.0),
+                    active_elements=int(row.get("active_elements", 0.0)),
+                    active_row_tiles=int(row.get("active_row_tiles", 0.0)),
+                    melem_per_s=row.get("melem_per_s", 0.0),
+                    p_zero_mib=row.get("p_zero_mib", 0.0),
+                    p_write_mib=row.get("p_write_mib", 0.0),
+                    acc_scale_rw_mib=row.get("acc_scale_rw_mib", 0.0),
+                    checksum=row.get("checksum", 0.0),
+                )
+            )
+        elif line.startswith("phase5a_check "):
+            row = parse_key_values(line)
+            case_match = re.search(r"case=([^ ]+)", line)
+            impl_match = re.search(r"impl=([^ ]+)", line)
+            if not case_match or not impl_match:
+                continue
+            checks.append(
+                Phase5ACheck(
+                    case=case_match.group(1),
+                    impl=impl_match.group(1),
+                    path=path,
+                    count=int(row.get("count", 0.0)),
+                    nonfinite=int(row.get("nonfinite", 0.0)),
+                    max_abs=row.get("max_abs", 0.0),
+                    mean_abs=row.get("mean_abs", 0.0),
+                    rmse=row.get("rmse", 0.0),
+                    max_rel=row.get("max_rel", 0.0),
+                    row_sum_max_abs=row.get("row_sum_max_abs", 0.0),
+                )
+            )
+    return results, checks
 
 
 def parse_fuxicpp_stage17(logs_root: Path) -> list[FuxiCppStage17Result]:
@@ -1852,6 +2062,572 @@ def plot_phase4b(
     svg.save(output)
 
 
+def plot_phase4c(phase4c: list[Phase4CResult], output: Path) -> None:
+    if not phase4c:
+        return
+    svg = Svg(1440, 940)
+    svg.text(36, 42, "Phase 4C Patch GEMM K-blocking", "title")
+    svg.text(
+        36,
+        66,
+        "K-blocking keeps the active A-pack panel inside private L2 and removes the full-K Patch GEMM collapse.",
+        "subtitle",
+    )
+
+    order = [0, 512, 768, 1024, 1536, 2048]
+    label_by_k = {0: "full-K", 512: "K512", 768: "K768", 1024: "K1024", 1536: "K1536", 2048: "K2048"}
+    by_size: dict[int, list[Phase4CResult]] = {}
+    for item in phase4c:
+        by_size.setdefault(item.mpi_size, []).append(item)
+    for values in by_size.values():
+        values.sort(key=lambda item: order.index(item.k_tile) if item.k_tile in order else item.k_tile)
+
+    # Panel A: whole-step wall-time saved against full-K baseline.
+    ax, ay, aw, ah = 92, 124, 540, 310
+    baselines = {size: next((item for item in items if item.k_tile == 0), None) for size, items in by_size.items()}
+    savings = [
+        max(0.0, baselines[item.mpi_size].wall_avg_s - item.wall_avg_s)
+        for item in phase4c
+        if baselines.get(item.mpi_size) is not None
+    ]
+    save_max = nice_upper(max(savings) if savings else 1.0, 1.0)
+    draw_y_axis(svg, ax, ay, ah, 0.0, save_max, 5, "s", aw)
+    svg.line(ax, ay + ah, ax + aw, ay + ah, "#334155")
+    svg.text(ax + aw / 2, ay - 28, "whole-step wall saved vs full-K", "label", "middle")
+    colors_by_size = {1: "#2563eb", 8: "#0f766e"}
+    bar_w = 28
+    group_w = aw / max(1, len(order))
+    for i, k_tile in enumerate(order):
+        gx = ax + 30 + i * group_w
+        for j, mpi_size in enumerate([1, 8]):
+            base = baselines.get(mpi_size)
+            item = next((row for row in by_size.get(mpi_size, []) if row.k_tile == k_tile), None)
+            if base is None or item is None:
+                continue
+            saved = max(0.0, base.wall_avg_s - item.wall_avg_s)
+            h = saved / save_max * ah if save_max > 0.0 else 0.0
+            x = gx + j * (bar_w + 6)
+            svg.rect(x, ay + ah - h, bar_w, h, colors_by_size[mpi_size])
+            if saved > 0.05:
+                svg.text(x + bar_w / 2, ay + ah - h - 6, f"{saved:.1f}", "small", "middle")
+        svg.text(gx + bar_w + 3, ay + ah + 22, label_by_k.get(k_tile, str(k_tile)), "small", "middle")
+    svg.rect(ax + 352, ay - 44, 14, 14, colors_by_size[1])
+    svg.text(ax + 372, ay - 32, "1p", "legend")
+    svg.rect(ax + 416, ay - 44, 14, 14, colors_by_size[8])
+    svg.text(ax + 436, ay - 32, "8p", "legend")
+
+    # Panel B: 8p Patch Embed component stack.
+    px, py, pw, ph = 780, 124, 520, 310
+    phase8 = by_size.get(8, [])
+    if phase8:
+        patch_max = nice_upper(max(item.patch_total_ms for item in phase8), 1000.0)
+        draw_y_axis(svg, px, py, ph, 0.0, patch_max, 5, "ms", pw)
+        svg.line(px, py + ph, px + pw, py + ph, "#334155")
+        svg.text(px + pw / 2, py - 28, "8p Patch DIDA-direct components", "label", "middle")
+        comp_colors = {
+            "im2col": "#2563eb",
+            "gemm": "#dc2626",
+            "other": "#f59e0b",
+            "ln": "#0f766e",
+        }
+        band = pw / max(1, len(phase8))
+        stack_w = 46
+        for i, item in enumerate(phase8):
+            x = px + 34 + i * band
+            y_cursor = py + ph
+            other = item.patch_bias_ms
+            for name, value in [
+                ("ln", item.patch_layernorm_ms),
+                ("other", other),
+                ("im2col", item.patch_im2col_ms),
+                ("gemm", item.patch_gemm_ms),
+            ]:
+                part_h = value / patch_max * ph
+                y_cursor -= part_h
+                svg.rect(x, y_cursor, stack_w, part_h, comp_colors[name])
+            svg.text(x + stack_w / 2, y_cursor - 7, f"{item.patch_total_ms:.0f}", "small", "middle")
+            svg.text(x + stack_w / 2, py + ph + 22, item.name, "small", "middle")
+        for idx, (key, label) in enumerate([("gemm", "GEMM"), ("im2col", "im2col"), ("other", "bias"), ("ln", "LN")]):
+            lx = px + 78 + idx * 92
+            svg.rect(lx, py + ph + 50, 14, 14, comp_colors[key])
+            svg.text(lx + 20, py + ph + 62, label, "legend")
+
+    # Panel C: Patch GEMM time vs K tile.
+    gx, gy, gw, gh = 92, 586, 540, 250
+    tiled = [item for item in phase4c if item.k_tile > 0]
+    gemm_max = nice_upper(max(item.patch_gemm_ms for item in tiled), 100.0) if tiled else 800.0
+    draw_y_axis(svg, gx, gy, gh, 0.0, gemm_max, 5, "ms", gw)
+    svg.line(gx, gy + gh, gx + gw, gy + gh, "#334155")
+    svg.text(gx + gw / 2, gy - 28, "Patch GEMM time after K-blocking", "label", "middle")
+    k_values = [512, 768, 1024, 1536, 2048]
+    step = gw / (len(k_values) - 1)
+
+    def point_x(k_tile: int) -> float:
+        return gx + k_values.index(k_tile) * step
+
+    def point_y(value: float) -> float:
+        return gy + gh - value / gemm_max * gh
+
+    for mpi_size, color in [(1, colors_by_size[1]), (8, colors_by_size[8])]:
+        points: list[tuple[float, float]] = []
+        for k_tile in k_values:
+            item = next((row for row in by_size.get(mpi_size, []) if row.k_tile == k_tile), None)
+            if item is None:
+                continue
+            x = point_x(k_tile)
+            y = point_y(item.patch_gemm_ms)
+            points.append((x, y))
+            svg.circle(x, y, 4.5, color)
+            svg.text(x, y - 10, f"{item.patch_gemm_ms:.0f}", "small", "middle")
+        if len(points) >= 2:
+            svg.polyline(points, color, width=3.0)
+    for k_tile in k_values:
+        x = point_x(k_tile)
+        svg.text(x, gy + gh + 24, str(k_tile), "label", "middle")
+    svg.text(gx + gw / 2, gy + gh + 54, "K_TILE", "label", "middle")
+    svg.line(gx + 360, gy - 36, gx + 398, gy - 36, colors_by_size[1], width=3.0)
+    svg.text(gx + 408, gy - 31, "1p", "legend")
+    svg.line(gx + 450, gy - 36, gx + 488, gy - 36, colors_by_size[8], width=3.0)
+    svg.text(gx + 498, gy - 31, "8p", "legend")
+
+    # Panel D: effective A-pack scratch.
+    sx, sy, sw, sh = 780, 586, 520, 250
+    scratch_rows = by_size.get(1) or by_size.get(8) or []
+    scratch_max = 950.0
+    draw_y_axis(svg, sx, sy, sh, 0.0, scratch_max, 5, "KiB", sw)
+    svg.line(sx, sy + sh, sx + sw, sy + sh, "#334155")
+    l2_y = sy + sh - 768.0 / scratch_max * sh
+    svg.line(sx, l2_y, sx + sw, l2_y, "#111827", width=1.8, dash="6 5")
+    svg.text(sx + sw - 4, l2_y - 7, "private L2 768KiB", "small", "end")
+    svg.text(sx + sw / 2, sy - 28, "effective A-pack scratch per SME worker", "label", "middle")
+    band2 = sw / max(1, len(scratch_rows))
+    scratch_w = 46
+    for i, item in enumerate(scratch_rows):
+        x = sx + 34 + i * band2
+        h = item.patch_effective_a_scratch_kib / scratch_max * sh
+        fill = "#dc2626" if item.k_tile == 0 else "#2563eb"
+        svg.rect(x, sy + sh - h, scratch_w, h, fill)
+        svg.text(x + scratch_w / 2, sy + sh - h - 7, f"{item.patch_effective_a_scratch_kib:.0f}", "small", "middle")
+        svg.text(x + scratch_w / 2, sy + sh + 22, item.name, "small", "middle")
+
+    base8 = baselines.get(8)
+    best_patch8 = min(phase8, key=lambda item: item.patch_gemm_ms) if phase8 else None
+    best_wall8 = min(phase8, key=lambda item: item.wall_avg_s) if phase8 else None
+    base1 = baselines.get(1)
+    best_patch1 = min(by_size.get(1, []), key=lambda item: item.patch_gemm_ms) if by_size.get(1) else None
+    if base1 and best_patch1 and base8 and best_patch8 and best_wall8:
+        svg.text(
+            92,
+            890,
+            f"1p Patch GEMM: {base1.patch_gemm_ms:.0f} -> {best_patch1.patch_gemm_ms:.0f} ms ({base1.patch_gemm_ms / best_patch1.patch_gemm_ms:.1f}x), best {best_patch1.name}.",
+            "label",
+        )
+        svg.text(
+            540,
+            890,
+            f"8p Patch GEMM: {base8.patch_gemm_ms:.0f} -> {best_patch8.patch_gemm_ms:.0f} ms ({base8.patch_gemm_ms / best_patch8.patch_gemm_ms:.1f}x), best {best_patch8.name}.",
+            "label",
+        )
+        svg.text(
+            990,
+            890,
+            f"8p best wall: {best_wall8.name} = {best_wall8.wall_avg_s:.2f}s, {base8.wall_avg_s - best_wall8.wall_avg_s:.2f}s saved.",
+            "label",
+        )
+        svg.text(
+            92,
+            916,
+            "After K-blocking, Patch Embed becomes im2col-dominated; next useful Patch optimization is direct im2col-to-A-panel fusion rather than more GEMM tuning.",
+            "small",
+        )
+    svg.save(output)
+
+
+def plot_phase5a(
+    phase5a: list[Phase5AResult],
+    phase5a_checks: list[Phase5ACheck],
+    phase4a: list[Phase4AResult],
+    output: Path,
+) -> None:
+    if not phase5a:
+        return
+    svg = Svg(1440, 920)
+    svg.text(36, 42, "Phase 5A Attention Online Softmax Microbench", "title")
+    svg.text(
+        36,
+        66,
+        "Production-shaped 3072-slice FlashAttention softmax benchmark on NUMA8, 36 pinned threads.",
+        "subtitle",
+    )
+
+    cases = ["nomask", "odd_mix", "masked"]
+    impl_order = [
+        "prod_double",
+        "float_expf",
+        "poly_exp5",
+        "poly_exp7",
+        "sve_poly_exp5",
+        "sve_poly_exp7",
+        "sve_fexpa_exp2",
+        "fast_exp_bits",
+    ]
+    impls = [
+        impl
+        for impl in impl_order
+        if any(row.impl == impl and row.mode == "full" for row in phase5a)
+    ]
+    impl_labels = {
+        "prod_double": "double exp",
+        "float_expf": "float exp",
+        "poly_exp5": "poly5",
+        "poly_exp7": "poly7",
+        "sve_poly_exp5": "SVE poly5",
+        "sve_poly_exp7": "SVE poly7",
+        "sve_fexpa_exp2": "SVE FEXPA",
+        "fast_exp_bits": "fast bits",
+    }
+    impl_colors = {
+        "prod_double": "#2563eb",
+        "float_expf": "#0f766e",
+        "poly_exp5": "#f59e0b",
+        "poly_exp7": "#a855f7",
+        "sve_poly_exp5": "#16a34a",
+        "sve_poly_exp7": "#7c3aed",
+        "sve_fexpa_exp2": "#0891b2",
+        "fast_exp_bits": "#dc2626",
+    }
+
+    def result(case: str, impl: str, mode: str) -> Phase5AResult | None:
+        return next((row for row in phase5a if row.case == case and row.impl == impl and row.mode == mode), None)
+
+    # Panel A: full mode thread time by case and exp implementation.
+    ax, ay, aw, ah = 86, 124, 560, 330
+    full_rows = [row for row in phase5a if row.mode == "full"]
+    y_max = nice_upper(max(row.thread_avg_ms for row in full_rows), 100.0)
+    draw_y_axis(svg, ax, ay, ah, 0.0, y_max, 5, "ms", aw)
+    svg.line(ax, ay + ah, ax + aw, ay + ah, "#334155")
+    svg.text(ax + aw / 2, ay - 30, "full mode: thread_avg_ms per block", "label", "middle")
+    group_w = aw / len(cases)
+    bar_w = 30 if len(impls) <= 3 else (20 if len(impls) <= 5 else 16)
+    bar_gap = 8 if len(impls) <= 3 else 5
+    for i, case in enumerate(cases):
+        total_w = len(impls) * bar_w + max(0, len(impls) - 1) * bar_gap
+        gx = ax + i * group_w + (group_w - total_w) / 2.0
+        base = result(case, "prod_double", "full")
+        for j, impl in enumerate(impls):
+            row = result(case, impl, "full")
+            if row is None:
+                continue
+            x = gx + j * (bar_w + bar_gap)
+            h = row.thread_avg_ms / y_max * ah
+            svg.rect(x, ay + ah - h, bar_w, h, impl_colors[impl])
+            svg.text(x + bar_w / 2, ay + ah - h - 7, f"{row.thread_avg_ms:.0f}", "small", "middle")
+            if base and impl != "prod_double":
+                svg.text(
+                    x + bar_w / 2,
+                    ay + ah - h - 22,
+                    f"{base.thread_avg_ms / row.thread_avg_ms:.2f}x",
+                    "small",
+                    "middle",
+                )
+        svg.text(gx + total_w / 2.0, ay + ah + 24, case, "label", "middle")
+    for idx, impl in enumerate(impls):
+        lx = ax + 64 + idx * 102
+        svg.rect(lx, ay - 50, 14, 14, impl_colors[impl])
+        svg.text(lx + 20, ay - 38, impl_labels[impl], "legend")
+
+    # Panel B: odd_mix production-like mode decomposition.
+    bx, by, bw, bh = 790, 124, 500, 330
+    modes = ["full", "no_zero", "no_write", "no_acc_scale", "math_only"]
+    mode_labels = {
+        "full": "full",
+        "no_zero": "no zero",
+        "no_write": "no P write",
+        "no_acc_scale": "no O scale",
+        "math_only": "math only",
+    }
+    odd_prod = [result("odd_mix", "prod_double", mode) for mode in modes]
+    odd_prod = [row for row in odd_prod if row is not None]
+    y2_max = nice_upper(max(row.thread_avg_ms for row in odd_prod), 100.0)
+    draw_y_axis(svg, bx, by, bh, 0.0, y2_max, 5, "ms", bw)
+    svg.line(bx, by + bh, bx + bw, by + bh, "#334155")
+    svg.text(bx + bw / 2, by - 30, "odd_mix prod_double: mode split", "label", "middle")
+    band = bw / len(odd_prod)
+    full = result("odd_mix", "prod_double", "full")
+    mode_colors = {
+        "full": "#2563eb",
+        "no_zero": "#38bdf8",
+        "no_write": "#f97316",
+        "no_acc_scale": "#a855f7",
+        "math_only": "#64748b",
+    }
+    for i, row in enumerate(odd_prod):
+        x = bx + 28 + i * band
+        h = row.thread_avg_ms / y2_max * bh
+        svg.rect(x, by + bh - h, 46, h, mode_colors[row.mode])
+        svg.text(x + 23, by + bh - h - 8, f"{row.thread_avg_ms:.0f}", "small", "middle")
+        if full and row.mode != "full":
+            saved = full.thread_avg_ms - row.thread_avg_ms
+            svg.text(x + 23, by + bh - h - 24, f"-{saved:.0f}", "small", "middle")
+        svg.text(x + 23, by + bh + 24, mode_labels[row.mode], "small", "middle")
+
+    # Panel C: probability correctness table.
+    tx, ty = 86, 560
+    svg.text(tx, ty - 34, "probability correctness vs prod_double", "label")
+    svg.text(tx, ty - 12, "float_exp is numerically very close; fast_exp_bits is fast but too rough for direct production use.", "subtitle")
+    headers = ["case", "impl", "max_abs", "rmse", "max_rel", "row_sum_err"]
+    col_x = [tx, tx + 95, tx + 225, tx + 355, tx + 485, tx + 615]
+    for x, header in zip(col_x, headers):
+        svg.text(x, ty + 18, header, "legend")
+    check_rows = [
+        row
+        for row in phase5a_checks
+        if row.impl != "prod_double" and row.case in ("nomask", "masked")
+    ]
+    for idx, row in enumerate(check_rows):
+        y = ty + 48 + idx * 26
+        fill = "#f8fafc" if idx % 2 == 0 else "#eef2ff"
+        svg.rect(tx - 10, y - 17, 720, 23, fill)
+        values = [
+            row.case,
+            impl_labels.get(row.impl, row.impl),
+            f"{row.max_abs:.2e}",
+            f"{row.rmse:.2e}",
+            f"{row.max_rel:.2e}",
+            f"{row.row_sum_max_abs:.2e}",
+        ]
+        for x, value in zip(col_x, values):
+            svg.text(x, y, value, "small")
+
+    # Panel D: relation to production Phase4A detail and next-step interpretation.
+    ix, iy = 790, 560
+    svg.text(ix, iy - 34, "interpretation", "label")
+    odd_double = result("odd_mix", "prod_double", "full")
+    odd_float = result("odd_mix", "float_expf", "full")
+    odd_poly5 = result("odd_mix", "poly_exp5", "full")
+    odd_poly7 = result("odd_mix", "poly_exp7", "full")
+    odd_sve_poly5 = result("odd_mix", "sve_poly_exp5", "full")
+    odd_sve_poly7 = result("odd_mix", "sve_poly_exp7", "full")
+    odd_fexpa = result("odd_mix", "sve_fexpa_exp2", "full")
+    odd_fast = result("odd_mix", "fast_exp_bits", "full")
+    odd_math = result("odd_mix", "prod_double", "math_only")
+    odd_nowrite = result("odd_mix", "prod_double", "no_write")
+    prod_softmax = [row.core_softmax_ms for row in phase4a if row.core_softmax_ms > 0.0]
+    if odd_double and prod_softmax:
+        prod_avg = mean(prod_softmax)
+        svg.text(
+            ix,
+            iy + 4,
+            f"bench odd_mix double/full = {odd_double.thread_avg_ms:.1f} ms; Phase4A production softmax avg = {prod_avg:.1f} ms.",
+            "label",
+        )
+        svg.text(
+            ix,
+            iy + 28,
+            "The microbench is slightly lower but same-order, so it captures the dominant scalar softmax cost.",
+            "small",
+        )
+    if odd_double and odd_float:
+        saved = odd_double.thread_avg_ms - odd_float.thread_avg_ms
+        svg.text(
+            ix,
+            iy + 66,
+            f"float_exp saves {saved:.1f} ms/block in bench ({odd_double.thread_avg_ms / odd_float.thread_avg_ms:.3f}x).",
+            "label",
+        )
+    poly_parts = []
+    if odd_double and odd_poly5:
+        poly_parts.append(f"poly5 {odd_double.thread_avg_ms / odd_poly5.thread_avg_ms:.2f}x")
+    if odd_double and odd_poly7:
+        poly_parts.append(f"poly7 {odd_double.thread_avg_ms / odd_poly7.thread_avg_ms:.2f}x")
+    if odd_double and odd_sve_poly5:
+        poly_parts.append(f"SVE poly5 {odd_double.thread_avg_ms / odd_sve_poly5.thread_avg_ms:.2f}x")
+    if odd_double and odd_sve_poly7:
+        poly_parts.append(f"SVE poly7 {odd_double.thread_avg_ms / odd_sve_poly7.thread_avg_ms:.2f}x")
+    if odd_double and odd_fexpa:
+        poly_parts.append(f"SVE FEXPA {odd_double.thread_avg_ms / odd_fexpa.thread_avg_ms:.2f}x")
+    if poly_parts:
+        svg.text(
+            ix,
+            iy + 90,
+            "Polynomial speedups: " + ", ".join(poly_parts) + ".",
+            "label",
+        )
+    if odd_double and odd_fast:
+        saved = odd_double.thread_avg_ms - odd_fast.thread_avg_ms
+        svg.text(
+            ix,
+            iy + 116 if poly_parts else iy + 92,
+            f"fast_exp_bits saves {saved:.1f} ms/block ({odd_double.thread_avg_ms / odd_fast.thread_avg_ms:.2f}x) but max_abs reaches 1e-3..3e-3.",
+            "label",
+        )
+    if odd_double and odd_math and odd_nowrite:
+        overhead = odd_double.thread_avg_ms - odd_math.thread_avg_ms
+        p_write = odd_double.thread_avg_ms - odd_nowrite.thread_avg_ms
+        svg.text(
+            ix,
+            iy + 154 if poly_parts else iy + 130,
+            f"Non-math overhead is only {overhead:.1f} ms; P write contributes about {p_write:.1f} ms.",
+            "label",
+        )
+        svg.text(
+            ix,
+            iy + 178 if poly_parts else iy + 154,
+            "Most time remains max/sum/exp, so Phase5B should prioritize float/polynomial/SVE exp before deeper P/PV fusion.",
+            "small",
+        )
+    svg.text(
+        ix,
+        iy + 222 if poly_parts else iy + 198,
+        "Recommended next experiment: choose the best accurate exp variant, then productionize behind a runtime/compile switch and compare 1p/8p.",
+        "label",
+    )
+
+    svg.save(output)
+
+
+def plot_phase5c_fexpa(
+    phase5a: list[Phase5AResult],
+    phase5a_checks: list[Phase5ACheck],
+    output: Path,
+) -> None:
+    if not any(row.impl == "sve_fexpa_exp2" for row in phase5a):
+        return
+
+    svg = Svg(1280, 760)
+    svg.text(36, 42, "Phase 5C FEXPA Attention Softmax", "title")
+    svg.text(
+        36,
+        66,
+        "FEXPA keeps poly7-like accuracy while reducing SVE softmax time versus poly5/poly7.",
+        "subtitle",
+    )
+
+    cases = ["nomask", "odd_mix", "masked"]
+    impls = ["prod_double", "sve_poly_exp5", "sve_poly_exp7", "sve_fexpa_exp2"]
+    labels = {
+        "prod_double": "double exp",
+        "sve_poly_exp5": "SVE poly5",
+        "sve_poly_exp7": "SVE poly7",
+        "sve_fexpa_exp2": "SVE FEXPA",
+    }
+    colors = {
+        "prod_double": "#2563eb",
+        "sve_poly_exp5": "#16a34a",
+        "sve_poly_exp7": "#7c3aed",
+        "sve_fexpa_exp2": "#0891b2",
+    }
+
+    def result(case: str, impl: str, mode: str) -> Phase5AResult | None:
+        return next((row for row in phase5a if row.case == case and row.impl == impl and row.mode == mode), None)
+
+    def check(case: str, impl: str) -> Phase5ACheck | None:
+        return next((row for row in phase5a_checks if row.case == case and row.impl == impl), None)
+
+    def draw_perf_panel(x0: float, y0: float, w: float, h: float, mode: str, title: str) -> None:
+        rows = [row for row in phase5a if row.mode == mode and row.impl in impls]
+        if not rows:
+            return
+        y_max = nice_upper(max(row.thread_avg_ms for row in rows), 100.0)
+        draw_y_axis(svg, x0, y0, h, 0.0, y_max, 5, "ms", w)
+        svg.line(x0, y0 + h, x0 + w, y0 + h, "#334155")
+        svg.text(x0 + w / 2, y0 - 28, title, "label", "middle")
+        group_w = w / len(cases)
+        bar_w = 24
+        bar_gap = 6
+        for i, case in enumerate(cases):
+            total_w = len(impls) * bar_w + (len(impls) - 1) * bar_gap
+            gx = x0 + i * group_w + (group_w - total_w) / 2.0
+            poly5 = result(case, "sve_poly_exp5", mode)
+            for j, impl in enumerate(impls):
+                row = result(case, impl, mode)
+                if row is None:
+                    continue
+                x = gx + j * (bar_w + bar_gap)
+                bar_h = row.thread_avg_ms / y_max * h
+                svg.rect(x, y0 + h - bar_h, bar_w, bar_h, colors[impl])
+                svg.text(x + bar_w / 2, y0 + h - bar_h - 7, f"{row.thread_avg_ms:.0f}", "small", "middle")
+                if impl == "sve_fexpa_exp2" and poly5 and row.thread_avg_ms > 0:
+                    svg.text(
+                        x + bar_w / 2,
+                        y0 + h - bar_h - 22,
+                        f"{poly5.thread_avg_ms / row.thread_avg_ms:.2f}x",
+                        "small",
+                        "middle",
+                    )
+            svg.text(gx + total_w / 2.0, y0 + h + 24, case, "label", "middle")
+
+    draw_perf_panel(82, 128, 500, 270, "full", "full mode thread_avg_ms")
+    draw_perf_panel(700, 128, 500, 270, "math_only", "math-only thread_avg_ms")
+
+    legend_x = 350
+    for idx, impl in enumerate(impls):
+        lx = legend_x + idx * 150
+        svg.rect(lx, 92, 14, 14, colors[impl])
+        svg.text(lx + 20, 104, labels[impl], "legend")
+
+    tx, ty = 82, 490
+    svg.text(tx, ty - 32, "FEXPA probability correctness vs prod_double", "label")
+    svg.text(tx, ty - 10, "The benchmark compares normalized softmax probabilities P, not the final O=P*V tensor.", "subtitle")
+    headers = ["case", "nonfinite", "max_abs", "rmse", "max_rel", "row_sum_err"]
+    col_x = [tx, tx + 120, tx + 235, tx + 365, tx + 495, tx + 640]
+    for x, header in zip(col_x, headers):
+        svg.text(x, ty + 18, header, "legend")
+    for idx, case in enumerate(["nomask", "masked"]):
+        row = check(case, "sve_fexpa_exp2")
+        if row is None:
+            continue
+        y = ty + 50 + idx * 30
+        svg.rect(tx - 10, y - 18, 760, 24, "#f8fafc" if idx == 0 else "#eef2ff")
+        values = [
+            case,
+            str(row.nonfinite),
+            f"{row.max_abs:.2e}",
+            f"{row.rmse:.2e}",
+            f"{row.max_rel:.2e}",
+            f"{row.row_sum_max_abs:.2e}",
+        ]
+        for x, value in zip(col_x, values):
+            svg.text(x, y, value, "small")
+
+    ix, iy = 82, 620
+    odd_poly5 = result("odd_mix", "sve_poly_exp5", "full")
+    odd_fexpa = result("odd_mix", "sve_fexpa_exp2", "full")
+    odd_math_poly5 = result("odd_mix", "sve_poly_exp5", "math_only")
+    odd_math_fexpa = result("odd_mix", "sve_fexpa_exp2", "math_only")
+    odd_double = result("odd_mix", "prod_double", "full")
+    masked_check = check("masked", "sve_fexpa_exp2")
+    if odd_poly5 and odd_fexpa and odd_double:
+        svg.text(
+            ix,
+            iy,
+            f"odd_mix/full: FEXPA {odd_fexpa.thread_avg_ms:.1f} ms, poly5 {odd_poly5.thread_avg_ms:.1f} ms, double {odd_double.thread_avg_ms:.1f} ms.",
+            "label",
+        )
+        svg.text(
+            ix,
+            iy + 26,
+            f"FEXPA is {odd_poly5.thread_avg_ms / odd_fexpa.thread_avg_ms:.2f}x faster than SVE poly5 and {odd_double.thread_avg_ms / odd_fexpa.thread_avg_ms:.2f}x faster than double.",
+            "label",
+        )
+    if odd_math_poly5 and odd_math_fexpa:
+        svg.text(
+            ix,
+            iy + 52,
+            f"math_only isolates exp/reduction better: FEXPA/poly5 speedup is {odd_math_poly5.thread_avg_ms / odd_math_fexpa.thread_avg_ms:.2f}x.",
+            "label",
+        )
+    if masked_check:
+        svg.text(
+            ix,
+            iy + 78,
+            f"masked correctness remains clean: nonfinite={masked_check.nonfinite}, rmse={masked_check.rmse:.2e}, row_sum_err={masked_check.row_sum_max_abs:.2e}.",
+            "label",
+        )
+
+    svg.save(output)
+
+
 def print_tables(
     phase2: list[Phase2Result],
     phase3: list[Phase3Result],
@@ -1861,6 +2637,9 @@ def print_tables(
     phase3e: list[Phase3EResult],
     phase4a: list[Phase4AResult],
     phase4b: list[Phase4BResult],
+    phase4c: list[Phase4CResult],
+    phase5a: list[Phase5AResult],
+    phase5a_checks: list[Phase5ACheck],
     fuxicpp17: list[FuxiCppStage17Result],
 ) -> None:
     print("Phase2D attention packing")
@@ -1958,6 +2737,39 @@ def print_tables(
                 f"{item.const_bias_ms:.1f},{item.const_layernorm_ms:.1f},{item.const_gemm_gflops:.1f},"
                 f"{item.rank_rows}"
             )
+    if phase4c:
+        print()
+        print("Phase4C Patch GEMM K-blocking")
+        print("mpi_size,name,k_tile,wall_avg_s,wall_min_s,wall_max_s,block_chain_ms,attention_avg_ms,ffn_avg_ms,patch_total_ms,patch_im2col_ms,patch_gemm_ms,patch_bias_ms,patch_layernorm_ms,patch_gemm_gflops,patch_effective_a_scratch_kib,final_rmse_ref_std_pct,rank_rows")
+        for item in phase4c:
+            print(
+                f"{item.mpi_size},{item.name},{item.k_tile},{item.wall_avg_s:.3f},"
+                f"{item.wall_min_s:.3f},{item.wall_max_s:.3f},{item.block_chain_ms:.1f},"
+                f"{item.attention_avg_ms:.1f},{item.ffn_avg_ms:.1f},"
+                f"{item.patch_total_ms:.1f},{item.patch_im2col_ms:.1f},{item.patch_gemm_ms:.1f},"
+                f"{item.patch_bias_ms:.1f},{item.patch_layernorm_ms:.1f},{item.patch_gemm_gflops:.1f},"
+                f"{item.patch_effective_a_scratch_kib:.1f},{item.final_rmse_ref_std_pct:.6f},{item.rank_rows}"
+            )
+    if phase5a:
+        print()
+        print("Phase5A attention online softmax microbench")
+        print("case,impl,mode,wall_ms,thread_avg_ms,thread_min_ms,thread_max_ms,thread_max_over_avg,per_slice_us,active_elements,melem_per_s,p_zero_mib,p_write_mib,acc_scale_rw_mib")
+        for item in phase5a:
+            print(
+                f"{item.case},{item.impl},{item.mode},{item.wall_ms:.3f},{item.thread_avg_ms:.3f},"
+                f"{item.thread_min_ms:.3f},{item.thread_max_ms:.3f},{item.thread_max_over_avg:.4f},"
+                f"{item.per_slice_us:.3f},{item.active_elements},{item.melem_per_s:.1f},"
+                f"{item.p_zero_mib:.1f},{item.p_write_mib:.1f},{item.acc_scale_rw_mib:.1f}"
+            )
+    if phase5a_checks:
+        print()
+        print("Phase5A correctness vs prod_double")
+        print("case,impl,count,nonfinite,max_abs,mean_abs,rmse,max_rel,row_sum_max_abs")
+        for item in phase5a_checks:
+            print(
+                f"{item.case},{item.impl},{item.count},{item.nonfinite},{item.max_abs:.6e},"
+                f"{item.mean_abs:.6e},{item.rmse:.6e},{item.max_rel:.6e},{item.row_sum_max_abs:.6e}"
+            )
     if fuxicpp17:
         print()
         print("FuxiCpp Stage17")
@@ -1989,6 +2801,8 @@ def main() -> None:
     phase3e = parse_phase3e(args.logs_root)
     phase4a = parse_phase4a(args.logs_root)
     phase4b = parse_phase4b(args.logs_root)
+    phase4c = parse_phase4c(args.logs_root)
+    phase5a, phase5a_checks = parse_phase5a(args.logs_root)
     fuxicpp17 = parse_fuxicpp_stage17(args.fuxicpp_logs_root)
     plot_phase2(phase2, args.output_dir / "phase2d_attention_packing_perf_8p.svg")
     plot_phase3_wall(phase3, args.output_dir / "phase3a_ffn_tile_sweep_wall_8p.svg")
@@ -1999,7 +2813,23 @@ def main() -> None:
     plot_phase3e(phase3e, args.output_dir / "phase3e_attention_weight_stage_8p.svg")
     plot_phase4a(phase4a, fuxicpp17, args.output_dir / "phase4a_attention_core_detail.svg")
     plot_phase4b(phase4b, fuxicpp17, args.output_dir / "phase4b_patch_embed_detail.svg")
-    print_tables(phase2, phase3, phase3b, phase3c, phase3d, phase3e, phase4a, phase4b, fuxicpp17)
+    plot_phase4c(phase4c, args.output_dir / "phase4c_patch_gemm_kblocked.svg")
+    plot_phase5a(phase5a, phase5a_checks, phase4a, args.output_dir / "phase5a_attention_softmax.svg")
+    plot_phase5c_fexpa(phase5a, phase5a_checks, args.output_dir / "phase5c_fexpa_softmax.svg")
+    print_tables(
+        phase2,
+        phase3,
+        phase3b,
+        phase3c,
+        phase3d,
+        phase3e,
+        phase4a,
+        phase4b,
+        phase4c,
+        phase5a,
+        phase5a_checks,
+        fuxicpp17,
+    )
 
 
 if __name__ == "__main__":

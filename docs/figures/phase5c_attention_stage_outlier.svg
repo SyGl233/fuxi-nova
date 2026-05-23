@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="980" viewBox="0 0 1480 980">
+<style>text{font-family:Arial,Helvetica,sans-serif;fill:#0f172a}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#475569}.label{font-size:15px;font-weight:700}.small{font-size:12px;fill:#334155}.tiny{font-size:11px;fill:#475569}</style>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="36" y="42" class="title">Phase5C Attention Weight Staging Rank Outlier</text>
+<text x="36" y="68" class="sub">Compare fexpa-8p.log vs fexpa-8p-attn-stage.log. Rank 3 maps to NUMA11 / HBM27 and becomes a full-pipeline outlier.</text>
+<line x1="80" y1="390" x2="680" y2="390" stroke="#334155"/>
+<line x1="80" y1="130" x2="80" y2="390" stroke="#334155"/>
+<line x1="76" y1="390.0" x2="680" y2="390.0" stroke="#e2e8f0"/>
+<text x="72" y="394.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="325.0" x2="680" y2="325.0" stroke="#e2e8f0"/>
+<text x="72" y="329.0" class="tiny" text-anchor="end">15</text>
+<line x1="76" y1="260.0" x2="680" y2="260.0" stroke="#e2e8f0"/>
+<text x="72" y="264.0" class="tiny" text-anchor="end">30</text>
+<line x1="76" y1="195.0" x2="680" y2="195.0" stroke="#e2e8f0"/>
+<text x="72" y="199.0" class="tiny" text-anchor="end">45</text>
+<line x1="76" y1="130.0" x2="680" y2="130.0" stroke="#e2e8f0"/>
+<text x="72" y="134.0" class="tiny" text-anchor="end">60</text>
+<text x="380.0" y="112" class="label" text-anchor="middle">Wall time per rank (s)</text>
+<rect x="95.5" y="254.75676286666666" width="18" height="135.24323713333334" fill="#2563eb"/>
+<rect x="119.5" y="258.98941760900004" width="18" height="131.01058239099999" fill="#0891b2"/>
+<text x="117.5" y="410" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="170.5" y="252.13339339933333" width="18" height="137.86660660066667" fill="#2563eb"/>
+<rect x="194.5" y="258.94204176533333" width="18" height="131.05795823466667" fill="#0891b2"/>
+<text x="192.5" y="410" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="245.5" y="250.89865035733334" width="18" height="139.10134964266666" fill="#2563eb"/>
+<rect x="269.5" y="258.2492319983333" width="18" height="131.7507680016667" fill="#0891b2"/>
+<text x="267.5" y="410" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="320.5" y="250.27031851466668" width="18" height="139.72968148533332" fill="#2563eb"/>
+<rect x="344.5" y="162.191698591" width="18" height="227.808301409" fill="#dc2626"/>
+<text x="353.5" y="156.191698591" class="small" text-anchor="middle" fill="#dc2626">52.6</text>
+<text x="342.5" y="410" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="395.5" y="253.396975234" width="18" height="136.603024766" fill="#2563eb"/>
+<rect x="419.5" y="255.55215546466667" width="18" height="134.44784453533333" fill="#0891b2"/>
+<text x="417.5" y="410" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="470.5" y="250.64345172533334" width="18" height="139.35654827466666" fill="#2563eb"/>
+<rect x="494.5" y="259.99603510400004" width="18" height="130.00396489599999" fill="#0891b2"/>
+<text x="492.5" y="410" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="545.5" y="250.63259136500002" width="18" height="139.36740863499998" fill="#2563eb"/>
+<rect x="569.5" y="254.83824885566665" width="18" height="135.16175114433335" fill="#0891b2"/>
+<text x="567.5" y="410" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="620.5" y="250.53532705933333" width="18" height="139.46467294066667" fill="#2563eb"/>
+<rect x="644.5" y="256.59095046433333" width="18" height="133.40904953566667" fill="#0891b2"/>
+<text x="642.5" y="410" class="tiny" text-anchor="middle">r7/n15</text>
+<line x1="800" y1="390" x2="1400" y2="390" stroke="#334155"/>
+<line x1="800" y1="130" x2="800" y2="390" stroke="#334155"/>
+<line x1="796" y1="390.0" x2="1400" y2="390.0" stroke="#e2e8f0"/>
+<text x="792" y="394.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="325.0" x2="1400" y2="325.0" stroke="#e2e8f0"/>
+<text x="792" y="329.0" class="tiny" text-anchor="end">200</text>
+<line x1="796" y1="260.0" x2="1400" y2="260.0" stroke="#e2e8f0"/>
+<text x="792" y="264.0" class="tiny" text-anchor="end">400</text>
+<line x1="796" y1="195.0" x2="1400" y2="195.0" stroke="#e2e8f0"/>
+<text x="792" y="199.0" class="tiny" text-anchor="end">600</text>
+<line x1="796" y1="130.0" x2="1400" y2="130.0" stroke="#e2e8f0"/>
+<text x="792" y="134.0" class="tiny" text-anchor="end">800</text>
+<text x="1100.0" y="112" class="label" text-anchor="middle">Attention avg per block (ms)</text>
+<rect x="815.5" y="247.231480275" width="18" height="142.768519725" fill="#2563eb"/>
+<rect x="839.5" y="267.57955834999996" width="18" height="122.42044165000001" fill="#0891b2"/>
+<text x="837.5" y="410" class="tiny" text-anchor="middle">r0/n8</text>
+<rect x="890.5" y="248.16597130000002" width="18" height="141.83402869999998" fill="#2563eb"/>
+<rect x="914.5" y="267.351638775" width="18" height="122.64836122499999" fill="#0891b2"/>
+<text x="912.5" y="410" class="tiny" text-anchor="middle">r1/n9</text>
+<rect x="965.5" y="246.56040565" width="18" height="143.43959435" fill="#2563eb"/>
+<rect x="989.5" y="266.603258025" width="18" height="123.396741975" fill="#0891b2"/>
+<text x="987.5" y="410" class="tiny" text-anchor="middle">r2/n10</text>
+<rect x="1040.5" y="246.3009159" width="18" height="143.6990841" fill="#2563eb"/>
+<rect x="1064.5" y="166.199193225" width="18" height="223.800806775" fill="#dc2626"/>
+<text x="1073.5" y="160.199193225" class="small" text-anchor="middle" fill="#dc2626">688.6</text>
+<text x="1062.5" y="410" class="tiny" text-anchor="middle">r3/n11</text>
+<rect x="1115.5" y="246.15643195" width="18" height="143.84356805" fill="#2563eb"/>
+<rect x="1139.5" y="265.28352240000004" width="18" height="124.71647759999999" fill="#0891b2"/>
+<text x="1137.5" y="410" class="tiny" text-anchor="middle">r4/n12</text>
+<rect x="1190.5" y="248.35621394999998" width="18" height="141.64378605000002" fill="#2563eb"/>
+<rect x="1214.5" y="265.3414608" width="18" height="124.65853919999999" fill="#0891b2"/>
+<text x="1212.5" y="410" class="tiny" text-anchor="middle">r5/n13</text>
+<rect x="1265.5" y="247.96426395" width="18" height="142.03573605" fill="#2563eb"/>
+<rect x="1289.5" y="264.221839375" width="18" height="125.778160625" fill="#0891b2"/>
+<text x="1287.5" y="410" class="tiny" text-anchor="middle">r6/n14</text>
+<rect x="1340.5" y="246.12893499999998" width="18" height="143.87106500000002" fill="#2563eb"/>
+<rect x="1364.5" y="266.046685775" width="18" height="123.953314225" fill="#0891b2"/>
+<text x="1362.5" y="410" class="tiny" text-anchor="middle">r7/n15</text>
+<rect x="80" y="96" width="14" height="14" fill="#2563eb"/><text x="100" y="108" class="small">FEXPA, no attention weight staging</text>
+<rect x="330" y="96" width="14" height="14" fill="#0891b2"/><text x="350" y="108" class="small">FEXPA + attention weight staging</text>
+<rect x="610" y="96" width="14" height="14" fill="#dc2626"/><text x="630" y="108" class="small">outlier rank</text>
+<text x="380.0" y="465" class="label" text-anchor="middle">Rank3 component regression after enabling attention staging</text>
+<line x1="80" y1="785" x2="680" y2="785" stroke="#334155"/>
+<line x1="80" y1="485" x2="80" y2="785" stroke="#334155"/>
+<line x1="76" y1="785.0" x2="680" y2="785.0" stroke="#e2e8f0"/>
+<text x="72" y="789.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="710.0" x2="680" y2="710.0" stroke="#e2e8f0"/>
+<text x="72" y="714.0" class="tiny" text-anchor="end">400</text>
+<line x1="76" y1="635.0" x2="680" y2="635.0" stroke="#e2e8f0"/>
+<text x="72" y="639.0" class="tiny" text-anchor="end">800</text>
+<line x1="76" y1="560.0" x2="680" y2="560.0" stroke="#e2e8f0"/>
+<text x="72" y="564.0" class="tiny" text-anchor="end">1200</text>
+<line x1="76" y1="485.0" x2="680" y2="485.0" stroke="#e2e8f0"/>
+<text x="72" y="489.0" class="tiny" text-anchor="end">1600</text>
+<text x="380.0" y="467" class="label" text-anchor="middle">Rank3: before vs after (ms)</text>
+<rect x="104.85714285714286" y="588.9117033125" width="16" height="196.08829668750002" fill="#2563eb"/>
+<rect x="124.85714285714286" y="523.7227131875" width="16" height="261.2772868125" fill="#dc2626"/>
+<text x="132.85714285714286" y="518.7227131875" class="tiny" text-anchor="middle">1393</text>
+<text x="122.85714285714286" y="807" class="tiny" text-anchor="middle">Patch</text>
+<rect x="190.57142857142858" y="702.09668225" width="16" height="82.90331775" fill="#2563eb"/>
+<rect x="210.57142857142858" y="655.8841499375" width="16" height="129.11585006250002" fill="#dc2626"/>
+<text x="218.57142857142858" y="650.8841499375" class="tiny" text-anchor="middle">689</text>
+<text x="208.57142857142858" y="807" class="tiny" text-anchor="middle">Attention</text>
+<rect x="276.2857142857143" y="739.240611875" width="16" height="45.759388124999994" fill="#2563eb"/>
+<rect x="296.2857142857143" y="696.7809816875" width="16" height="88.2190183125" fill="#dc2626"/>
+<text x="304.2857142857143" y="691.7809816875" class="tiny" text-anchor="middle">471</text>
+<text x="294.2857142857143" y="807" class="tiny" text-anchor="middle">Attn core</text>
+<rect x="361.99999999999994" y="748.4363898125" width="16" height="36.563610187500004" fill="#2563eb"/>
+<rect x="381.99999999999994" y="747.2381290625" width="16" height="37.7618709375" fill="#dc2626"/>
+<text x="389.99999999999994" y="742.2381290625" class="tiny" text-anchor="middle">201</text>
+<text x="379.99999999999994" y="807" class="tiny" text-anchor="middle">Softmax</text>
+<rect x="447.71428571428567" y="688.4729052499999" width="16" height="96.52709475" fill="#2563eb"/>
+<rect x="467.71428571428567" y="626.0841991249999" width="16" height="158.915800875" fill="#dc2626"/>
+<text x="475.71428571428567" y="621.0841991249999" class="tiny" text-anchor="middle">848</text>
+<text x="465.71428571428567" y="807" class="tiny" text-anchor="middle">FFN</text>
+<rect x="533.4285714285714" y="753.2808149375" width="16" height="31.719185062499996" fill="#2563eb"/>
+<rect x="553.4285714285714" y="724.2718638125" width="16" height="60.728136187500006" fill="#dc2626"/>
+<text x="561.4285714285714" y="719.2718638125" class="tiny" text-anchor="middle">324</text>
+<text x="551.4285714285714" y="807" class="tiny" text-anchor="middle">Gate</text>
+<rect x="619.1428571428571" y="776.74198925" width="16" height="8.25801075" fill="#2563eb"/>
+<rect x="639.1428571428571" y="770.735236625" width="16" height="14.264763375000001" fill="#dc2626"/>
+<text x="647.1428571428571" y="765.735236625" class="tiny" text-anchor="middle">76</text>
+<text x="637.1428571428571" y="807" class="tiny" text-anchor="middle">Deconv/final*</text>
+<text x="80" y="820" class="tiny">* final_ms is final AdaLN only in summary; deconv slowdown is visible in rank3 progress lines but not included in this component bar.</text>
+<text x="800" y="465" class="label">Key observations</text>
+<text x="800" y="503" class="small">Outlier: rank=3, NUMA=11, HBM=27, CPU affinity 418-453.</text>
+<text x="800" y="531" class="small">Wall time: 32.25s -&gt; 52.57s (+20.33s).</text>
+<text x="800" y="559" class="small">Attention avg: 442.2ms -&gt; 688.6ms; core: 244.1ms -&gt; 470.5ms.</text>
+<text x="800" y="587" class="small">FFN avg: 514.8ms -&gt; 847.6ms; gate: 169.2ms -&gt; 323.9ms.</text>
+<text x="800" y="615" class="small">Patch embed also slows before the block chain: 1045.8ms -&gt; 1393.5ms.</text>
+<text x="800" y="643" class="small">Therefore the issue is not just attention weight copy cost; the whole rank runs in a degraded state.</text>
+<text x="800" y="671" class="small">Other ranks benefit from staging: attention projection drops to ~84-85ms and Wo projection to ~30ms.</text>
+</svg>

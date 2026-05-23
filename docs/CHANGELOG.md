@@ -10,7 +10,1155 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-23
+
+### Phase 6A 结果：推荐 `sve_fexpa` 作为 FFN gate 主路径，`sve_fast_rational` 保留为激进近似 ablation
+
+本轮目标机结果：
+
+```text
+logs_nova/phase6-a/ffn-gate-sve-rational-1p.log
+logs_nova/phase6-a/ffn-gate-sve-rational-8p.log
+logs_nova/phase6-a/ffn-gate-sve-fexpa-1p.log
+logs_nova/phase6-a/ffn-gate-sve-fexpa-8p.log
+docs/figures/phase6a_ffn_gate_silu.svg
+```
+
+关键对比：
+
+| 路径 | 8p wall avg | 8p wall max | 8p FFN avg | 8p gate avg | 1p mean_abs | 1p rmse | 1p rmse/ref_std | `bad_abs>0.1` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase 5C 主路径 | `30.877s` | `31.967s` | `528.50ms/block` | `169.26ms/block` | `0.5222` | `3.6114` | `0.008794%` | `43,668,913` |
+| `sve_fast_rational` | `26.705s` | `27.563s` | `377.50ms/block` | `6.44ms/block` | `4.9148` | `23.0531` | `0.056136%` | `216,948,208` |
+| `sve_fexpa` | `27.592s` | `28.011s` | `407.94ms/block` | `16.88ms/block` | `0.5235` | `3.6128` | `0.008798%` | `43,779,855` |
+
+结论：
+
+- 两个 SVE gate 实现都有效。`sve_fast_rational` 把 gate 从约 `169ms/block` 降到 `6.4ms/block`，`sve_fexpa` 降到 `16.9ms/block`。
+- `sve_fast_rational` 的 wall 更快：8p 平均比 `sve_fexpa` 快约 `0.89s`。但它的最终输出误差明显更大，`rmse/ref_std` 从原主路径的 `0.008794%` 放大到 `0.056136%`，约 `6.4x`；`bad_abs>0.1` 也从约 `4.37e7` 增加到约 `2.17e8`。
+- `sve_fexpa` 的最终误差几乎贴合 Phase 5C 原主路径：`rmse/ref_std` 为 `0.008798%`，与原主路径 `0.008794%` 基本相同；`mean_abs` 和 `bad_abs>0.1` 也只发生极小变化。
+- 因此后续主优化路径建议使用 `FUXI_NOVA_FFN_GATE_IMPL=sve_fexpa`。它可以被叙述为“精度保持型 fast SiLU/FEXPA 优化”；`sve_fast_rational` 更适合作为“更激进近似、速度更高但误差更大”的 ablation。
+- Phase 6A 后 gate 已不再是 FFN 主瓶颈。`sve_fexpa` 8p 下 `ffn_w2_avg_ms` 约 `195ms/block`，明显高于 gate 的 `17ms/block`，后续如果继续优化 FFN，应优先看 W2/GEMM 分块、权重访存、rank spread，而不是继续压 gate。
+
+### Phase 6A：新增 FFN gate SiLU ablation，支持 FuxiCpp rational 与 SVE/FEXPA
+
+本轮开始转向当前主路径最大的剩余热点之一：FFN 内部的 `silu(W1) * W3` gate。最新稳定 8p 主路径中，FFN gate 约为 `169ms/block`，30 层约 `5.08s`，已经比继续隐藏 attention weight staging copy 更值得优化。
+
+新增运行时选项：
+
+```text
+--ffn-gate-impl scalar_selected|fast_rational|sve_fast_rational|sve_fexpa
+FUXI_NOVA_FFN_GATE_IMPL=scalar_selected|fast_rational|sve_fast_rational|sve_fexpa
+```
+
+实现口径：
+
+- `scalar_selected` 保持原有行为：使用编译期 `FUXI_NOVA_ENABLE_FAST_SILU` 选择 reference exp 或 fast poly5。
+- `fast_rational` 复现 FuxiCpp 的 fast SiLU 语义，不是裸 `0.5 + x/(4+|x|)`，而是带截断：
+
+```text
+x >= 4  -> silu(x) = x
+x <= -4 -> silu(x) = 0
+else    -> silu(x) = x * (0.5 + x / (4 + |x|))
+```
+
+- `sve_fast_rational` 对上述 rational 公式做 SVE 向量化，直接处理 bf16 gate buffer。
+- `sve_fexpa` 使用稳定分支的 SiLU：
+
+```text
+x >= 0: x / (1 + exp(-x))
+x <  0: x * exp(x) / (1 + exp(x))
+```
+
+其中 `exp()` 使用前面 Phase 5C 验证过的 Arm FEXPA + 二阶残差近似。
+
+约束：
+
+- SVE gate 实现要求 `FUXI_NOVA_ENABLE_SVE=ON`；`run_one_step.sh` 和 `run_one_step_mpi.sh` 会在 `FUXI_NOVA_FFN_GATE_IMPL` 包含 `sve` 时自动打开 SVE build。
+- 当前 SVE gate 只作用于默认的 tiled FFN 非 gate-pack 路径。`ffn_gate_pack=1` 与 `sve_fast_rational/sve_fexpa` 暂不组合，因为 gate-pack 路径直接写 W2 A-pack scratch，访存布局不同；此前 gate-pack 本身也没有稳定收益。
+
+建议验证：
+
+```bash
+FUXI_NOVA_LOG_DIR=../logs_nova/phase6-a \
+FUXI_NOVA_LOG_NAME=ffn-gate-rational-8p.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_fexpa_exp2 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_FFN_WEIGHT_STAGE=1 \
+FUXI_NOVA_ATTENTION_WEIGHT_STAGE=1 \
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=1 \
+FUXI_NOVA_PATCH_GEMM_K_TILE=1536 \
+FUXI_NOVA_FFN_GATE_IMPL=sve_fast_rational \
+./scripts/run_one_step_mpi.sh
+```
+
+然后把 `FUXI_NOVA_FFN_GATE_IMPL` 换成 `sve_fexpa` 做对照。重点看：
+
+- `ffn_gate_avg_ms`：直接衡量 gate 算子收益。
+- `ffn_avg_ms`：确认 gate 收益是否传导到 FFN。
+- `wall_ms/rank_max`：最终 MPI 同步收益。
+- 1p correctness：确认 rational 近似是否会带来不可接受的最终 DIDA 误差。
+
+### Phase 5C-C 复测：Attention weight staging 的 rank3 outlier 不可复现，可按机器瞬态不稳定处理
+
+复测日志：
+
+```text
+logs_nova/phase5-c/fexpa-8p-attn-stage-new.log
+docs/figures/phase5c_attention_stage_rerun.svg
+```
+
+新日志中 `attention_weight_stage=1` 没有复现上一轮 `rank=3 / NUMA=11 / HBM=27` 的严重退化。`rank=3` 本轮 wall 为 `30.889s`，与其他 rank 处于同一量级；上一轮 outlier 的 `52.571s` 可以视为机器状态或调度状态导致的瞬态异常，不纳入优化策略判断。
+
+复测关键数据：
+
+- `wall`：平均 `30.877s`，最小 `29.173s`，最大 `31.967s`，spread `2.794s`。
+- `attention_avg_ms`：平均 `379.87ms/block`，spread `8.25ms/block`。
+- `attention_projection_avg_ms`：平均 `84.75ms/block`，spread `3.17ms/block`。
+- `attention_wo_projection_avg_ms`：平均 `30.00ms/block`，spread `0.60ms/block`。
+- `attention_core_wall_avg_ms`：平均 `243.99ms/block`，spread `6.72ms/block`。
+
+与无 attention staging 的 `fexpa-8p.log` 相比，复测的正常结论仍成立：
+
+- `attention_avg_ms` 从 `439.67ms/block` 降到 `379.87ms/block`，约 `1.16x`。
+- `QKV projection` 从 `124.96ms/block` 降到 `84.75ms/block`，约 `1.47x`。
+- `Wo projection` 从 `49.69ms/block` 降到 `30.00ms/block`，约 `1.66x`。
+- `attention_core_wall_avg_ms` 基本不变，说明收益主要来自权重读取/投影 GEMM，而不是 FlashAttention core。
+
+阶段结论更新：
+
+- `attention_weight_stage=1` 应继续作为有效优化保留。
+- 之前 `rank3/NUMA11/HBM27` 的异常 run 不作为是否采用 attention staging 的依据。
+- 后续论文/实验记录中应使用多次运行的稳定结果、rank 平均/中位数和 rank max 的组合口径，单次极端 outlier 只作为机器稳定性说明，不作为算法优化结论。
+
 ## 2026-05-22
+
+### Phase 5C-C 结果：Attention weight staging 有正常收益，但本轮 8p 出现 NUMA11/HBM27 outlier
+
+本轮对比了 FEXPA 生产路径下的 8p 日志：
+
+```text
+logs_nova/phase5-c/fexpa-8p.log
+logs_nova/phase5-c/fexpa-8p-attn-stage.log
+docs/figures/phase5c_attention_stage_outlier.svg
+```
+
+关键观察：
+
+- `attention_weight_stage=1` 对正常 rank 是有效的：排除异常 `rank=3` 后，`attention_avg_ms` 从约 `439.3ms/block` 降到约 `381.4ms/block`，其中 `QKV projection` 从约 `125.1ms/block` 降到约 `84.7ms/block`，`Wo projection` 从约 `49.1ms/block` 降到约 `30.4ms/block`。
+- 本轮异常进程是 `rank=3`，映射到 `NUMA=11 / HBM=27 / CPU=418-453`。该 rank 的 wall time 从 `32.245s` 退化到 `52.571s`，`block_chain_ms` 从 `30.566s` 退化到 `50.151s`。
+- 退化不能用 attention staging 拷贝本身解释：`rank=3` 的 `attention_weight_stage_ms` 只有 `58.9ms`，远小于 wall 增量 `~20.3s`。
+- `rank=3` 是整条计算路径一起变慢：`patch_embed total` 从 `1045.8ms` 到 `1393.5ms`，`attention_core_wall_avg` 从 `244.1ms/block` 到 `470.5ms/block`，`ffn_avg` 从 `514.8ms/block` 到 `847.6ms/block`，`ffn_gate_avg` 从 `169.2ms/block` 到 `323.9ms/block`。
+- `softmax_thread_avg_ms` 本身变化很小：`195.0ms/block -> 201.4ms/block`，但 `softmax_thread_max_avg_ms` 从 `208.2ms/block` 放大到 `394.8ms/block`，说明更像 worker/rank 内部 straggler 或该 NUMA/HBM 状态异常，而不是 softmax 算法整体退化。
+- attention staging 只把 workspace logical size 从 `9020.220 MiB` 增加到 `9038.220 MiB`，HBM physical capacity 仍为 `3392.000 MiB`，因此目前没有证据表明这是 HBM 容量溢出导致的退化。
+
+阶段结论：
+
+- `attention_weight_stage=1` 可以继续保留为 ablation：它确实减少了 Attention QKV/Wo 权重读取成本。
+- 当前不应直接把本轮 8p 的 rank max 当成 attention staging 的真实收益或真实损失；本轮数据混入了 `NUMA11/HBM27` outlier。
+- 下一步诊断建议是对同一配置做 rank/NUMA 归因：重复运行；使用 rank-to-NUMA offset；或者排除/替换 `NUMA11`，确认退化是跟随 `rank=3`、`NUMA11` 还是 `HBM27`。
+
+### Phase 5C-B：FEXPA 接入生产 FlashAttention softmax
+
+根据 `attention_softmax_fexpa.log` 的 microbench 结果，本轮将 `sve_fexpa_exp2` 接入 `fuxi_nova_one_step` 生产路径，作为新的 Attention softmax ablation 选项。默认仍保持 `prod_double`，避免无显式参数时改变基线。
+
+修改范围：
+
+```text
+include/fuxi_nova/model_sme.h
+src/model/sme_model.cpp
+src/app/fuxi_nova_one_step.cpp
+scripts/run_one_step.sh
+scripts/run_one_step_mpi.sh
+```
+
+新增生产运行开关：
+
+```text
+--attention-softmax-impl prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2
+```
+
+实现口径：
+
+- `AttentionSoftmaxImpl` 新增 `SveFexpaExp2`，从 app runtime 继续传递到 `AttentionCoreSmeArgs`。
+- `sve_fexpa_exp2` 仍只允许在 `--flash-attention 1` 下使用；非 FlashAttention 路径没有实现对应 materialized softmax。
+- 行内 probability 的 `exp(score-new_max)` 使用 Arm FEXPA + 二阶残差公式。
+- online softmax 的标量 `alpha=exp(old_max-new_max)` 继续使用 scalar `poly_exp5`，因为它每行每 tile 只调用一次，不是主热点；为了单个标量进入 SVE/FEXPA 反而可能引入额外开销。
+- `P_packed` 写入、`P` 清零、`O accumulator` 缩放和 PV GEMM 路径保持不变，便于只观察 exp 实现替换带来的生产收益。
+- `run_one_step.sh` 和 `run_one_step_mpi.sh` 已经通过 `*sve*` 自动启用 `FUXI_NOVA_ENABLE_SVE=ON`，因此新选项不需要额外脚本逻辑。
+
+建议目标机验证：
+
+```bash
+FUXI_NOVA_LOG_NAME=phase5c-fexpa-1p.log \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_fexpa_exp2 \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_FFN_WEIGHT_STAGE=1 \
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=1 \
+FUXI_NOVA_PATCH_GEMM_K_TILE=1536 \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_one_step.sh
+```
+
+8p 验证：
+
+```bash
+FUXI_NOVA_LOG_NAME=phase5c-fexpa-8p.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_fexpa_exp2 \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_FFN_WEIGHT_STAGE=1 \
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=1 \
+FUXI_NOVA_PATCH_GEMM_K_TILE=1536 \
+FUXI_NOVA_CHECK=0 \
+FUXI_NOVA_BLOCK_SUMMARY=1 \
+./scripts/run_one_step_mpi.sh
+```
+
+预期：
+
+- microbench 中 FEXPA 比 `sve_poly_exp5` 的 `full` 模式快约 `1.10x`，生产中应主要反映到 `attention_core_detail` 的 `softmax_thread_avg_ms`。
+- 因为生产 Attention 还包含 QK、PV、pack、清零和写 P，端到端收益预计不会大，合理预期是 8p step 再减少 `0.5s-1s` 量级。
+- 如果生产收益低于预期，下一步不应继续堆更复杂的 exp，而应转向 `P_packed` 写入/PV 融合、FFN W2/权重 staging、Patch/Const Embed 的 im2col-to-pack 融合。
+
+### Phase 5C-A 结果：FEXPA 比 SVE poly5 更快，正确性接近 SVE poly7
+
+用户已拉取：
+
+```text
+logs_nova/phase5-a/attention_softmax_fexpa.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase5c_fexpa_softmax.svg
+docs/figures/phase5a_attention_softmax.svg
+```
+
+运行配置：
+
+```text
+threads=36 repeat=5 warmup=1 slices=3072
+cpu_bind=304-339
+cases=nomask,odd_mix,masked
+impls=prod_double,float_expf,sve_poly_exp5,sve_poly_exp7,sve_fexpa_exp2
+modes=full,math_only
+sve=1 svcntw=16
+```
+
+正确性结论：
+
+| case | impl | nonfinite | max_abs | rmse | max_rel | row_sum_max_abs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `nomask` | `sve_fexpa_exp2` | `0` | `1.117587e-08` | `4.970914e-10` | `9.314424e-07` | `3.119411e-07` |
+| `masked` | `sve_fexpa_exp2` | `0` | `2.235174e-08` | `7.841018e-10` | `9.459901e-07` | `3.131292e-07` |
+
+对比判断：
+
+- FEXPA 没有出现非有限值，归一化后每行概率和误差仍为 `~3e-7`，是健康结果。
+- FEXPA 的概率分布误差明显小于 `sve_poly_exp5`：`nomask rmse 4.97e-10 vs 2.82e-09`，`masked rmse 7.84e-10 vs 5.38e-09`。
+- FEXPA 的误差接近 `sve_poly_exp7`：`nomask rmse 4.97e-10 vs 4.66e-10`，`masked rmse 7.84e-10 vs 7.17e-10`。这说明 Arm FEXPA 的二阶残差近似在当前 softmax 输入范围内足够稳定。
+
+性能结论，`thread_avg_ms`：
+
+| case | mode | double | SVE poly5 | SVE poly7 | FEXPA | FEXPA vs poly5 | FEXPA vs double |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nomask` | `full` | `474.376ms` | `161.517ms` | `169.098ms` | `147.033ms` | `1.10x` | `3.23x` |
+| `odd_mix` | `full` | `445.945ms` | `151.954ms` | `159.063ms` | `138.340ms` | `1.10x` | `3.22x` |
+| `masked` | `full` | `243.238ms` | `85.080ms` | `88.839ms` | `77.036ms` | `1.10x` | `3.16x` |
+| `nomask` | `math_only` | `412.180ms` | `123.446ms` | `131.174ms` | `109.719ms` | `1.13x` | `3.76x` |
+| `odd_mix` | `math_only` | `387.173ms` | `116.097ms` | `123.446ms` | `103.161ms` | `1.13x` | `3.75x` |
+| `masked` | `math_only` | `210.214ms` | `64.714ms` | `68.967ms` | `57.622ms` | `1.12x` | `3.65x` |
+
+判断：
+
+- FEXPA 相对 SVE poly5 的收益稳定在 `1.10x` 左右；在 `math_only` 中提升到 `1.12x-1.13x`，说明它确实降低了 exp/reduction 主数学路径成本。
+- `full` 的提升比 `math_only` 小是正常的，因为 `full` 还包含 `P_packed` 写入、`P` 清零和 `O accumulator` 缩放，FEXPA 不能优化这些内存/非 exp 成本。
+- 从生产路径预期看，FEXPA 替换当前 `sve_poly_exp5` 后，不应期待再次带来 Phase5B 那种 `~9s` 级收益；更现实的目标是把当前 8p softmax 分项再压缩约 `10%`，端到端可能是 `0.5s-1s` 级收益。
+- 由于 FEXPA 的正确性接近 poly7、性能优于 poly5，下一步可以作为生产 softmax 的新 ablation 选项接入，例如 `--attention-softmax-impl sve_fexpa_exp2`。
+
+### Phase 5C-A：新增 Arm FEXPA softmax microbench
+
+本轮在 `attention_softmax_bench` 中新增 `sve_fexpa_exp2` 指数实现，用于单独评估 Arm FEXPA 对 FlashAttention online softmax 的收益，暂不进入生产路径。
+
+实现口径：
+
+```text
+z = x / ln2 + 196735
+k = z - 196735
+r = x - k * ln2
+scale = svexpa(reinterpret_u32(z))
+exp(x) ~= scale * (1 + r * (c0 + c1*r))
+```
+
+关键说明：
+
+- `svexpa()` 可以理解为硬件完成的 `2^(j/64)` lookup/指数构造，不是普通内存查表。
+- 由于 `k` 被量化到 `1/64`，残差 `r` 的范围约为 `[-ln2/128, ln2/128]`，所以只用二阶多项式即可把残差误差压到很小。
+- bench 中行内 probability 的 `exp(score-new_max)` 使用 FEXPA；online softmax 的标量 `alpha=exp(old_max-new_max)` 继续使用 scalar `poly_exp5`，避免为了单个标量调用 SVE 指令引入额外成本。
+- `scripts/run_phase5a_attention_softmax_bench.sh` 已支持通过 `FUXI_NOVA_PHASE5A_IMPLS=...sve_fexpa_exp2` 自动启用 SVE 编译。
+- `docs/phase5a_attention_softmax_bench.md` 和 `scripts/plot_perf_charts.py` 已加入 FEXPA 的运行说明和图表标签。
+
+推荐目标机运行：
+
+```bash
+FUXI_NOVA_PHASE5A_LOG_NAME=attention_softmax_fexpa.log \
+FUXI_NOVA_PHASE5A_MODES=full,math_only \
+FUXI_NOVA_PHASE5A_IMPLS=prod_double,float_expf,sve_poly_exp5,sve_poly_exp7,sve_fexpa_exp2 \
+FUXI_NOVA_REPEAT=5 \
+FUXI_NOVA_WARMUP=1 \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_phase5a_attention_softmax_bench.sh
+```
+
+### Phase 5B fixed 结果：HBM/FFN staging 恢复后，8p 全流程降到 32.58s
+
+用户已拉取修正后的 8p 组合日志：
+
+```text
+logs_nova/phase5-b/v1-8p-fixed.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase5b_production.svg
+```
+
+关键配置已经对齐前面有效优化：
+
+```text
+SVE=ON MPI=ON FLASH_ATTENTION=ON
+mpi_size=8 threads=36
+ffn_weight_stage=1
+hbm_workspace=1
+patch_gemm_kblocked=1
+patch_gemm_k_tile=1536
+attention_softmax_impl=sve_poly_exp5
+```
+
+8p fixed 结果汇总：
+
+| item | value |
+| --- | ---: |
+| `wall_ms` rank avg | `32.585s` |
+| `block_chain_ms` rank avg | `30.889s` |
+| `attention_avg_ms` rank avg | `457.792ms/block` |
+| `attention_core_wall_avg_ms` rank avg | `260.045ms/block` |
+| `softmax_thread_avg_ms` rank avg | `206.877ms/block` |
+| `ffn_avg_ms` rank avg | `508.881ms/block` |
+| `ffn_w1_avg_ms` rank avg | `97.894ms/block` |
+| `ffn_w3_avg_ms` rank avg | `96.690ms/block` |
+| `ffn_gate_avg_ms` rank avg | `170.064ms/block` |
+| `ffn_w2_avg_ms` rank avg | `160.525ms/block` |
+
+对比前一版错误配置：
+
+| log | key config | wall | attention avg | FFN avg | W1 | W3 | gate | W2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase5-b/v1-8p.log` | `hbm_workspace=0`, `ffn_weight_stage=0` | `64.091s` | `533.026ms` | `1323.820ms` | `268.524ms` | `271.581ms` | `186.684ms` | `625.509ms` |
+| `phase5-b/v1-8p-fixed.log` | `hbm_workspace=1`, `ffn_weight_stage=1` | `32.585s` | `457.792ms` | `508.881ms` | `97.894ms` | `96.690ms` | `170.064ms` | `160.525ms` |
+
+判断：
+
+- 上一版 8p FFN 退化的归因被确认：问题来自没有启用 HBM/FFN weight staging，而不是 SVE softmax。
+- fixed 后 FFN 回到 `~509ms/block`，与 Phase4C `~513ms/block` 基本一致。
+- fixed 版本比错误配置快约 `1.97x`：`64.091s -> 32.585s`。
+- fixed 版本也明显优于 Phase4C `ktile1536-8p.log`：`41.661s -> 32.585s`，约 `1.28x`。主要收益来自 Attention：Phase4C 的 `attention_avg_ms=757.295ms`，fixed 后降到 `457.792ms`。
+- Attention core 中 softmax 从 Phase4C 的约 `504.984ms` 降到 fixed 的 `206.877ms`，约 `2.44x`。这低于 microbench 中 `~2.8x` 的理想值，但考虑生产路径仍有 `tile_max`、`P_packed` 写入、PV/finalize 等非 exp 部分，结果合理。
+- 当前 8p 下 block 内两大主瓶颈已经接近平衡：Attention `~458ms/block`，FFN `~509ms/block`。继续只优化单边会有收益递减，后续应优先挑选“对论文解释清楚且对全流程有 1~2s 级别潜在收益”的点。
+
+下一步建议：
+
+- Phase5C 可以实现 Arm FEXPA fast exp 版本，作为 `sve_fexpa_exp2` 或类似名字加入 `attention_softmax_bench` 和生产 softmax ablation。
+- FEXPA 的收益上限不是把全流程再快 `2x`，而是进一步压缩当前 `~206.9ms/block` 的 softmax 分项。若 FEXPA 相对 `sve_poly_exp5` 再快 `1.2~1.5x`，全流程预计能再省约 `1~2s`。
+- 如果 FEXPA 收益低于预期，下一步应看 `P_packed` 写入/PV 融合，或者 FFN GEMM 的 W2 路径，而不是继续堆更复杂的 exp 多项式。
+
+### Phase 5B 结果分析：1p softmax 收益明确，8p FFN 退化来自未启用 HBM/FFN weight staging
+
+用户已拉取：
+
+```text
+logs_nova/phase5-b/v1-baseline.log
+logs_nova/phase5-b/v1-1p.log
+logs_nova/phase5-b/v1-8p.log
+```
+
+1p 对比：
+
+| log | softmax impl | wall | block_chain | block attention avg | block FFN avg | correctness |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `v1-baseline.log` | `prod_double` | `45.176s` | `43.142s` | `750.626ms` | `627.963ms` | `nonfinite=0`, `rmse/ref_std=0.008786693%` |
+| `v1-1p.log` | `sve_poly_exp5` | `35.810s` | `33.790s` | `430.422ms` | `636.445ms` | `nonfinite=0`, `rmse/ref_std=0.008848485%` |
+
+判断：
+
+- 1p 路径符合预期：SVE polynomial softmax 将 Attention 平均耗时从约 `750.6ms/block` 降到 `430.4ms/block`，整步从 `45.18s` 降到 `35.81s`。
+- FFN 在 1p 中基本没有变化：`627.963ms` vs `636.445ms`。这说明 `FUXI_NOVA_ENABLE_SVE=ON` 本身没有把 FFN 代码路径明显拖慢。
+- 输出正确性仍健康：没有非有限值，`rmse/ref_std` 仍为 `0.009%` 量级，和 `prod_double` 基线非常接近。
+
+8p 结果：
+
+```text
+logs_nova/phase5-b/v1-8p.log
+```
+
+关键配置：
+
+```text
+SVE=ON MPI=ON FLASH_ATTENTION=ON
+mpi_size=8 threads=36
+ffn_tiled=1 ffn_tile_rows=512
+ffn_weight_stage=0
+ffn_weight_prefetch=0
+ffn_weight_prefetch_async=0
+attention_weight_stage=0
+hbm_workspace=0
+flash_attention=1 flash_kv_cache=1
+attention_softmax_impl=sve_poly_exp5
+patch_gemm_kblocked=0
+patch_gemm_k_tile=1536
+```
+
+8p Phase5B 汇总：
+
+| item | value |
+| --- | ---: |
+| `wall_ms` rank avg | `64.091s` |
+| `block_chain_ms` rank avg | `57.910s` |
+| `attention_avg_ms` rank avg | `533.026ms` |
+| `attention_core_wall_avg_ms` rank avg | `261.304ms` |
+| `online_softmax_thread_avg_ms` rank avg | `206.170ms` |
+| `ffn_avg_ms` rank avg | `1323.820ms` |
+| `ffn_w1_avg_ms` rank avg | `268.524ms` |
+| `ffn_w3_avg_ms` rank avg | `271.581ms` |
+| `ffn_gate_avg_ms` rank avg | `186.684ms` |
+| `ffn_w2_avg_ms` rank avg | `625.509ms` |
+
+和之前最佳 8p 对比：
+
+| log | key config | wall | attention avg | FFN avg | W1 | W3 | gate | W2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase4-c/ktile1536-8p.log` | `hbm_workspace=1`, `ffn_weight_stage=1`, `patch_gemm_kblocked=1` | `41.661s` | `757.295ms` | `512.700ms` | `100.286ms` | `99.458ms` | `173.063ms` | `158.342ms` |
+| `phase5-b/v1-8p.log` | `hbm_workspace=0`, `ffn_weight_stage=0`, `sve_poly_exp5` | `64.091s` | `533.026ms` | `1323.820ms` | `268.524ms` | `271.581ms` | `186.684ms` | `625.509ms` |
+
+结论：
+
+- Phase5B 8p 的 FFN 退化主要不是 softmax 代码导致的，而是运行配置退回了 DDR 权重读取路径：`hbm_workspace=0` 且 `ffn_weight_stage=0`。
+- 退化集中在 FFN 的三个 GEMM 分项，尤其是 W2：`158.342ms -> 625.509ms`，约 `3.95x`。`gate` 只从 `173.063ms` 到 `186.684ms`，变化很小。这说明瓶颈是 FFN GEMM 权重/内存路径，而不是 SiLU/gate 元素计算。
+- 之前 Phase3/Phase4 已经证明 FFN weight staging 有决定性作用：无 staging 的 `phase3-e/baseline-tile512-8p.log` 中 FFN 平均约 `989.029ms`，启用 staging 的 `phase3-e/ffnstage-tile512-8p.log` 降到 `502.609ms`。
+- Phase5B 的 FFN 比早期无 staging baseline 还慢，合理解释是 SVE softmax 把 Attention 缩短后，各 rank 更同步地进入 FFN，大量 FFN 权重读取更集中地打到同 die DDR 带宽；没有 HBM staging 时，FFN GEMM 更容易暴露权重读取带宽瓶颈。
+
+下一轮建议直接复跑 8p 的组合配置，把 SVE softmax 和之前有效的 HBM/FFN staging 同时打开：
+
+```bash
+FUXI_NOVA_LOG_NAME=phase5b-sve-poly5-8p-hbm-ffnstage.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_poly_exp5 \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_HBM_WORKSPACE=1 \
+FUXI_NOVA_FFN_WEIGHT_STAGE=1 \
+FUXI_NOVA_PATCH_GEMM_KBLOCKED=1 \
+FUXI_NOVA_PATCH_GEMM_K_TILE=1536 \
+FUXI_NOVA_CHECK=0 \
+FUXI_NOVA_BLOCK_SUMMARY=1 \
+FUXI_NOVA_PATCH_EMBED_DETAIL=1 \
+./scripts/run_one_step_mpi.sh
+```
+
+预期：
+
+- 如果判断正确，FFN 应回到 `~500ms/block` 量级，Attention 应保持 Phase5B 的 `~530ms/block` 或更好。
+- 8p 全流程应该接近或优于 Phase4C 的 `41.7s`，因为 Phase4C Attention 仍是 `~757ms/block`，而 Phase5B SVE softmax 已经把 Attention 降到 `~533ms/block`。
+- 若 FFN 仍退化，再优先检查 `ffn_weight_stage=1` 是否确实出现在 app 配置行和 `ffn_timing_summary` 中，而不是继续优化 FFN kernel。
+
+### Phase 5B：SVE polynomial softmax 接入生产 FlashAttention 路径
+
+根据 Phase5A-C 的 microbench 结果，将 `sve_poly_exp5/sve_poly_exp7` 接入 `fuxi_nova_one_step` 生产路径。默认路径仍保持 `prod_double`，避免在没有显式 ablation 时改变基线正确性。
+
+修改范围：
+
+```text
+CMakeLists.txt
+include/fuxi_nova/model_sme.h
+src/model/sme_model.cpp
+src/app/fuxi_nova_one_step.cpp
+scripts/compile.sh
+scripts/run_one_step.sh
+scripts/run_one_step_mpi.sh
+```
+
+新增生产运行开关：
+
+```text
+--attention-softmax-impl prod_double|sve_poly_exp5|sve_poly_exp7
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=prod_double|sve_poly_exp5|sve_poly_exp7
+```
+
+实现决策：
+
+- `AttentionSoftmaxImpl` 从 `DecoderOneStepSmeRuntime` 逐层传递到 `AttentionCoreSmeArgs`，因此 `run_decoder_one_step_dida_direct()` 的完整生产路径可以选择 softmax 实现。
+- `prod_double` 保留原逻辑：online softmax 中 `tile_max/new_sum/alpha` 使用 double `std::exp`，作为最高保守性基线。
+- `sve_poly_exp5/sve_poly_exp7` 只在 FlashAttention 路径启用；如果没有 `--flash-attention 1`，程序会直接报错，避免 materialized attention 路径出现语义不一致。
+- SVE 实现复用 Phase5A 的 range reduction + Horner polynomial + bit-scale `2^n` 方案，对每个 Flash tile 的 probability exp 做 `svfloat32_t` 向量化。
+- `alpha = exp(old_max-new_max)` 仍是每行每 tile 一次的标量 polynomial；主要热点是每个 probability 元素的 exp，因此先不复杂化这部分。
+- `tile_max` 和 `P_packed` 写入仍保持标量逻辑。这是有意保守接入，便于先验证 full-flow 正确性与收益；如果收益不足，再继续优化 max pass 和 P 写入/PV 融合。
+- `scripts/run_one_step.sh` 和 `scripts/run_one_step_mpi.sh` 在检测到 `FUXI_NOVA_ATTENTION_SOFTMAX_IMPL` 包含 `sve` 时，会自动用 `FUXI_NOVA_ENABLE_SVE=ON` 重新编译。
+- `scripts/compile.sh` 增加 `FUXI_NOVA_SVE_MARCH` 预检查；目标机环境不匹配时，会在 CMake 前直接报告当前编译器不支持 SVE march。
+- `fuxi_nova_one_step` 会打印 `SVE=ON/OFF` 和 `attention_softmax_impl=...`，便于从日志确认实际运行路径。
+
+需要目标机验证：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+
+FUXI_NOVA_LOG_NAME=phase5b-prod-double-1p.log \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=prod_double \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_CHECK=1 \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_one_step.sh
+
+FUXI_NOVA_LOG_NAME=phase5b-sve-poly5-1p.log \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_poly_exp5 \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_CHECK=1 \
+FUXI_NOVA_CPU_BIND=304-339 \
+./scripts/run_one_step.sh
+```
+
+8p 路径建议先不做最终 correctness，对比性能和分段计时：
+
+```bash
+FUXI_NOVA_LOG_NAME=phase5b-sve-poly5-8p.log \
+FUXI_NOVA_NUMA_LIST=8-15 \
+FUXI_NOVA_FLASH_ATTENTION=1 \
+FUXI_NOVA_FLASH_KV_CACHE=1 \
+FUXI_NOVA_ATTENTION_SOFTMAX_IMPL=sve_poly_exp5 \
+FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING=1 \
+FUXI_NOVA_CHECK=0 \
+FUXI_NOVA_BLOCK_SUMMARY=1 \
+./scripts/run_one_step_mpi.sh
+```
+
+预期判断口径：
+
+- 如果接入符合 Phase5A 预期，`attention_core` 中的 online softmax 分项应明显下降。
+- Phase4A 生产 detail 中 softmax 约为 `500ms/block` 量级；microbench 中 `sve_poly_exp5` 相对 `prod_double` 有约 `2.8x` 优势，因此生产中 softmax 有机会降到 `170~200ms/block` 附近。
+- 真实 full-flow 收益会小于 softmax 分项收益，因为 QK/PV SME GEMM、FFN、Patch Embed 和 deconv 仍占主要时间。
+- 即使 1p 最终 DIDA dump 正确，也应记录 `max_abs/max_rel/rmse` 是否相对 `prod_double` 有放大；若 `sve_poly_exp5` 放大明显，再测试 `sve_poly_exp7`。
+
+本地验证：
+
+```text
+bash -n scripts/run_one_step.sh
+bash -n scripts/run_one_step_mpi.sh
+git diff --check
+cmake/build non-SME fuxi_nova_one_step passed on local AppleClang
+cmake/build non-SVE attention_softmax_bench passed on local AppleClang
+```
+
+### Phase 5A-C 结果分析：SVE polynomial exp 正确性健康且显著加速
+
+用户已拉取 SVE polynomial exp 日志：
+
+```text
+logs_nova/phase5-a/attention_softmax_sve_poly.log
+```
+
+补充图表已更新：
+
+```text
+docs/figures/phase5a_attention_softmax.svg
+```
+
+运行确认：
+
+```text
+sve=1
+svcntw=16
+threads=36
+slices=3072
+modes=full,math_only
+```
+
+`full` 模式 `thread_avg_ms`：
+
+| case | prod_double | float_expf | poly_exp5 | poly_exp7 | sve_poly_exp5 | sve_poly_exp7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nomask` | 473.603ms | 449.141ms | 457.990ms | 521.540ms | 164.090ms | 171.858ms |
+| `odd_mix` | 444.855ms | 421.913ms | 430.217ms | 489.591ms | 154.364ms | 161.678ms |
+| `masked` | 242.317ms | 229.554ms | 233.922ms | 265.574ms | 85.915ms | 89.946ms |
+
+相对 `float_expf/full` 和 `prod_double/full`：
+
+| case | sve_poly_exp5 vs float | sve_poly_exp7 vs float | sve_poly_exp5 vs double |
+| --- | ---: | ---: | ---: |
+| `nomask` | 2.74x | 2.61x | 2.89x |
+| `odd_mix` | 2.73x | 2.61x | 2.88x |
+| `masked` | 2.67x | 2.55x | 2.82x |
+
+`math_only` 进一步确认 SVE exp 主体有效：
+
+| case | poly_exp5 math_only | sve_poly_exp5 math_only | speedup |
+| --- | ---: | ---: | ---: |
+| `nomask` | 400.502ms | 126.143ms | 3.18x |
+| `odd_mix` | 376.152ms | 118.695ms | 3.17x |
+| `masked` | 203.999ms | 65.805ms | 3.10x |
+
+正确性：
+
+| impl | case | nonfinite | max_abs | rmse | max_rel | row_sum_max_abs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `sve_poly_exp5` | `nomask` | 0 | `1.043e-07` | `2.823e-09` | `3.094e-06` | `3.328e-07` |
+| `sve_poly_exp5` | `masked` | 0 | `1.602e-07` | `5.379e-09` | `3.100e-06` | `2.666e-07` |
+| `sve_poly_exp7` | `nomask` | 0 | `1.118e-08` | `4.660e-10` | `8.936e-07` | `3.128e-07` |
+| `sve_poly_exp7` | `masked` | 0 | `2.235e-08` | `7.175e-10` | `8.677e-07` | `3.144e-07` |
+
+结论：
+
+- 没有发现 softmax probability 层面的正确性问题：`nonfinite=0`，`sve_poly_exp5` 最大绝对误差为 `1e-7` 量级，`sve_poly_exp7` 为 `1e-8` 量级。
+- `sve_poly_exp5` 是当前最值得生产化的候选。生产相关的 `odd_mix/full` 中，它比 `float_expf` 快 `2.73x`，比 `prod_double` 快 `2.88x`。
+- `sve_poly_exp7` 精度更好但略慢；如果后续 full-flow 对 `sve_poly_exp5` 的误差敏感，可以把 `sve_poly_exp7` 作为保守备选。
+- 与之前 `fast_exp_bits` 相比，`sve_poly_exp5` 同时更快且误差小得多：`odd_mix/full` 约 `154ms` vs `fast_exp_bits` 约 `222ms`，误差约 `1e-7` vs `1e-3`。
+- 当前验证仍只是 synthetic score 的 softmax probability check。接入生产后必须继续用 Stage10-C dump 做最终输出对拍。
+
+下一步：
+
+- Phase5B 应优先把 `sve_poly_exp5` 接入生产 FlashAttention online softmax，并保留编译/运行开关。
+- 接入后先跑 1p NUMA8，再跑 8p NUMA8-15，重点看 `attention_core/softmax` 是否按 microbench 下降。
+- 若收益不足，再拆解 `tile_max`、bf16 score 转换和 `P_packed` scatter；若收益符合预期，再考虑 P 写入/PV 融合。
+
+### Phase 5A-C：追加 SVE polynomial exp softmax bench
+
+根据标量 `poly_exp5/poly_exp7` 结果，继续实现 SVE 版本，用于判断 polynomial exp 的真正上限是否来自向量化，而不是标量多项式本身。
+
+修改范围：
+
+```text
+CMakeLists.txt
+bench/attention_softmax_bench.cpp
+scripts/run_phase5a_attention_softmax_bench.sh
+scripts/plot_perf_charts.py
+docs/phase5a_attention_softmax_bench.md
+```
+
+新增 impl：
+
+```text
+sve_poly_exp5
+sve_poly_exp7
+```
+
+实现决策：
+
+- `attention_softmax_bench` 现在支持 `FUXI_NOVA_ENABLE_SVE=ON`，portable bench 目标会在开启时使用 `FUXI_NOVA_SVE_MARCH` 编译。
+- `sve_poly_exp5/7` 使用 `svfloat32_t` 对 `score-new_max` 做向量 range reduction、Horner polynomial、`2^n` bit-scale 和 `svaddv_f32` 求和。
+- 当前 SVE 版本仍保留标量 `tile_max` 和标量 `P_packed` scatter 写入。这是有意的：先隔离“向量 exp 主体是否有效”，避免同时改 packed P layout 导致问题难以归因。
+- `alpha = exp(old_max-new_max)` 仍用标量 polynomial，因为它每行每 tile 只计算一次，数量远小于 probability exp。
+- check 路径对 `sve_poly_exp5/7` 使用同一套 SVE exp 计算 probability，并与 `prod_double` 对比。
+
+目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_PHASE5A_LOG_NAME=attention_softmax_sve_poly.log \
+FUXI_NOVA_PHASE5A_MODES=full,math_only \
+FUXI_NOVA_PHASE5A_IMPLS=prod_double,float_expf,poly_exp5,poly_exp7,sve_poly_exp5,sve_poly_exp7 \
+./scripts/run_phase5a_attention_softmax_bench.sh
+```
+
+分析口径：
+
+- 如果 `math_only` 下 SVE polynomial 明显快于标量 polynomial，说明 SVE exp 主体有效。
+- 如果 `math_only` 快但 `full` 不快，说明剩余瓶颈主要是 `P_packed` 写入、bf16 score 转换或 max pass，而不是 exp 多项式本身。
+- 如果 `sve_poly_exp5` 能在精度接近标量 `poly_exp5` 的同时快于 `float_expf`，才考虑生产化；否则短期 Phase5B 仍优先 `float_expf`。
+
+### Phase 5A-B 结果分析：标量 polynomial exp 精度健康但性能不如 float_expf
+
+用户已拉取 polynomial exp 日志：
+
+```text
+logs_nova/phase5-a/attention_softmax_poly.log
+```
+
+补充图表：
+
+```text
+docs/figures/phase5a_attention_softmax.svg
+```
+
+需要明确：当前 `poly_exp5/poly_exp7` 没有做 SIMD/SVE。它们是标量实现，每个 softmax 元素逐个执行 range reduction、多项式和 bit-scale。这个实验只验证“用手写标量 polynomial 替代 libm exp 是否有价值”，不是验证“向量化 polynomial exp”的上限。
+
+`full` 模式结果：
+
+| case | prod_double | float_expf | poly_exp5 | poly_exp7 | fast_exp_bits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `nomask` | 471.930ms | 450.851ms | 455.817ms | 520.485ms | 236.419ms |
+| `odd_mix` | 443.586ms | 423.445ms | 428.217ms | 488.635ms | 222.168ms |
+| `masked` | 243.345ms | 230.156ms | 232.826ms | 265.302ms | 121.380ms |
+
+相对 `prod_double`：
+
+| case | float_expf | poly_exp5 | poly_exp7 | fast_exp_bits |
+| --- | ---: | ---: | ---: | ---: |
+| `nomask` | 1.047x | 1.035x | 0.907x | 1.996x |
+| `odd_mix` | 1.048x | 1.036x | 0.908x | 1.997x |
+| `masked` | 1.057x | 1.045x | 0.917x | 2.005x |
+
+正确性：
+
+| impl | case | max_abs | rmse | max_rel | row_sum_max_abs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `float_expf` | `nomask` | `5.215e-08` | `1.567e-09` | `1.229e-06` | `1.100e-06` |
+| `float_expf` | `masked` | `8.196e-08` | `2.301e-09` | `1.292e-06` | `1.203e-06` |
+| `poly_exp5` | `nomask` | `1.043e-07` | `3.282e-09` | `3.651e-06` | `1.385e-06` |
+| `poly_exp5` | `masked` | `1.602e-07` | `5.824e-09` | `3.811e-06` | `1.158e-06` |
+| `poly_exp7` | `nomask` | `5.215e-08` | `1.571e-09` | `1.279e-06` | `1.094e-06` |
+| `poly_exp7` | `masked` | `8.196e-08` | `2.299e-09` | `1.400e-06` | `1.212e-06` |
+
+判断：
+
+- `poly_exp5` 精度可接受，但速度不如 `float_expf`。生产相关的 `odd_mix/full` 中，`float_expf=423.445ms`，`poly_exp5=428.217ms`。
+- `poly_exp7` 精度接近 `float_expf`，但明显更慢，`odd_mix/full=488.635ms`，甚至慢于 `prod_double=443.586ms`。
+- 当前标量 polynomial 不值得进入生产路径。原因是它虽然避免 libm exp 调用，但每个元素引入 range reduction、取整、多个乘加和 bit-scale；没有 SIMD 时，这些标量操作没有击败目标机上的 `std::expf`。
+- `fast_exp_bits` 仍接近 `2x`，但误差仍为 `1e-3~3e-3` 量级，不适合作为直接生产路径。
+
+下一步建议：
+
+- Phase5B 仍优先生产化 `float_expf` online softmax。
+- 如果继续研究 polynomial exp，应直接做 SVE/SIMD 版本，而不是继续微调标量 polynomial。
+- 更进一步可以研究 SVE minimax polynomial：用低阶、更小最大误差的多项式，并让 range reduction、polynomial、`2^n` 构造全部向量化。
+
+### Phase 5A-B：追加 polynomial exp softmax bench
+
+根据 Phase5A 结果，`float_expf` 虽然误差极小，但 `odd_mix/full` 只从 `445.965ms` 降到 `421.071ms`，收益约 `1.06x`；而 `fast_exp_bits` 虽有约 `2.03x`，但 probability 误差达到 `1e-3~3e-3`，不能直接生产化。因此本次在 `attention_softmax_bench` 中追加更保守的 polynomial exp 变体，用于测试速度和精度折中。
+
+修改范围：
+
+```text
+bench/attention_softmax_bench.cpp
+scripts/run_phase5a_attention_softmax_bench.sh
+docs/phase5a_attention_softmax_bench.md
+```
+
+新增 impl：
+
+```text
+poly_exp5
+poly_exp7
+```
+
+算法：
+
+```text
+x = n * ln2 + r,  r in [-ln2/2, ln2/2]
+exp(x) = 2^n * exp(r)
+exp(r) 使用 5 阶或 7 阶 Taylor polynomial 近似
+2^n 使用 float exponent bits 构造，避免 std::ldexp
+```
+
+说明：
+
+- softmax 中 `exp` 输入理论上都不大于 0，因此 polynomial 主要覆盖负半轴。
+- 实现仍保留一般保护：`x <= -87.3365` 返回 `0`，`x >= 88.7228` 返回 `inf`。
+- `poly_exp5` 预期更快但误差更大，`poly_exp7` 预期更准但稍慢。
+- 默认 Phase5A 脚本现在会同时测试 `prod_double,float_expf,poly_exp5,poly_exp7,fast_exp_bits`。
+
+目标机建议运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+FUXI_NOVA_PHASE5A_LOG_NAME=attention_softmax_poly.log \
+./scripts/run_phase5a_attention_softmax_bench.sh
+```
+
+快速版本：
+
+```bash
+FUXI_NOVA_PHASE5A_LOG_NAME=attention_softmax_poly_full.log \
+FUXI_NOVA_PHASE5A_MODES=full \
+FUXI_NOVA_REPEAT=8 \
+./scripts/run_phase5a_attention_softmax_bench.sh
+```
+
+判断标准：
+
+- 如果 `poly_exp5/poly_exp7` 精度接近 `float_expf` 且速度明显更快，则下一步可优先生产化 polynomial softmax。
+- 如果 polynomial 速度接近或慢于 `float_expf`，则不值得复杂化生产路径。
+- 如果 `poly_exp5` 误差偏大但 `poly_exp7` 可接受，可考虑只保留 `poly_exp7` 或进一步研究 minimax polynomial。
+
+### Phase 5A 结果分析：softmax 主瓶颈确认，下一步优先生产化 float exp
+
+用户已拉取 Phase 5A 日志：
+
+```text
+logs_nova/phase5-a/attention_softmax_bench.log
+```
+
+本次将 Phase5A 解析和画图接入：
+
+```text
+scripts/plot_perf_charts.py
+docs/figures/phase5a_attention_softmax.svg
+```
+
+并补充结果分析：
+
+```text
+docs/phase5a_attention_softmax_bench.md
+```
+
+运行配置：
+
+```text
+threads=36
+repeat=5
+warmup=1
+slices=3072
+cpu_bind=304-339
+cases=nomask,odd_mix,masked
+impls=prod_double,float_expf,fast_exp_bits
+modes=full,no_zero,no_write,no_acc_scale,math_only
+```
+
+关键结果一：Phase5A 和生产 detail 同量级。
+
+```text
+Phase5A odd_mix/prod_double/full:
+  wall_ms        = 451.403ms
+  thread_avg_ms  = 445.965ms
+  active_elements = 1,125,120,000
+  melem_per_s    = 2492.5
+
+生产路径参考:
+  Phase4A 1p softmax_thread_avg_ms = 499.399ms
+  Phase4A 8p softmax_thread_avg_ms = 约 510.5ms
+  Phase4D 8p NUMA8-15 softmax_thread_avg_ms = 约 504-507ms
+```
+
+判断：microbench 比生产 detail 低约 `10%-13%`，但数量级一致。差距可能来自真实 QK 输出分布、前后 SME GEMM 对 scratch/cache 的扰动、以及计时口径差异。结论是 Phase5A 已经抓住当前 Attention core 的主瓶颈：scalar online softmax 的 max/sum/exp 主循环。
+
+关键结果二：`float_expf` 低风险但收益有限。
+
+| case | prod_double full | float_expf full | speedup |
+| --- | ---: | ---: | ---: |
+| `nomask` | 474.223ms | 448.270ms | 1.058x |
+| `odd_mix` | 445.965ms | 421.071ms | 1.059x |
+| `masked` | 244.295ms | 229.370ms | 1.065x |
+
+`float_expf` 正确性：
+
+| case | max_abs | rmse | max_rel | row_sum_max_abs |
+| --- | ---: | ---: | ---: | ---: |
+| `nomask` | `5.215e-08` | `1.567e-09` | `1.229e-06` | `1.100e-06` |
+| `masked` | `8.196e-08` | `2.301e-09` | `1.292e-06` | `1.203e-06` |
+
+判断：`float_expf` 的 probability 分布误差非常小，适合作为 Phase5B 的生产路径实验。预期端到端收益不会很大，但这是低风险、可解释的优化。
+
+关键结果三：粗糙 fast exp 很快但误差过大。
+
+| case | prod_double full | fast_exp_bits full | speedup |
+| --- | ---: | ---: | ---: |
+| `nomask` | 474.223ms | 233.520ms | 2.031x |
+| `odd_mix` | 445.965ms | 219.345ms | 2.033x |
+| `masked` | 244.295ms | 119.595ms | 2.043x |
+
+`fast_exp_bits` 正确性：
+
+```text
+nomask max_abs=1.595e-03 rmse=7.800e-05 max_rel=4.317e-02
+masked max_abs=2.933e-03 rmse=1.551e-04 max_rel=4.307e-02
+```
+
+判断：fast exp 证明了 exp 是当前 softmax 的大头，但这个 bit approximation 误差过大，不能直接生产化。如果后续继续研究 fast exp，应改成更保守的 range-reduced polynomial exp，并用 full model dump 对拍。
+
+关键结果四：减少 `P_packed` 写入有价值，但不是第一优先级。
+
+`odd_mix/prod_double` mode 拆分：
+
+| mode | thread_avg_ms | 相对 full 节省 |
+| --- | ---: | ---: |
+| `full` | 445.965ms | 0.000ms |
+| `no_zero` | 444.791ms | 1.174ms |
+| `no_write` | 390.597ms | 55.368ms |
+| `no_acc_scale` | 441.439ms | 4.525ms |
+| `math_only` | 384.811ms | 61.154ms |
+
+判断：
+
+- `P_packed` 清零几乎无关紧要，只有约 `1.2ms/block`。
+- `O accumulator` alpha 缩放也不是主问题，约 `4.5ms/block`。
+- `P_packed` 写入有约 `55ms/block` 的成本，但 `math_only` 仍占 `full` 的 `86.3%`，说明主瓶颈仍然是 max/sum/exp。
+
+下一步建议：
+
+- Phase5B：在生产 FlashAttention online softmax 中加入 `float_expf` 路径，用编译选项或 runtime 参数控制，跑 1p NUMA8 与 8p NUMA8-15。
+- Phase5C 或后续：如果 float path 端到端收益可复现，再考虑 SVE exp/reduction。
+- 暂缓复杂 P/PV 融合，因为它牵涉 SME PV 输入 layout，工程风险比 float exp 更高。
+
+### Phase 5A：Attention online softmax microbench
+
+新增 Phase 5A 独立 benchmark，用于把当前 FlashAttention 路径中的 online softmax 单独测出来，避免直接在生产路径里盲目替换 exp 或改写 P layout。
+
+新增文件：
+
+```text
+bench/attention_softmax_bench.cpp
+scripts/run_phase5a_attention_softmax_bench.sh
+docs/phase5a_attention_softmax_bench.md
+```
+
+新增 CMake target：
+
+```text
+attention_softmax_bench
+```
+
+设计口径：
+
+- bench 固定采用生产 Attention 形状：`windows=128`、`heads=24`、`slices=3072`、`valid_tokens=625`、`padded_tokens=640`、`tile=128`、`head_dim=64`。
+- bench 不依赖 SME，也不运行 QK/PV GEMM；它假设 QK 已经生成 `S_tile[128,128] BF16`，专门测试当前 FlashAttention online softmax 中的 `P tile 清零 / max-sum-exp / packed P 写入 / O accumulator alpha 缩放`。
+- 默认 case 包括 `nomask`、`masked`、`odd_mix`。其中 `odd_mix` 与生产奇数 block 对齐：只对最后一行 latitude windows 加 shifted mask。
+- 默认实现包括 `prod_double`、`float_expf`、`fast_exp_bits`。`prod_double` 对齐当前生产风格；`float_expf` 用于判断是否可安全降到 float exp；`fast_exp_bits` 只作为速度/误差边界，不直接推荐生产化。
+- 默认 mode 包括 `full`、`no_zero`、`no_write`、`no_acc_scale`、`math_only`，用于拆分 softmax 成本来源。
+
+目标机默认运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+./scripts/run_phase5a_attention_softmax_bench.sh
+```
+
+默认日志：
+
+```text
+logs_nova/phase5-a/attention_softmax_bench.log
+```
+
+这个阶段的预期判断标准：
+
+- 若 `prod_double/full` 的 `thread_avg_ms` 与生产 Phase4A 的 `softmax_thread_avg` 同量级，则 bench 能代表当前主瓶颈。
+- 若 `float_expf/full` 明显更快且 `phase5a_check` 误差可控，Phase5B 可以尝试生产 softmax float 化。
+- 若 `no_write` 明显快于 `full`，后续应研究 softmax 直接输出 PV 需要的 packed layout，减少 `P_packed` 写流量。
+- 若 `math_only` 与 `full` 接近，说明主要成本来自 exp/reduction，后续应优先做 SVE/向量化 exp。
+
+### Phase 4D-A 结果分析：4p/8p 扩展健康，NUMA0 仍异常
+
+用户已拉取 Phase 4D-A die sweep 日志：
+
+```text
+logs_nova/phase4-d/die-sweep/1die-4p-numa12-15.log
+logs_nova/phase4-d/die-sweep/2die-8p-numa8-15.log
+logs_nova/phase4-d/die-sweep/3die-12p-numa0-3_8-15.log
+```
+
+其中 3die 被手动停止，因此只能用于诊断 NUMA0/NUMA1 异常，不适合作为正常 12p 扩展性数据。新增图表：
+
+```text
+docs/figures/phase4d_die_sweep.svg
+```
+
+整体结果：
+
+| 配置 | NUMA | 完成情况 | wall avg | wall min/max | block_chain avg | Attention avg/block | FFN avg/block | Patch total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1p 对照 | 8 | 1/1 | 38.670s | 38.670/38.670s | 37.554s | 728.9ms | 464.1ms | 565.3ms |
+| 1die 4p | 12-15 | 4/4 | 40.840s | 40.521/41.210s | 39.187s | 749.6ms | 496.1ms | 1008.2ms |
+| 2die 8p | 8-15 | 8/8 | 41.986s | 41.662/42.335s | 约 40.2s | 约 760ms | 约 519ms | 约 1043ms |
+| 3die 12p | 0-3,8-15 | 11/12 | 41.680s | 40.591/43.879s | 约 40.0s | 约 756ms | 约 515ms | 约 1030ms |
+
+说明：
+
+- 2die 日志有 MPI stdout 交错，个别 rank 的 summary 行被拼接污染；`wall` 优先采用 `one_step_wall_avg_ms` 和 `nonfinite_dida_output last_wall_ms`，分项采用未污染的 summary 行均值。
+- 3die 的 `rank0 -> NUMA0` 没有完成，只跑到 `block22`，并在多个 block 出现明显 FFN 长尾，例如 `block14 ffn_ms=1520.7ms`、`block18 ffn_ms=1493.5ms`、`block21 ffn_ms=1324.1ms`。
+- 3die 的 `rank1 -> NUMA1` 虽然完成，但 wall 达到 `43.879s`，并在 `block28` 出现 `ffn_ms=1386.4ms`；这说明 NUMA0 异常可能会牵连同 die 或相邻资源，至少本轮不能把 3die 视作健康扩展。
+
+4p 与 8p 对比：
+
+```text
+4p wall avg = 40.840s
+8p wall avg = 41.986s
+delta = +1.146s = +2.8%
+
+4p Attention avg = 749.6ms/block
+8p Attention avg = ~760ms/block
+delta = +1.4%
+
+4p FFN avg = 496.1ms/block
+8p FFN avg = ~519ms/block
+delta = +4.6%
+
+4p Patch total = 1008.2ms
+8p Patch total = ~1043ms
+delta = +3.4%
+```
+
+判断：
+
+- 4p 到 8p 的 per-rank 扩展是健康的，差距只有 `2.8%`。这比之前未做 HBM staging、未做 Patch K-blocking 时的多进程退化小得多。
+- 1p 与 8p 的差距也已经缩小到约 `3s`：Phase 4C `K1536` 的 1p 为 `38.670s`，本轮 8p 为 `41.986s`。这支持用户判断：大量 HBM 利用和 Patch 大 K 分块后，同 die DDR 带宽竞争已经不是主导瓶颈。
+- 当前主要耗时更像是 rank 内部计算/局部访存：Attention core 仍主要是 softmax，FFN 仍有 gate/W2 等 per-block 成本，Patch Embed 现在主要是 im2col 和 K-blocked GEMM 的本地工作集。
+- HBM 带宽按 NUMA 独享，理论上受 1p/8p 影响应较小；本轮数据也与这个判断一致。但仍不能说 DDR 完全无关，因为 FFN weight staging、Patch im2col 输入读取、deconv、输出写回、NUMA duplication 失败时的权重读取，仍可能触发 DDR 或互连流量。
+- 如果 NUMA0/NUMA1 问题不存在，按 4p/8p 和 3die 健康 rank 的表现推断，16p 的健康 per-rank wall 应大致在 `42s` 左右，保守估计 `42-43s`。但实际 16p 会包含 NUMA0/NUMA1，因此短期仍建议主线使用稳定的 NUMA8-15 做 8p 优化与论文图表，16p 作为机器异常诊断项单独说明。
+
+后续策略：
+
+- 先回到稳定 8p NUMA8-15 做主线优化，不再把 NUMA0/NUMA1 纳入性能判断。
+- 后续每个优化仍保留 1p + 8p 两个主指标；如果 8p 相比 1p 只慢几秒，说明优化没有引入严重共享 DDR 竞争。
+- 若后续要写 16p，可先等待机器/管理员确认 NUMA0/NUMA1 状态；否则论文里更稳妥的主图应使用 8p，16p 作为“受机器状态影响的扩展实验”。
+
+### Phase 4D-A：full-die MPI sweep 运行入口
+
+根据用户计划，新增 full-die MPI sweep，用于确认之前观察到的 rank/NUMA 不稳定是否来自其它用户或系统占用，并验证在“每个 die 被用满”的前提下 `4p/8p/12p/16p` 的 per-rank 性能是否接近。
+
+新增脚本：
+
+```text
+scripts/run_phase4d_die_sweep.sh
+```
+
+默认 case：
+
+```text
+1die = NUMA 12-15      = 4p
+2die = NUMA 8-15       = 8p
+3die = NUMA 0-3,8-15   = 12p
+4die = NUMA 0-15       = 16p
+```
+
+说明：用户消息中写的 `3die(0-4,8-15)` 会变成 13p，并且引入 NUMA4，不是干净的 3die full-die 对照。因此脚本默认采用 `0-3,8-15`。如需复现 13p 诊断组合，可以通过 `FUXI_NOVA_PHASE4D_THREE_DIE_NUMA_LIST=0-4,8-15` 覆盖。
+
+默认运行路径使用当前主要优化组合：
+
+```text
+FFN tiled = 1
+FFN packed-weight HBM staging = 1
+FlashAttention = 1
+Flash KV cache = 1
+HBM workspace = 1
+Patch GEMM K-blocking = 1
+Patch GEMM K_TILE = 1536
+Patch/Const Embed detail = 1
+```
+
+目标机运行：
+
+```bash
+cd /root/shy/fuxi_nova
+source /root/shy/fuxi_cpp/scripts-shy/kp.sourceme
+./scripts/run_phase4d_die_sweep.sh
+```
+
+默认日志：
+
+```text
+logs_nova/phase4-d/die-sweep/1die-4p-numa12-15.log
+logs_nova/phase4-d/die-sweep/2die-8p-numa8-15.log
+logs_nova/phase4-d/die-sweep/3die-12p-numa0-3_8-15.log
+logs_nova/phase4-d/die-sweep/4die-16p-numa0-15.log
+```
+
+理论预期：
+
+- 如果瓶颈主要来自每 NUMA 私有资源，例如 36 核、私有 L2、独享 HBM，并且每个 die 都被用满，那么 4p、8p、12p、16p 的 per-rank 时间应接近。
+- 这个预期不是绝对的。每 die DDR 带宽、die 内/间互连、功耗/频率策略、OS jitter、MPI runtime、日志输出、NUMA duplication/local allocation 都可能让 16p 与 4p/8p 出现差异。
+- 后续分析应按 rank->真实 NUMA 的 timeline 做图，重点看慢 rank 是否固定落在某些 NUMA/die，以及其它 rank 结束后剩余 rank 是否出现拖尾。
+
+### Phase 4C-A 默认值调整：Patch GEMM K_TILE=1536
+
+根据 Phase 4C-A 结果，Patch GEMM 本身在 `K_TILE=1536` 下最快：
+
+```text
+1p Patch GEMM: K1536 = 199.112ms
+8p Patch GEMM: K1536 = 428.105ms/rank
+```
+
+本次将默认 Patch GEMM K tile 从 `1024` 调整为 `1536`，涉及：
+
+```text
+include/fuxi_nova/model_sme.h
+src/app/fuxi_nova_one_step.cpp
+scripts/run_one_step.sh
+scripts/run_one_step_mpi.sh
+scripts/run_phase4c_patch_gemm_kblocked.sh
+docs/phase4c_patch_gemm_kblocked.md
+```
+
+注意：这次只调整 `K_TILE` 默认值；是否启用 `Patch GEMM K-blocking` 仍由 `FUXI_NOVA_PATCH_GEMM_KBLOCKED` 或 `--patch-gemm-kblocked` 控制。Phase 4D sweep 会显式打开该优化。
+
+### Phase 4C-A 结果分析：K-blocking 修复 Patch GEMM 大 K 退化
+
+用户已拉取 Phase 4C 日志：
+
+```text
+logs_nova/phase4-c/baseline-1p.log
+logs_nova/phase4-c/baseline-8p.log
+logs_nova/phase4-c/ktile{512,768,1024,1536,2048}-{1p,8p}.log
+```
+
+本次新增图表：
+
+```text
+docs/figures/phase4c_patch_gemm_kblocked.svg
+```
+
+聚合结果如下，8p 数据为 8 个 rank 的均值：
+
+| 配置 | 1p wall | 1p Patch total | 1p Patch GEMM | 1p GEMM吞吐 | 8p wall avg | 8p Patch total | 8p Patch GEMM | 8p GEMM吞吐 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| full-K | 39.495s | 1454.954ms | 1088.158ms | 1.555TF/s | 45.700s | 5081.399ms | 4480.824ms | 0.378TF/s/rank |
+| K512 | 38.619s | 606.480ms | 239.214ms | 7.074TF/s | 42.079s | 1273.669ms | 673.318ms | 2.514TF/s/rank |
+| K768 | 38.744s | 582.664ms | 216.538ms | 7.815TF/s | 41.258s | 1087.447ms | 488.625ms | 3.465TF/s/rank |
+| K1024 | 38.696s | 569.330ms | 201.754ms | 8.388TF/s | 41.576s | 1057.267ms | 457.948ms | 3.697TF/s/rank |
+| K1536 | 38.670s | 565.284ms | 199.112ms | 8.499TF/s | 41.661s | 1029.427ms | 428.105ms | 3.954TF/s/rank |
+| K2048 | 38.910s | 574.742ms | 207.936ms | 8.139TF/s | 41.549s | 1107.240ms | 506.514ms | 3.345TF/s/rank |
+
+核心判断：
+
+- K-blocking 是有效优化。1p Patch GEMM 从 `1088.158ms` 降到 `199.112ms`，约 `5.46x`；8p Patch GEMM 从 `4480.824ms` 降到 `428.105ms`，约 `10.47x`。
+- 8p 端到端 wall 从 `45.700s` 降到 `41.258s`，节省 `4.442s`；这是目前 Patch Embed 路径最明确的一次收益。
+- 1p 端到端收益较小，从 `39.495s` 到 `38.670s`，节省 `0.825s`。原因是 1p 的主耗时仍在 30 个 SwinBlock；Patch Embed 只出现一次。
+- `K_TILE=1536` 的 Patch GEMM 本身最快，1p `199.112ms`、8p `428.105ms`。`K_TILE=768` 的 8p wall 最低，但它的 Patch GEMM 不是最低，因此更可能受 block chain 抖动影响。默认值候选更倾向 `K_TILE=1536`，后续可用稳定 NUMA8-15 重跑确认。
+- 优化后 Patch Embed 已经从 GEMM-dominated 转为 im2col-dominated。以 8p `K1536` 为例，`im2col=570.195ms`，`GEMM=428.105ms`；以 1p `K1536` 为例，`im2col=336.341ms`，`GEMM=199.112ms`。
+- 结果验证了 Phase 4B 的 L2 working-set 判断。full-K A-pack scratch 为 `860.75KiB`，超过单核私有 `768KiB L2`；K-blocking 后有效 A-pack scratch 变为 `K_TILE*64*2B`，例如 `K1536=192KiB`、`K1024=128KiB`，显著更适合 L2 保活。
+
+正确性：
+
+- 1p 所有 K-blocked 版本均 `actual_nonfinite=0`，与 Stage10 reference 的 `rmse/ref_std` 在 `0.008745%~0.008836%`，与 full-K baseline 同量级。
+- 8p 默认不做最终 reference 对拍，但各版本均输出 `nonfinite_dida_output=0`，同一 K_TILE 下各 rank checksum 一致。不同 K_TILE 的 checksum 不同是预期现象，因为 K-blocking 改变了 BF16/FP32 累加顺序。
+
+本次还修正了后续日志输出口径：
+
+- `patch_embed_timing_summary` 中 `a_pack_scratch_kib` 在 K-blocked Patch 路径下改为按 `K_TILE` 统计，而不是继续按完整 `K=6886` 统计。
+- `const_nchw` 的 timing summary 不再继承 Patch GEMM 的 `patch_gemm_kblocked/patch_gemm_k_tile` 标记。
+
+下一步建议：
+
+- 将 Patch GEMM K-blocking 设为默认路径，默认 `K_TILE=1536`，并保留命令行/环境变量开关用于 ablation。
+- Patch Embed 后续重点不再是单纯 GEMM 微调，而是 `DIDA-direct im2col -> A panel pack` 融合：当前仍完整物化 `patch_im2col`，写出量约 `1050.7MiB`，这已经成为新的主要慢项。
+- HBM 对 Patch Embed 的优先级应低于 im2col/A-pack fusion。K-blocking 后 GEMM 已经较健康，单纯搬权重/中间块到 HBM 的收益可能不如减少一次 1GiB 级中间写入。
 
 ### Phase 4C-A：Patch GEMM K-blocking 纯 SME 实验入口
 

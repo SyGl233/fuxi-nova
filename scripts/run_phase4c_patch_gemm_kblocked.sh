@@ -36,9 +36,9 @@ Inherited one-step settings still work:
 
 Generated logs:
   <log_dir>/baseline-1p.log
-  <log_dir>/ktile1024-1p.log
+  <log_dir>/ktile1536-1p.log
   <log_dir>/baseline-8p.log
-  <log_dir>/ktile1024-8p.log
+  <log_dir>/ktile1536-8p.log
 EOF
 }
 
@@ -168,7 +168,7 @@ mpi_built=0
 
 if [[ "${RUN_1P}" == "1" ]]; then
     if [[ "${RUN_BASELINE}" == "1" ]]; then
-        run_case 1p baseline 0 1024 "${single_built}"
+        run_case 1p baseline 0 1536 "${single_built}"
         single_built=1
     fi
     for k_tile in "${K_TILES[@]}"; do
@@ -179,7 +179,7 @@ fi
 
 if [[ "${RUN_8P}" == "1" ]]; then
     if [[ "${RUN_BASELINE}" == "1" ]]; then
-        run_case 8p baseline 0 1024 "${mpi_built}"
+        run_case 8p baseline 0 1536 "${mpi_built}"
         mpi_built=1
     fi
     for k_tile in "${K_TILES[@]}"; do

@@ -65,6 +65,7 @@ Environment overrides:
   FUXI_NOVA_FFN_TILED          default: 1; Phase2A tiled FFN
   FUXI_NOVA_FFN_TILE_ROWS      default: 512
   FUXI_NOVA_FFN_GATE_PACK      default: 0; Phase3B direct SiLU gate -> W2 A-pack scratch
+  FUXI_NOVA_FFN_GATE_IMPL      default: scalar_selected; scalar_selected|fast_rational|sve_fast_rational|sve_fexpa
   FUXI_NOVA_FFN_WEIGHT_STAGE   default: 0; Phase3C copy current block packed FFN weights to HBM
   FUXI_NOVA_FFN_WEIGHT_PREFETCH default: 0; Phase3D-A double-buffer prefetch mock for staged FFN weights
   FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC default: 0; Phase3D-B async worker backend for FFN weight prefetch
@@ -73,8 +74,9 @@ Environment overrides:
   FUXI_NOVA_FLASH_QKV_PREPACK  default: 0; Phase2D-B2 RoPE emits Flash-packed Q/K/V
   FUXI_NOVA_FLASH_KV_CACHE     default: 0; Phase2D-B3 cache packed K/V tiles inside Flash core
   FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING default: 0; Phase4A split Flash core timing
+  FUXI_NOVA_ATTENTION_SOFTMAX_IMPL default: prod_double; prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2
   FUXI_NOVA_PATCH_GEMM_KBLOCKED default: 0; Phase4C-A K-blocked Patch Embed GEMM
-  FUXI_NOVA_PATCH_GEMM_K_TILE  default: 1024
+  FUXI_NOVA_PATCH_GEMM_K_TILE  default: 1536
   FUXI_NOVA_HBM_WORKSPACE      default: 0; Phase2B HBM workspace slots
   FUXI_NOVA_HBM_NODE           default: -1; auto from each rank CPU affinity
   FUXI_NOVA_HBM_NODE_BASE      default: 16
@@ -143,6 +145,7 @@ M_BLOCK="${FUXI_NOVA_M_BLOCK:-64}"
 FFN_TILED="${FUXI_NOVA_FFN_TILED:-1}"
 FFN_TILE_ROWS="${FUXI_NOVA_FFN_TILE_ROWS:-512}"
 FFN_GATE_PACK="${FUXI_NOVA_FFN_GATE_PACK:-0}"
+FFN_GATE_IMPL="${FUXI_NOVA_FFN_GATE_IMPL:-scalar_selected}"
 FFN_WEIGHT_STAGE="${FUXI_NOVA_FFN_WEIGHT_STAGE:-0}"
 FFN_WEIGHT_PREFETCH="${FUXI_NOVA_FFN_WEIGHT_PREFETCH:-0}"
 FFN_WEIGHT_PREFETCH_ASYNC="${FUXI_NOVA_FFN_WEIGHT_PREFETCH_ASYNC:-0}"
@@ -151,8 +154,9 @@ FLASH_ATTENTION="${FUXI_NOVA_FLASH_ATTENTION:-0}"
 FLASH_QKV_PREPACK="${FUXI_NOVA_FLASH_QKV_PREPACK:-0}"
 FLASH_KV_CACHE="${FUXI_NOVA_FLASH_KV_CACHE:-0}"
 ATTENTION_CORE_DETAIL_TIMING="${FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING:-0}"
+ATTENTION_SOFTMAX_IMPL="${FUXI_NOVA_ATTENTION_SOFTMAX_IMPL:-prod_double}"
 PATCH_GEMM_KBLOCKED="${FUXI_NOVA_PATCH_GEMM_KBLOCKED:-0}"
-PATCH_GEMM_K_TILE="${FUXI_NOVA_PATCH_GEMM_K_TILE:-1024}"
+PATCH_GEMM_K_TILE="${FUXI_NOVA_PATCH_GEMM_K_TILE:-1536}"
 HBM_WORKSPACE="${FUXI_NOVA_HBM_WORKSPACE:-0}"
 HBM_NODE="${FUXI_NOVA_HBM_NODE:--1}"
 HBM_NODE_BASE="${FUXI_NOVA_HBM_NODE_BASE:-16}"
@@ -329,7 +333,7 @@ run_one_step_mpi() {
     echo "mpi_init_debug=${MPI_INIT_DEBUG}"
     echo "omp_proc_bind=${OMP_PROC_BIND:-close} omp_places=${OMP_PLACES:-cores} omp_dynamic=${OMP_DYNAMIC:-false} omp_max_active_levels=${OMP_MAX_ACTIVE_LEVELS:-1}"
     echo "mpi_extra_args=${MPI_EXTRA_ARGS_STRING:-<none>}"
-    echo "repeat=${REPEAT} warmup=${WARMUP} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS} ffn_gate_pack=${FFN_GATE_PACK} ffn_weight_stage=${FFN_WEIGHT_STAGE} ffn_weight_prefetch=${FFN_WEIGHT_PREFETCH} ffn_weight_prefetch_async=${FFN_WEIGHT_PREFETCH_ASYNC} attention_weight_stage=${ATTENTION_WEIGHT_STAGE} flash_attention=${FLASH_ATTENTION} flash_qkv_prepack=${FLASH_QKV_PREPACK} flash_kv_cache=${FLASH_KV_CACHE} attention_core_detail_timing=${ATTENTION_CORE_DETAIL_TIMING} patch_gemm_kblocked=${PATCH_GEMM_KBLOCKED} patch_gemm_k_tile=${PATCH_GEMM_K_TILE}"
+    echo "repeat=${REPEAT} warmup=${WARMUP} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS} ffn_gate_pack=${FFN_GATE_PACK} ffn_gate_impl=${FFN_GATE_IMPL} ffn_weight_stage=${FFN_WEIGHT_STAGE} ffn_weight_prefetch=${FFN_WEIGHT_PREFETCH} ffn_weight_prefetch_async=${FFN_WEIGHT_PREFETCH_ASYNC} attention_weight_stage=${ATTENTION_WEIGHT_STAGE} flash_attention=${FLASH_ATTENTION} flash_qkv_prepack=${FLASH_QKV_PREPACK} flash_kv_cache=${FLASH_KV_CACHE} attention_core_detail_timing=${ATTENTION_CORE_DETAIL_TIMING} attention_softmax_impl=${ATTENTION_SOFTMAX_IMPL} patch_gemm_kblocked=${PATCH_GEMM_KBLOCKED} patch_gemm_k_tile=${PATCH_GEMM_K_TILE}"
     echo "hbm_workspace=${HBM_WORKSPACE} hbm_node=${HBM_NODE} hbm_node_base=${HBM_NODE_BASE} hbm_node_map=${HBM_NODE_MAP:-<none>} cpu_stride=${CPU_STRIDE} memory_report=${MEMORY_REPORT} memory_detail=${MEMORY_DETAIL}"
     echo "hour=${HOUR} doy=${DOY} step=${STEP}"
     echo "log_path=${LOG_PATH}"
@@ -344,12 +348,20 @@ run_one_step_mpi() {
         case "${FLASH_ATTENTION}" in
             1|ON|on|true|TRUE|yes|YES) enable_flash_for_build="ON" ;;
         esac
+        local enable_sve_for_build="${FUXI_NOVA_ENABLE_SVE:-OFF}"
+        case "${ATTENTION_SOFTMAX_IMPL}" in
+            *sve*|*SVE*) enable_sve_for_build="ON" ;;
+        esac
+        case "${FFN_GATE_IMPL}" in
+            *sve*|*SVE*) enable_sve_for_build="ON" ;;
+        esac
         FUXI_NOVA_BUILD_APP=ON \
         FUXI_NOVA_BUILD_BENCH=OFF \
         FUXI_NOVA_ENABLE_MPI=ON \
         FUXI_NOVA_USE_MPI_CXX=1 \
         FUXI_NOVA_ENABLE_NUMA="${enable_numa_for_build}" \
         FUXI_NOVA_ENABLE_FLASH_ATTENTION="${enable_flash_for_build}" \
+        FUXI_NOVA_ENABLE_SVE="${enable_sve_for_build}" \
         FUXI_NOVA_ENABLE_NUMA_DUPLICATION="${ENABLE_NUMA_DUPLICATION}" \
         FUXI_NOVA_NUMA_BINARY_ROOT="${NUMA_BINARY_ROOT}" \
         FUXI_NOVA_TOTAL_NUMA="${TOTAL_NUMA}" \
@@ -473,6 +485,7 @@ run_one_step_mpi() {
         --ffn-tiled "${FFN_TILED}" \
         --ffn-tile-rows "${FFN_TILE_ROWS}" \
         --ffn-gate-pack "${FFN_GATE_PACK}" \
+        --ffn-gate-impl "${FFN_GATE_IMPL}" \
         --ffn-weight-stage "${FFN_WEIGHT_STAGE}" \
         --ffn-weight-prefetch "${FFN_WEIGHT_PREFETCH}" \
         --ffn-weight-prefetch-async "${FFN_WEIGHT_PREFETCH_ASYNC}" \
@@ -481,6 +494,7 @@ run_one_step_mpi() {
         --flash-qkv-prepack "${FLASH_QKV_PREPACK}" \
         --flash-kv-cache "${FLASH_KV_CACHE}" \
         --attention-core-detail-timing "${ATTENTION_CORE_DETAIL_TIMING}" \
+        --attention-softmax-impl "${ATTENTION_SOFTMAX_IMPL}" \
         --patch-gemm-kblocked "${PATCH_GEMM_KBLOCKED}" \
         --patch-gemm-k-tile "${PATCH_GEMM_K_TILE}" \
         --hbm-workspace "${HBM_WORKSPACE}" \

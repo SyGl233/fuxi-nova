@@ -19,6 +19,10 @@
 #define FUXI_NOVA_ENABLE_FLASH_ATTENTION 0
 #endif
 
+#ifndef FUXI_NOVA_ENABLE_SVE
+#define FUXI_NOVA_ENABLE_SVE 0
+#endif
+
 #if FUXI_NOVA_ENABLE_SME
 #include "fuxi_nova/kernels/sme_kernel.h"
 #endif
@@ -67,8 +71,39 @@ constexpr float kRopeTheta = 10000.0f;
 constexpr const char* kDefaultReferenceOutput =
     "dump/stage10_c/nova_dida_output_f32_DidaNCHW_1x70x1801x3600.bin";
 
+using fuxi_nova::model::sme::AttentionSoftmaxImpl;
+using fuxi_nova::model::sme::FfnGateImpl;
+
 [[maybe_unused]] double elapsed_ms(Clock::time_point begin, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+const char* attention_softmax_impl_name(AttentionSoftmaxImpl impl) {
+    switch (impl) {
+        case AttentionSoftmaxImpl::ProdDouble:
+            return "prod_double";
+        case AttentionSoftmaxImpl::SvePolyExp5:
+            return "sve_poly_exp5";
+        case AttentionSoftmaxImpl::SvePolyExp7:
+            return "sve_poly_exp7";
+        case AttentionSoftmaxImpl::SveFexpaExp2:
+            return "sve_fexpa_exp2";
+    }
+    return "unknown";
+}
+
+const char* ffn_gate_impl_name(FfnGateImpl impl) {
+    switch (impl) {
+        case FfnGateImpl::ScalarSelected:
+            return "scalar_selected";
+        case FfnGateImpl::FastRational:
+            return "fast_rational";
+        case FfnGateImpl::SveFastRational:
+            return "sve_fast_rational";
+        case FfnGateImpl::SveFexpa:
+            return "sve_fexpa";
+    }
+    return "unknown";
 }
 
 std::size_t plane_size() {
@@ -1739,6 +1774,7 @@ struct OneStepWorkspace {
     bool ffn_tiled,
     int ffn_tile_rows,
     bool ffn_gate_pack,
+    FfnGateImpl ffn_gate_impl,
     bool ffn_weight_stage,
     bool ffn_weight_prefetch,
     bool ffn_weight_prefetch_async,
@@ -1747,6 +1783,7 @@ struct OneStepWorkspace {
     bool flash_qkv_prepack,
     bool flash_kv_cache,
     bool attention_core_detail_timing,
+    AttentionSoftmaxImpl attention_softmax_impl,
     bool patch_gemm_kblocked,
     int patch_gemm_k_tile) {
     static fuxi_nova::model::sme::DecoderOneStepSmeWeights weights;
@@ -1859,6 +1896,7 @@ struct OneStepWorkspace {
     runtime.use_tiled_ffn = ffn_tiled;
     runtime.ffn_tile_rows = ffn_tiled ? ffn_tile_rows : 0;
     runtime.use_ffn_gate_pack_fusion = ffn_tiled && ffn_gate_pack;
+    runtime.ffn_gate_impl = ffn_gate_impl;
     runtime.use_ffn_weight_hbm_stage = ffn_weight_stage;
     runtime.use_ffn_weight_prefetch = ffn_weight_prefetch;
     runtime.use_ffn_weight_prefetch_async = ffn_weight_prefetch_async;
@@ -1867,6 +1905,7 @@ struct OneStepWorkspace {
     runtime.use_flash_qkv_prepack = flash_qkv_prepack;
     runtime.use_flash_kv_cache = flash_kv_cache;
     runtime.use_attention_core_detail_timing = attention_core_detail_timing;
+    runtime.attention_softmax_impl = attention_softmax_impl;
     runtime.use_patch_gemm_kblocked = patch_gemm_kblocked;
     runtime.patch_gemm_k_tile = patch_gemm_k_tile;
     runtime.can_update_forcing = false;
@@ -1904,6 +1943,7 @@ struct AppConfig {
     bool print_affinity = false;
     bool ffn_tiled = true;
     bool ffn_gate_pack = false;
+    FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
     bool ffn_weight_stage = false;
     bool ffn_weight_prefetch = false;
     bool ffn_weight_prefetch_async = false;
@@ -1912,8 +1952,9 @@ struct AppConfig {
     bool flash_qkv_prepack = false;
     bool flash_kv_cache = false;
     bool attention_core_detail_timing = false;
+    AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     bool patch_gemm_kblocked = false;
-    int patch_gemm_k_tile = 1024;
+    int patch_gemm_k_tile = 1536;
     bool hbm_workspace = false;
     bool memory_report = false;
     bool memory_detail = false;
@@ -2094,6 +2135,46 @@ int parse_int(const std::string& value, const char* name) {
     return static_cast<int>(parsed);
 }
 
+AttentionSoftmaxImpl parse_attention_softmax_impl(const std::string& value) {
+    std::string lower(value);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower == "prod_double" || lower == "double" || lower == "default") {
+        return AttentionSoftmaxImpl::ProdDouble;
+    }
+    if (lower == "sve_poly_exp5" || lower == "sve_poly5" || lower == "sve5") {
+        return AttentionSoftmaxImpl::SvePolyExp5;
+    }
+    if (lower == "sve_poly_exp7" || lower == "sve_poly7" || lower == "sve7") {
+        return AttentionSoftmaxImpl::SvePolyExp7;
+    }
+    if (lower == "sve_fexpa_exp2" || lower == "sve_fexpa" || lower == "fexpa") {
+        return AttentionSoftmaxImpl::SveFexpaExp2;
+    }
+    throw std::invalid_argument("unknown --attention-softmax-impl: " + value);
+}
+
+FfnGateImpl parse_ffn_gate_impl(const std::string& value) {
+    std::string lower(value);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower == "scalar_selected" || lower == "scalar" || lower == "default") {
+        return FfnGateImpl::ScalarSelected;
+    }
+    if (lower == "fast_rational" || lower == "rational" || lower == "fuxicpp") {
+        return FfnGateImpl::FastRational;
+    }
+    if (lower == "sve_fast_rational" || lower == "sve_rational" || lower == "sve_fuxicpp") {
+        return FfnGateImpl::SveFastRational;
+    }
+    if (lower == "sve_fexpa" || lower == "fexpa") {
+        return FfnGateImpl::SveFexpa;
+    }
+    throw std::invalid_argument("unknown --ffn-gate-impl: " + value);
+}
+
 struct HbmNodeMapEntry {
     int cpu_numa = -1;
     int hbm_node = -1;
@@ -2187,6 +2268,7 @@ void print_usage(const char* argv0) {
         << "  --ffn-tile-rows N       tiled FFN row tile, m-block aligned; default: "
         << kDefaultFfnTileRows << "\n"
         << "  --ffn-gate-pack 0|1     Phase3B: write SiLU gate directly into W2 A-pack scratch; default: 0\n"
+        << "  --ffn-gate-impl NAME    FFN SiLU gate impl: scalar_selected|fast_rational|sve_fast_rational|sve_fexpa; default: scalar_selected\n"
         << "  --ffn-weight-stage 0|1  Phase3C: stage current block packed FFN weights in HBM; default: 0\n"
         << "  --ffn-weight-prefetch 0|1 Phase3D-A: double-buffer FFN weight prefetch mock; default: 0\n"
         << "  --ffn-weight-prefetch-async 0|1 Phase3D-B: async worker backend for FFN weight prefetch; default: 0\n"
@@ -2195,8 +2277,9 @@ void print_usage(const char* argv0) {
         << "  --flash-qkv-prepack 0|1 Phase2D-B2 RoPE emits Flash-packed Q/K/V; default: 0\n"
         << "  --flash-kv-cache 0|1    Phase2D-B3 cache packed K/V tiles inside Flash core; default: 0\n"
         << "  --attention-core-detail-timing 0|1 Phase4A: split Flash core timing; default: 0\n"
+        << "  --attention-softmax-impl NAME FlashAttention softmax impl: prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2; default: prod_double\n"
         << "  --patch-gemm-kblocked 0|1 Phase4C-A: K-blocked Patch Embed GEMM; default: 0\n"
-        << "  --patch-gemm-k-tile N  Phase4C-A K tile for Patch GEMM; default: 1024\n"
+        << "  --patch-gemm-k-tile N  Phase4C-A K tile for Patch GEMM; default: 1536\n"
         << "  --hbm-workspace 0|1     Phase2B HBM workspace slots; default: 0\n"
         << "  --hbm-node N            HBM NUMA node; default: -1 auto from CPU affinity\n"
         << "  --hbm-node-base N       default: " << kHbmNodeBase << "\n"
@@ -2274,6 +2357,8 @@ AppConfig parse_args(int argc, char** argv) {
                 std::max(1, parse_int(require_value("--ffn-tile-rows"), "--ffn-tile-rows"));
         } else if (key == "--ffn-gate-pack") {
             cfg.ffn_gate_pack = parse_int(require_value("--ffn-gate-pack"), "--ffn-gate-pack") != 0;
+        } else if (key == "--ffn-gate-impl") {
+            cfg.ffn_gate_impl = parse_ffn_gate_impl(require_value("--ffn-gate-impl"));
         } else if (key == "--ffn-weight-stage") {
             cfg.ffn_weight_stage =
                 parse_int(require_value("--ffn-weight-stage"), "--ffn-weight-stage") != 0;
@@ -2299,6 +2384,9 @@ AppConfig parse_args(int argc, char** argv) {
             cfg.attention_core_detail_timing =
                 parse_int(require_value("--attention-core-detail-timing"),
                           "--attention-core-detail-timing") != 0;
+        } else if (key == "--attention-softmax-impl") {
+            cfg.attention_softmax_impl =
+                parse_attention_softmax_impl(require_value("--attention-softmax-impl"));
         } else if (key == "--patch-gemm-kblocked") {
             cfg.patch_gemm_kblocked =
                 parse_int(require_value("--patch-gemm-kblocked"), "--patch-gemm-kblocked") != 0;
@@ -2467,6 +2555,7 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
     bool ffn_tiled,
     int ffn_tile_rows,
     bool ffn_gate_pack,
+    FfnGateImpl ffn_gate_impl,
     bool ffn_weight_stage,
     bool ffn_weight_prefetch,
     bool ffn_weight_prefetch_async) {
@@ -2539,7 +2628,8 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
          << " ffn_gate_pack=" << (ffn_gate_pack ? 1 : 0)
          << " ffn_weight_stage=" << (ffn_weight_stage ? 1 : 0)
          << " ffn_weight_prefetch=" << (ffn_weight_prefetch ? 1 : 0)
-         << " ffn_weight_prefetch_async=" << (ffn_weight_prefetch_async ? 1 : 0);
+         << " ffn_weight_prefetch_async=" << (ffn_weight_prefetch_async ? 1 : 0)
+         << " ffn_gate_impl=" << ffn_gate_impl_name(ffn_gate_impl);
     std::cout << line.str() << "\n";
 }
 
@@ -2801,7 +2891,9 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
     int patch_gemm_k_tile) {
     const auto print_one = [&](const char* label,
                                const fuxi_nova::model::sme::PatchEmbedSmeTimings& item,
-                               int k) {
+                               int k,
+                               bool use_kblocked,
+                               int k_tile) {
         constexpr double kMiB = 1024.0 * 1024.0;
         const double m = static_cast<double>(StaticConfig::kTokens);
         const double n = static_cast<double>(StaticConfig::kHidden);
@@ -2817,9 +2909,11 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
             static_cast<double>(StaticConfig::kTokens) *
             static_cast<double>(StaticConfig::kHidden) *
             static_cast<double>(sizeof(std::uint16_t)) / kMiB;
+        const int effective_scratch_k =
+            (use_kblocked && k_tile > 0 && k_tile < k) ? k_tile : k;
         const double scratch_kib =
             static_cast<double>(m_block) *
-            static_cast<double>(k) *
+            static_cast<double>(effective_scratch_k) *
             static_cast<double>(sizeof(std::uint16_t)) / 1024.0;
         const double component_sum =
             item.im2col_ms + item.gemm_ms + item.bias_ms + item.layernorm_ms;
@@ -2846,8 +2940,8 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
                   << " hidden=" << StaticConfig::kHidden
                   << " k_padded=" << k
                   << " m_block=" << m_block
-                  << " patch_gemm_kblocked=" << (patch_gemm_kblocked ? 1 : 0)
-                  << " patch_gemm_k_tile=" << (patch_gemm_kblocked ? patch_gemm_k_tile : 0)
+                  << " patch_gemm_kblocked=" << (use_kblocked ? 1 : 0)
+                  << " patch_gemm_k_tile=" << (use_kblocked ? k_tile : 0)
                   << " gemm_gflop=" << gemm_gflop
                   << " gemm_gflops=" << gemm_gflops
                   << " im2col_write_mib=" << im2col_mib
@@ -2857,8 +2951,8 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
                   << "\n";
     };
 
-    print_one("patch_dida_direct", timings.patch, patch_k);
-    print_one("const_nchw", timings.const_embed, const_k);
+    print_one("patch_dida_direct", timings.patch, patch_k, patch_gemm_kblocked, patch_gemm_k_tile);
+    print_one("const_nchw", timings.const_embed, const_k, false, 0);
 }
 #endif
 
@@ -3118,6 +3212,7 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
     }
     std::cout << "FuxiNova one-step production runner\n";
     std::cout << "build: SME=" << (FUXI_NOVA_ENABLE_SME ? "ON" : "OFF")
+              << " SVE=" << (FUXI_NOVA_ENABLE_SVE ? "ON" : "OFF")
               << " MPI=" << (FUXI_NOVA_ENABLE_MPI ? "ON" : "OFF")
               << " FLASH_ATTENTION="
               << (FUXI_NOVA_ENABLE_FLASH_ATTENTION ? "ON" : "OFF") << "\n";
@@ -3126,6 +3221,7 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " ffn_tiled=" << (cfg.ffn_tiled ? 1 : 0)
               << " ffn_tile_rows=" << cfg.ffn_tile_rows
               << " ffn_gate_pack=" << (cfg.ffn_gate_pack ? 1 : 0)
+              << " ffn_gate_impl=" << ffn_gate_impl_name(cfg.ffn_gate_impl)
               << " ffn_weight_stage=" << (cfg.ffn_weight_stage ? 1 : 0)
               << " ffn_weight_prefetch=" << (cfg.ffn_weight_prefetch ? 1 : 0)
               << " ffn_weight_prefetch_async=" << (cfg.ffn_weight_prefetch_async ? 1 : 0)
@@ -3135,6 +3231,7 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " flash_kv_cache=" << (cfg.flash_kv_cache ? 1 : 0)
               << " attention_core_detail_timing="
               << (cfg.attention_core_detail_timing ? 1 : 0)
+              << " attention_softmax_impl=" << attention_softmax_impl_name(cfg.attention_softmax_impl)
               << " patch_gemm_kblocked=" << (cfg.patch_gemm_kblocked ? 1 : 0)
               << " patch_gemm_k_tile=" << cfg.patch_gemm_k_tile
               << " repeat=" << cfg.repeat
@@ -3194,6 +3291,17 @@ int main(int argc, char** argv) {
                 "--flash-attention 1 requires a binary built with "
                 "-DFUXI_NOVA_ENABLE_FLASH_ATTENTION=ON");
         }
+        if (cfg.attention_softmax_impl != AttentionSoftmaxImpl::ProdDouble) {
+            if (!cfg.flash_attention) {
+                throw std::logic_error(
+                    "--attention-softmax-impl non-default SVE path requires --flash-attention 1");
+            }
+            if (!FUXI_NOVA_ENABLE_SVE) {
+                throw std::logic_error(
+                    "--attention-softmax-impl non-default SVE path requires a binary built with "
+                    "-DFUXI_NOVA_ENABLE_SVE=ON");
+            }
+        }
         if (cfg.hbm_workspace && cfg.hbm_node < 0) {
             cfg.hbm_node =
                 resolve_hbm_node_from_affinity(cfg.cpu_stride, cfg.hbm_node_base, cfg.hbm_node_map);
@@ -3246,6 +3354,17 @@ int main(int argc, char** argv) {
         if (cfg.ffn_gate_pack && !cfg.ffn_tiled) {
             throw std::invalid_argument("ffn_gate_pack requires ffn_tiled=1");
         }
+        if (cfg.ffn_gate_pack &&
+            (cfg.ffn_gate_impl == FfnGateImpl::SveFastRational ||
+             cfg.ffn_gate_impl == FfnGateImpl::SveFexpa)) {
+            throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
+        }
+#if !FUXI_NOVA_ENABLE_SVE
+        if (cfg.ffn_gate_impl == FfnGateImpl::SveFastRational ||
+            cfg.ffn_gate_impl == FfnGateImpl::SveFexpa) {
+            throw std::invalid_argument("SVE ffn_gate_impl requires FUXI_NOVA_ENABLE_SVE=ON");
+        }
+#endif
         if (cfg.ffn_weight_stage && !cfg.hbm_workspace) {
             throw std::invalid_argument("ffn_weight_stage requires hbm_workspace=1");
         }
@@ -3351,6 +3470,7 @@ int main(int argc, char** argv) {
                 cfg.ffn_tiled,
                 cfg.ffn_tile_rows,
                 cfg.ffn_gate_pack,
+                cfg.ffn_gate_impl,
                 cfg.ffn_weight_stage,
                 cfg.ffn_weight_prefetch,
                 cfg.ffn_weight_prefetch_async,
@@ -3359,6 +3479,7 @@ int main(int argc, char** argv) {
                 cfg.flash_qkv_prepack,
                 cfg.flash_kv_cache,
                 cfg.attention_core_detail_timing,
+                cfg.attention_softmax_impl,
                 cfg.patch_gemm_kblocked,
                 cfg.patch_gemm_k_tile);
         runtime.can_update_forcing = false;
@@ -3476,6 +3597,7 @@ int main(int argc, char** argv) {
                     cfg.ffn_tiled,
                     cfg.ffn_tiled ? cfg.ffn_tile_rows : 0,
                     cfg.ffn_gate_pack,
+                    cfg.ffn_gate_impl,
                     cfg.ffn_weight_stage,
                     cfg.ffn_weight_prefetch,
                     cfg.ffn_weight_prefetch_async);

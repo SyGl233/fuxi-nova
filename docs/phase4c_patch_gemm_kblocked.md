@@ -73,13 +73,13 @@ for each M block [m0, m0 + 64):
     convert C_acc -> bf16 C[m0:m0+64, :]
 ```
 
-以 `K_TILE=1024` 为例：
+以当前默认 `K_TILE=1536` 为例：
 
 ```text
-A_scratch = 64 * 1024 * 2 = 128 KiB
+A_scratch = 64 * 1536 * 2 = 192 KiB
 C_acc = 64 * 1536 * 4 = 384 KiB
-B 当前 j tile = 1024 * VL * 2，VL=16 时约 32 KiB
-活跃集约 544 KiB
+B 当前 j tile = 1536 * VL * 2，VL=16 时约 48 KiB
+活跃集约 624 KiB
 ```
 
 这比 full-K 的 `860.75 KiB` A scratch 更适合 L2。
@@ -125,7 +125,7 @@ FUXI_NOVA_PHASE4C_K_TILES="512 1024 1536" \
 
 ```bash
 FUXI_NOVA_PHASE4C_RUN_8P=0 \
-FUXI_NOVA_PHASE4C_K_TILES="1024" \
+FUXI_NOVA_PHASE4C_K_TILES="1536" \
 ./scripts/run_phase4c_patch_gemm_kblocked.sh
 ```
 

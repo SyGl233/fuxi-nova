@@ -24,6 +24,14 @@
 #define FUXI_NOVA_ENABLE_FLASH_ATTENTION 0
 #endif
 
+#ifndef FUXI_NOVA_ENABLE_SVE
+#define FUXI_NOVA_ENABLE_SVE 0
+#endif
+
+#if FUXI_NOVA_ENABLE_SVE
+#include <arm_sve.h>
+#endif
+
 namespace fuxi_nova::model::sme {
 namespace {
 
@@ -221,14 +229,122 @@ struct FfnWorkerTimings {
     double w2_ms = 0.0;
 };
 
+bool ffn_gate_impl_requires_sve(FfnGateImpl impl) {
+    return impl == FfnGateImpl::SveFastRational || impl == FfnGateImpl::SveFexpa;
+}
+
+float silu_fast_rational(float x) {
+    if (x >= 4.0f) {
+        return x;
+    }
+    if (x <= -4.0f) {
+        return 0.0f;
+    }
+    const float ax = std::fabs(x);
+    return x * (0.5f + x / (4.0f + ax));
+}
+
+float silu_for_gate_scalar(float x, FfnGateImpl impl) {
+    switch (impl) {
+        case FfnGateImpl::ScalarSelected:
+            return silu_selected(x);
+        case FfnGateImpl::FastRational:
+        case FfnGateImpl::SveFastRational:
+            return silu_fast_rational(x);
+        case FfnGateImpl::SveFexpa:
+            // gate-pack fusion does not currently use the SVE vector path.  Use
+            // the accurate scalar formula if this helper is reached there.
+            return silu_reference(x);
+    }
+    return silu_selected(x);
+}
+
+#if FUXI_NOVA_ENABLE_SVE
+svfloat32_t attention_sve_fexpa_exp2_vec(svbool_t pg, svfloat32_t x);
+
+svfloat32_t bf16_load_f32_sve(svbool_t pg, const std::uint16_t* src) {
+    const svuint32_t bf16 = svld1uh_u32(pg, src);
+    return svreinterpret_f32_u32(svlsl_n_u32_x(pg, bf16, 16));
+}
+
+void bf16_store_f32_sve(svbool_t pg, std::uint16_t* dst, svfloat32_t value) {
+    const svuint32_t bits = svreinterpret_u32_f32(value);
+    const svuint32_t lsb = svand_n_u32_x(pg, svlsr_n_u32_x(pg, bits, 16), 1U);
+    const svuint32_t bias = svadd_n_u32_x(pg, lsb, 0x7FFFU);
+    const svuint32_t bf16 = svlsr_n_u32_x(pg, svadd_u32_x(pg, bits, bias), 16);
+    svst1h_u32(pg, dst, bf16);
+}
+
+svfloat32_t silu_fast_rational_sve(svbool_t pg, svfloat32_t x) {
+    const svfloat32_t ax = svabs_f32_x(pg, x);
+    const svfloat32_t sig = svadd_f32_x(
+        pg,
+        svdup_n_f32(0.5f),
+        svdiv_f32_x(pg, x, svadd_f32_x(pg, svdup_n_f32(4.0f), ax)));
+    const svfloat32_t mid = svmul_f32_x(pg, x, sig);
+    const svbool_t ge4 = svcmpge_n_f32(pg, x, 4.0f);
+    const svbool_t le_neg4 = svcmple_n_f32(pg, x, -4.0f);
+    const svfloat32_t low_or_mid = svsel_f32(le_neg4, svdup_n_f32(0.0f), mid);
+    return svsel_f32(ge4, x, low_or_mid);
+}
+
+svfloat32_t silu_fexpa_sve(svbool_t pg, svfloat32_t x) {
+    const svbool_t non_negative = svcmpge_n_f32(pg, x, 0.0f);
+    const svfloat32_t exp_neg_arg = svsel_f32(non_negative, svneg_f32_x(pg, x), svdup_n_f32(0.0f));
+    const svfloat32_t exp_neg_x = attention_sve_fexpa_exp2_vec(pg, exp_neg_arg);
+    const svfloat32_t sig_pos = svdiv_f32_x(
+        pg,
+        svdup_n_f32(1.0f),
+        svadd_f32_x(pg, svdup_n_f32(1.0f), exp_neg_x));
+    const svfloat32_t silu_pos = svmul_f32_x(pg, x, sig_pos);
+
+    const svfloat32_t exp_pos_arg = svsel_f32(non_negative, svdup_n_f32(0.0f), x);
+    const svfloat32_t exp_x = attention_sve_fexpa_exp2_vec(pg, exp_pos_arg);
+    const svfloat32_t sig_neg = svdiv_f32_x(
+        pg,
+        exp_x,
+        svadd_f32_x(pg, svdup_n_f32(1.0f), exp_x));
+    const svfloat32_t silu_neg = svmul_f32_x(pg, x, sig_neg);
+    return svsel_f32(non_negative, silu_pos, silu_neg);
+}
+
+void silu_gate_tile_inplace_bf16_sve(
+    std::uint16_t* w1_gate,
+    const std::uint16_t* w3,
+    std::size_t count,
+    FfnGateImpl impl) {
+    const int vl = static_cast<int>(svcntw());
+    for (std::size_t i = 0; i < count; i += static_cast<std::size_t>(vl)) {
+        const std::size_t end = std::min(count, i + static_cast<std::size_t>(vl));
+        const svbool_t pg = svwhilelt_b32(static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(end));
+        const svfloat32_t lhs = bf16_load_f32_sve(pg, w1_gate + i);
+        const svfloat32_t rhs = bf16_load_f32_sve(pg, w3 + i);
+        const svfloat32_t silu =
+            impl == FfnGateImpl::SveFexpa ? silu_fexpa_sve(pg, lhs) : silu_fast_rational_sve(pg, lhs);
+        bf16_store_f32_sve(pg, w1_gate + i, svmul_f32_x(pg, silu, rhs));
+    }
+}
+#endif
+
 void silu_gate_tile_inplace_bf16(
     std::uint16_t* w1_gate,
     const std::uint16_t* w3,
-    std::size_t count) {
+    std::size_t count,
+    FfnGateImpl impl) {
+#if FUXI_NOVA_ENABLE_SVE
+    if (ffn_gate_impl_requires_sve(impl)) {
+        silu_gate_tile_inplace_bf16_sve(w1_gate, w3, count, impl);
+        return;
+    }
+#else
+    if (ffn_gate_impl_requires_sve(impl)) {
+        throw std::logic_error("SVE FFN gate implementation requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+#endif
     for (std::size_t i = 0; i < count; ++i) {
         const float lhs = bf16_to_f32(w1_gate[i]);
         const float rhs = bf16_to_f32(w3[i]);
-        w1_gate[i] = f32_to_bf16(silu_selected(lhs) * rhs);
+        w1_gate[i] = f32_to_bf16(silu_for_gate_scalar(lhs, impl) * rhs);
     }
 }
 
@@ -237,7 +353,8 @@ void silu_gate_pack_a_2way_bf16(
     const std::uint16_t* w3,
     std::uint16_t* packed,
     int rows,
-    int k) {
+    int k,
+    FfnGateImpl impl) {
     const int k2 = k / 2;
     for (int pair = 0; pair < k2; ++pair) {
         for (int row = 0; row < rows; ++row) {
@@ -245,11 +362,38 @@ void silu_gate_pack_a_2way_bf16(
             const std::size_t src1 = static_cast<std::size_t>(row) * k + 2 * pair + 1;
             const std::size_t dst = static_cast<std::size_t>(pair) * 2 * rows + 2 * row;
             packed[dst + 0] =
-                f32_to_bf16(silu_selected(bf16_to_f32(w1_gate[src0])) * bf16_to_f32(w3[src0]));
+                f32_to_bf16(silu_for_gate_scalar(bf16_to_f32(w1_gate[src0]), impl) * bf16_to_f32(w3[src0]));
             packed[dst + 1] =
-                f32_to_bf16(silu_selected(bf16_to_f32(w1_gate[src1])) * bf16_to_f32(w3[src1]));
+                f32_to_bf16(silu_for_gate_scalar(bf16_to_f32(w1_gate[src1]), impl) * bf16_to_f32(w3[src1]));
         }
     }
+}
+
+double run_silu_gate_inplace_bf16_impl(
+    std::uint16_t* w1_gate,
+    const std::uint16_t* w3,
+    std::size_t count,
+    FfnGateImpl impl,
+    ThreadTeam& team) {
+    if (w1_gate == nullptr || w3 == nullptr || count == 0) {
+        throw std::invalid_argument("run_silu_gate_inplace_bf16_impl received invalid buffer");
+    }
+
+    const auto begin = Clock::now();
+    const int chunks = std::max(1, team.size() * 16);
+    team.run(chunks, [&](int chunk_begin, int chunk_end) {
+        for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
+            const std::size_t start =
+                (count * static_cast<std::size_t>(chunk)) /
+                static_cast<std::size_t>(chunks);
+            const std::size_t finish =
+                (count * static_cast<std::size_t>(chunk + 1)) /
+                static_cast<std::size_t>(chunks);
+            silu_gate_tile_inplace_bf16(w1_gate + start, w3 + start, finish - start, impl);
+        }
+    });
+
+    return elapsed_ms(begin, Clock::now());
 }
 
 void pack_a_2way(const std::uint16_t* a, std::uint16_t* out, int m, int k) {
@@ -305,6 +449,193 @@ void record_softmax_arg_sample(SoftmaxDiagStats* diag, int row, int col, double 
     diag->lt_neg100 += arg < -100.0 ? 1 : 0;
     diag->lt_neg700 += arg < -700.0 ? 1 : 0;
 }
+
+float attention_fast_pow2_int(int n) {
+    if (n < -126) {
+        return 0.0f;
+    }
+    if (n > 127) {
+        return std::numeric_limits<float>::infinity();
+    }
+    const std::uint32_t bits = static_cast<std::uint32_t>(n + 127) << 23;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+int attention_round_to_nearest_int(float x) {
+    return x >= 0.0f ? static_cast<int>(x + 0.5f) : static_cast<int>(x - 0.5f);
+}
+
+float attention_poly_exp5_scalar(float x) {
+    if (x <= -87.33654475f) {
+        return 0.0f;
+    }
+    if (x >= 88.72283936f) {
+        return std::numeric_limits<float>::infinity();
+    }
+
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const int n = attention_round_to_nearest_int(x * kInvLn2);
+    const float r = x - static_cast<float>(n) * kLn2;
+    const float p =
+        1.0f +
+        r * (1.0f +
+             r * (0.5f +
+                  r * (0.1666666716f +
+                       r * (0.0416666679f +
+                            r * 0.0083333338f))));
+    return p * attention_fast_pow2_int(n);
+}
+
+float attention_poly_exp7_scalar(float x) {
+    if (x <= -87.33654475f) {
+        return 0.0f;
+    }
+    if (x >= 88.72283936f) {
+        return std::numeric_limits<float>::infinity();
+    }
+
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const int n = attention_round_to_nearest_int(x * kInvLn2);
+    const float r = x - static_cast<float>(n) * kLn2;
+    const float p =
+        1.0f +
+        r * (1.0f +
+             r * (0.5f +
+                  r * (0.1666666716f +
+                       r * (0.0416666679f +
+                            r * (0.0083333338f +
+                                 r * (0.0013888889f +
+                                      r * 0.0001984127f))))));
+    return p * attention_fast_pow2_int(n);
+}
+
+#if FUXI_NOVA_ENABLE_SVE
+svfloat32_t attention_sve_horner_step(
+    svbool_t pg,
+    float coeff,
+    svfloat32_t r,
+    svfloat32_t tail) {
+    return svadd_f32_x(pg, svdup_n_f32(coeff), svmul_f32_x(pg, r, tail));
+}
+
+template <int Order>
+svfloat32_t attention_sve_poly_exp_vec(svbool_t pg, svfloat32_t x) {
+    constexpr float kMinExpArg = -87.33654475f;
+    constexpr float kInvLn2 = 1.4426950408889634f;
+    constexpr float kLn2 = 0.6931471805599453f;
+
+    const svfloat32_t scaled = svmul_f32_x(pg, x, svdup_n_f32(kInvLn2));
+    const svbool_t non_negative = svcmpge_n_f32(pg, scaled, 0.0f);
+    const svfloat32_t bias = svsel_f32(
+        non_negative,
+        svdup_n_f32(0.5f),
+        svdup_n_f32(-0.5f));
+    const svint32_t n = svcvt_s32_f32_x(pg, svadd_f32_x(pg, scaled, bias));
+    const svfloat32_t nf = svcvt_f32_s32_x(pg, n);
+    const svfloat32_t r = svsub_f32_x(pg, x, svmul_f32_x(pg, nf, svdup_n_f32(kLn2)));
+
+    svfloat32_t p;
+    if constexpr (Order == 5) {
+        p = attention_sve_horner_step(pg, 0.0416666679f, r, svdup_n_f32(0.0083333338f));
+        p = attention_sve_horner_step(pg, 0.1666666716f, r, p);
+        p = attention_sve_horner_step(pg, 0.5f, r, p);
+        p = attention_sve_horner_step(pg, 1.0f, r, p);
+        p = attention_sve_horner_step(pg, 1.0f, r, p);
+    } else {
+        p = attention_sve_horner_step(pg, 0.0013888889f, r, svdup_n_f32(0.0001984127f));
+        p = attention_sve_horner_step(pg, 0.0083333338f, r, p);
+        p = attention_sve_horner_step(pg, 0.0416666679f, r, p);
+        p = attention_sve_horner_step(pg, 0.1666666716f, r, p);
+        p = attention_sve_horner_step(pg, 0.5f, r, p);
+        p = attention_sve_horner_step(pg, 1.0f, r, p);
+        p = attention_sve_horner_step(pg, 1.0f, r, p);
+    }
+
+    const svuint32_t exp_bits = svlsl_n_u32_x(
+        pg,
+        svreinterpret_u32_s32(svadd_s32_x(pg, n, svdup_n_s32(127))),
+        23);
+    const svfloat32_t pow2 = svreinterpret_f32_u32(exp_bits);
+    const svfloat32_t out = svmul_f32_x(pg, p, pow2);
+    const svbool_t active = svcmpgt_n_f32(pg, x, kMinExpArg);
+    return svsel_f32(active, out, svdup_n_f32(0.0f));
+}
+
+template <int Order>
+float attention_sve_poly_exp_values_inplace(
+    float* values,
+    int begin,
+    int end,
+    float new_max) {
+    float sum = 0.0f;
+    const int vl = static_cast<int>(svcntw());
+    for (int col = begin; col < end; col += vl) {
+        const svbool_t pg = svwhilelt_b32(col, end);
+        const svfloat32_t score = svld1_f32(pg, values + col);
+        const svfloat32_t centered = svsub_f32_x(pg, score, svdup_n_f32(new_max));
+        const svfloat32_t exp_value = attention_sve_poly_exp_vec<Order>(pg, centered);
+        svst1_f32(pg, values + col, exp_value);
+        sum += svaddv_f32(pg, exp_value);
+    }
+    return sum;
+}
+
+svfloat32_t attention_sve_fexpa_exp2_vec(svbool_t pg, svfloat32_t x) {
+    constexpr float kMinExpArg = -87.33654475f;
+    constexpr float kInvLn2 = 1.4426950216293335f;
+    constexpr float kLn2Hi = 0.693145751953125f;
+    constexpr float kLn2Lo = 1.428606765330187e-06f;
+    constexpr float kShiftFexpa = 196735.0f;
+    constexpr float kC0 = 1.000003695487976f;
+    constexpr float kC1 = 0.5000003576278687f;
+
+    // FEXPA uses the low six fraction bits of z to construct the 2^(j/64)
+    // scale in hardware.  The large shift quantizes k to 1/64, leaving a
+    // tiny residual for the quadratic correction.
+    const svfloat32_t z_raw = svadd_f32_x(
+        pg,
+        svmul_f32_x(pg, x, svdup_n_f32(kInvLn2)),
+        svdup_n_f32(kShiftFexpa));
+    const svfloat32_t z = svsel_f32(pg, z_raw, svdup_n_f32(kShiftFexpa));
+    const svfloat32_t k = svsub_f32_x(pg, z, svdup_n_f32(kShiftFexpa));
+    svfloat32_t r = svsub_f32_x(pg, x, svmul_f32_x(pg, k, svdup_n_f32(kLn2Hi)));
+    r = svsub_f32_x(pg, r, svmul_f32_x(pg, k, svdup_n_f32(kLn2Lo)));
+
+    const svfloat32_t scale = svexpa_f32(svreinterpret_u32_f32(z));
+    const svfloat32_t poly = svmul_f32_x(
+        pg,
+        r,
+        svadd_f32_x(pg, svdup_n_f32(kC0), svmul_f32_x(pg, r, svdup_n_f32(kC1))));
+    const svfloat32_t out = svmul_f32_x(
+        pg,
+        scale,
+        svadd_f32_x(pg, svdup_n_f32(1.0f), poly));
+    const svbool_t active = svcmpgt_n_f32(pg, x, kMinExpArg);
+    return svsel_f32(active, out, svdup_n_f32(0.0f));
+}
+
+float attention_sve_fexpa_exp2_values_inplace(
+    float* values,
+    int begin,
+    int end,
+    float new_max) {
+    float sum = 0.0f;
+    const int vl = static_cast<int>(svcntw());
+    for (int col = begin; col < end; col += vl) {
+        const svbool_t pg = svwhilelt_b32(col, end);
+        const svfloat32_t score = svld1_f32(pg, values + col);
+        const svfloat32_t centered = svsub_f32_x(pg, score, svdup_n_f32(new_max));
+        const svfloat32_t exp_value = attention_sve_fexpa_exp2_vec(pg, centered);
+        svst1_f32(pg, values + col, exp_value);
+        sum += svaddv_f32(pg, exp_value);
+    }
+    return sum;
+}
+#endif
 
 void validate_sme_gemm_range(
     int m_begin,
@@ -506,7 +837,15 @@ void validate_ffn_args(const FfnSmeArgs& args) {
         if (args.tile_scratch_by_thread == nullptr) {
             throw std::invalid_argument("FfnSmeArgs tiled path missing thread scratch table");
         }
+        if (args.gate_pack_fusion && ffn_gate_impl_requires_sve(args.gate_impl)) {
+            throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
+        }
     }
+#if !FUXI_NOVA_ENABLE_SVE
+    if (ffn_gate_impl_requires_sve(args.gate_impl)) {
+        throw std::invalid_argument("SVE ffn_gate_impl requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+#endif
 }
 
 void validate_ffn_tile_scratch_table(ThreadTeam& team, const FfnSmeArgs& args) {
@@ -535,6 +874,18 @@ void validate_attention_core_args(const AttentionCoreSmeArgs& args) {
     if (args.odd_last_row_mask && args.shifted_last_row_mask == nullptr) {
         throw std::invalid_argument("AttentionCoreSmeArgs shifted mask is null");
     }
+    if (args.softmax_impl != AttentionSoftmaxImpl::ProdDouble && !args.use_flash_attention) {
+        throw std::invalid_argument(
+            "AttentionCoreSmeArgs non-default softmax implementation requires FlashAttention");
+    }
+#if !FUXI_NOVA_ENABLE_SVE
+    if (args.softmax_impl == AttentionSoftmaxImpl::SvePolyExp5 ||
+        args.softmax_impl == AttentionSoftmaxImpl::SvePolyExp7 ||
+        args.softmax_impl == AttentionSoftmaxImpl::SveFexpaExp2) {
+        throw std::invalid_argument(
+            "AttentionCoreSmeArgs SVE softmax implementation requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+#endif
 }
 
 void validate_attention_pipeline_args(const AttentionPipelineSmeArgs& args) {
@@ -741,6 +1092,14 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
     if (runtime.use_tiled_ffn && runtime.workspace.ffn_tile_scratch_by_thread == nullptr) {
         throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN missing scratch table");
     }
+    if (runtime.use_ffn_gate_pack_fusion && ffn_gate_impl_requires_sve(runtime.ffn_gate_impl)) {
+        throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
+    }
+#if !FUXI_NOVA_ENABLE_SVE
+    if (ffn_gate_impl_requires_sve(runtime.ffn_gate_impl)) {
+        throw std::invalid_argument("SVE ffn_gate_impl requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+#endif
     if (runtime.use_ffn_weight_prefetch && !runtime.use_ffn_weight_hbm_stage) {
         throw std::invalid_argument("DecoderOneStepSmeRuntime FFN weight prefetch requires staging");
     }
@@ -1143,6 +1502,192 @@ std::size_t flash_p_tile_a_packed_offset(int row, int col) {
            static_cast<std::size_t>(col % 2);
 }
 
+bool run_flash_softmax_row_prod_double(
+    int row,
+    int r,
+    int kb,
+    int tile_col_begin,
+    int tile_col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    double tile_max = -std::numeric_limits<double>::infinity();
+    for (int col = tile_col_begin; col < tile_col_end; ++col) {
+        const int c = col - kb;
+        tile_max = std::max(
+            tile_max,
+            static_cast<double>(bf16_to_f32(score_row[c])) *
+                static_cast<double>(kAttentionScale));
+    }
+
+    const double old_max = static_cast<double>(scratch.flash_row_max[r]);
+    const double old_sum = static_cast<double>(scratch.flash_row_sum[r]);
+    const double new_max = std::max(old_max, tile_max);
+    const double alpha =
+        old_sum == 0.0 ? 0.0 : std::exp(old_max - new_max);
+
+    float* acc_row =
+        scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+    if (alpha != 1.0) {
+        for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
+            acc_row[dim] = static_cast<float>(
+                static_cast<double>(acc_row[dim]) * alpha);
+        }
+    }
+
+    double new_sum = old_sum * alpha;
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    for (int col = tile_col_begin; col < tile_col_end; ++col) {
+        const int c = col - kb;
+        const double arg =
+            static_cast<double>(bf16_to_f32(score_row[c])) *
+                static_cast<double>(kAttentionScale) -
+            new_max;
+        const double value = std::exp(arg);
+        if (diag_row && (col % kSoftmaxDiagColStride) == 0) {
+            record_softmax_arg_sample(&timings.softmax_diag, row, col, arg);
+        }
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, c)] =
+            f32_to_bf16(static_cast<float>(value));
+        new_sum += value;
+    }
+
+    scratch.flash_row_max[r] = static_cast<float>(new_max);
+    scratch.flash_row_sum[r] = static_cast<float>(new_sum);
+    return true;
+}
+
+#if FUXI_NOVA_ENABLE_SVE
+template <int Order>
+bool run_flash_softmax_row_sve_poly(
+    int row,
+    int r,
+    int kb,
+    int tile_col_begin,
+    int tile_col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    const int local_begin = tile_col_begin - kb;
+    const int local_end = tile_col_end - kb;
+    float tile_max = -std::numeric_limits<float>::infinity();
+    for (int c = local_begin; c < local_end; ++c) {
+        const float score = bf16_to_f32(score_row[c]) * kAttentionScale;
+        scratch.softmax_scratch[c] = score;
+        tile_max = std::max(tile_max, score);
+    }
+
+    const float old_max = scratch.flash_row_max[r];
+    const float old_sum = scratch.flash_row_sum[r];
+    const float new_max = std::max(old_max, tile_max);
+    const float alpha =
+        old_sum == 0.0f ? 0.0f :
+        (Order == 5 ? attention_poly_exp5_scalar(old_max - new_max)
+                    : attention_poly_exp7_scalar(old_max - new_max));
+
+    float* acc_row =
+        scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+    if (alpha != 1.0f) {
+        for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
+            acc_row[dim] *= alpha;
+        }
+    }
+
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    if (diag_row) {
+        for (int col = tile_col_begin; col < tile_col_end; ++col) {
+            if ((col % kSoftmaxDiagColStride) == 0) {
+                const int c = col - kb;
+                record_softmax_arg_sample(
+                    &timings.softmax_diag,
+                    row,
+                    col,
+                    static_cast<double>(scratch.softmax_scratch[c] - new_max));
+            }
+        }
+    }
+
+    const float tile_sum = attention_sve_poly_exp_values_inplace<Order>(
+        scratch.softmax_scratch,
+        local_begin,
+        local_end,
+        new_max);
+    const float new_sum = old_sum * alpha + tile_sum;
+
+    for (int c = local_begin; c < local_end; ++c) {
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, c)] =
+            f32_to_bf16(scratch.softmax_scratch[c]);
+    }
+
+    scratch.flash_row_max[r] = new_max;
+    scratch.flash_row_sum[r] = new_sum;
+    return true;
+}
+
+bool run_flash_softmax_row_sve_fexpa_exp2(
+    int row,
+    int r,
+    int kb,
+    int tile_col_begin,
+    int tile_col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    const int local_begin = tile_col_begin - kb;
+    const int local_end = tile_col_end - kb;
+    float tile_max = -std::numeric_limits<float>::infinity();
+    for (int c = local_begin; c < local_end; ++c) {
+        const float score = bf16_to_f32(score_row[c]) * kAttentionScale;
+        scratch.softmax_scratch[c] = score;
+        tile_max = std::max(tile_max, score);
+    }
+
+    const float old_max = scratch.flash_row_max[r];
+    const float old_sum = scratch.flash_row_sum[r];
+    const float new_max = std::max(old_max, tile_max);
+    const float alpha =
+        old_sum == 0.0f ? 0.0f : attention_poly_exp5_scalar(old_max - new_max);
+
+    float* acc_row =
+        scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+    if (alpha != 1.0f) {
+        for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
+            acc_row[dim] *= alpha;
+        }
+    }
+
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    if (diag_row) {
+        for (int col = tile_col_begin; col < tile_col_end; ++col) {
+            if ((col % kSoftmaxDiagColStride) == 0) {
+                const int c = col - kb;
+                record_softmax_arg_sample(
+                    &timings.softmax_diag,
+                    row,
+                    col,
+                    static_cast<double>(scratch.softmax_scratch[c] - new_max));
+            }
+        }
+    }
+
+    const float tile_sum = attention_sve_fexpa_exp2_values_inplace(
+        scratch.softmax_scratch,
+        local_begin,
+        local_end,
+        new_max);
+    const float new_sum = old_sum * alpha + tile_sum;
+
+    for (int c = local_begin; c < local_end; ++c) {
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, c)] =
+            f32_to_bf16(scratch.softmax_scratch[c]);
+    }
+
+    scratch.flash_row_max[r] = new_max;
+    scratch.flash_row_sum[r] = new_sum;
+    return true;
+}
+#endif
+
 void run_attention_slice_flash(
     const AttentionCoreSmeArgs& args,
     bool masked,
@@ -1165,6 +1710,12 @@ void run_attention_slice_flash(
         args.output + attention_packed_index(window, head, 0, 0);
     const std::uint16_t zero = f32_to_bf16(0.0f);
     const bool detail_timing = args.detail_timing;
+    if (args.softmax_impl != AttentionSoftmaxImpl::ProdDouble) {
+#if !FUXI_NOVA_ENABLE_SVE
+        throw std::logic_error(
+            "SVE attention softmax requested but FUXI_NOVA_ENABLE_SVE=OFF");
+#endif
+    }
 
     if (masked) {
         for (int row = 0; row < StaticConfig::kWindowTokens; ++row) {
@@ -1290,51 +1841,64 @@ void run_attention_slice_flash(
 
                 const std::uint16_t* score_row =
                     scratch.s + static_cast<std::size_t>(r) * kFlashTileK;
-                double tile_max = -std::numeric_limits<double>::infinity();
-                for (int col = tile_col_begin; col < tile_col_end; ++col) {
-                    const int c = col - kb;
-                    tile_max = std::max(
-                        tile_max,
-                        static_cast<double>(bf16_to_f32(score_row[c])) *
-                            static_cast<double>(kAttentionScale));
+                switch (args.softmax_impl) {
+                    case AttentionSoftmaxImpl::ProdDouble:
+                        any_probability |= run_flash_softmax_row_prod_double(
+                            row,
+                            r,
+                            kb,
+                            tile_col_begin,
+                            tile_col_end,
+                            score_row,
+                            scratch,
+                            timings);
+                        break;
+                    case AttentionSoftmaxImpl::SvePolyExp5:
+#if FUXI_NOVA_ENABLE_SVE
+                        any_probability |= run_flash_softmax_row_sve_poly<5>(
+                            row,
+                            r,
+                            kb,
+                            tile_col_begin,
+                            tile_col_end,
+                            score_row,
+                            scratch,
+                            timings);
+                        break;
+#else
+                        throw std::logic_error("sve_poly_exp5 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+                    case AttentionSoftmaxImpl::SvePolyExp7:
+#if FUXI_NOVA_ENABLE_SVE
+                        any_probability |= run_flash_softmax_row_sve_poly<7>(
+                            row,
+                            r,
+                            kb,
+                            tile_col_begin,
+                            tile_col_end,
+                            score_row,
+                            scratch,
+                            timings);
+                        break;
+#else
+                        throw std::logic_error("sve_poly_exp7 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+                    case AttentionSoftmaxImpl::SveFexpaExp2:
+#if FUXI_NOVA_ENABLE_SVE
+                        any_probability |= run_flash_softmax_row_sve_fexpa_exp2(
+                            row,
+                            r,
+                            kb,
+                            tile_col_begin,
+                            tile_col_end,
+                            score_row,
+                            scratch,
+                            timings);
+                        break;
+#else
+                        throw std::logic_error("sve_fexpa_exp2 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
                 }
-
-                const double old_max = static_cast<double>(scratch.flash_row_max[r]);
-                const double old_sum = static_cast<double>(scratch.flash_row_sum[r]);
-                const double new_max = std::max(old_max, tile_max);
-                const double alpha =
-                    old_sum == 0.0 ? 0.0 : std::exp(old_max - new_max);
-
-                float* acc_row =
-                    scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
-                if (alpha != 1.0) {
-                    for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
-                        acc_row[dim] = static_cast<float>(
-                            static_cast<double>(acc_row[dim]) * alpha);
-                    }
-                }
-
-                double new_sum = old_sum * alpha;
-                const bool diag_row =
-                    (row % kSoftmaxDiagRowStride) == 0;
-                for (int col = tile_col_begin; col < tile_col_end; ++col) {
-                    const int c = col - kb;
-                    const double arg =
-                        static_cast<double>(bf16_to_f32(score_row[c])) *
-                            static_cast<double>(kAttentionScale) -
-                        new_max;
-                    const double value = std::exp(arg);
-                    if (diag_row && (col % kSoftmaxDiagColStride) == 0) {
-                        record_softmax_arg_sample(&timings.softmax_diag, row, col, arg);
-                    }
-                    scratch.p_packed[flash_p_tile_a_packed_offset(r, c)] =
-                        f32_to_bf16(static_cast<float>(value));
-                    new_sum += value;
-                    any_probability = true;
-                }
-
-                scratch.flash_row_max[r] = static_cast<float>(new_max);
-                scratch.flash_row_sum[r] = static_cast<float>(new_sum);
             }
             const auto softmax_end = Clock::now();
             if (detail_timing) {
@@ -1955,7 +2519,8 @@ FfnSmeTimings run_ffn_token_flow(
                             scratch.w3_out + static_cast<std::size_t>(row0) * args.ffn_hidden,
                             scratch_by_thread[tid],
                             args.m_block,
-                            args.ffn_hidden);
+                            args.ffn_hidden,
+                            args.gate_impl);
                         local.gate_ms += elapsed_ms(gate_begin, Clock::now());
 
                         const auto w2_begin = Clock::now();
@@ -1974,7 +2539,8 @@ FfnSmeTimings run_ffn_token_flow(
                     silu_gate_tile_inplace_bf16(
                         scratch.w1_gate,
                         scratch.w3_out,
-                        static_cast<std::size_t>(current_rows) * args.ffn_hidden);
+                        static_cast<std::size_t>(current_rows) * args.ffn_hidden,
+                        args.gate_impl);
                     local.gate_ms += elapsed_ms(gate_begin, Clock::now());
 
                     const auto w2_begin = Clock::now();
@@ -2040,10 +2606,11 @@ FfnSmeTimings run_ffn_token_flow(
     });
     timings.w3_ms = elapsed_ms(w3_begin, Clock::now());
 
-    timings.gate_ms = run_silu_gate_inplace_bf16(
+    timings.gate_ms = run_silu_gate_inplace_bf16_impl(
         args.w1_gate,
         args.w3_out,
         static_cast<std::size_t>(args.rows) * args.ffn_hidden,
+        args.gate_impl,
         team);
 
     const auto w2_begin = Clock::now();
@@ -2236,6 +2803,7 @@ AttentionPipelineSmeTimings run_attention_pipeline_window_major(
             use_flash_qkv_prepack,
             args.use_flash_kv_cache,
             args.attention_core_detail_timing,
+            args.attention_softmax_impl,
         },
         team,
         core_scratch.data());
@@ -2332,6 +2900,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.use_flash_qkv_prepack,
             args.use_flash_kv_cache,
             args.attention_core_detail_timing,
+            args.attention_softmax_impl,
         },
         team,
         gemm_scratch_by_thread,
@@ -2385,6 +2954,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.ffn_tile_rows,
             args.ffn_tile_scratch_by_thread,
             args.ffn_gate_pack_fusion,
+            args.ffn_gate_impl,
         },
         team,
         gemm_scratch_by_thread);
@@ -2442,6 +3012,8 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
             args.use_flash_kv_cache,
             args.attention_core_detail_timing,
             args.ffn_gate_pack_fusion,
+            args.attention_softmax_impl,
+            args.ffn_gate_impl,
         });
     validate_scratch_table(team, gemm_scratch_by_thread);
     validate_attention_pipeline_scratch_table(
@@ -2567,6 +3139,8 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
                 args.use_flash_kv_cache,
                 args.attention_core_detail_timing,
                 args.ffn_gate_pack_fusion,
+                args.attention_softmax_impl,
+                args.ffn_gate_impl,
             },
             team,
             gemm_scratch_by_thread,
@@ -2719,6 +3293,7 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             runtime.use_flash_kv_cache,
             runtime.use_attention_core_detail_timing,
             runtime.use_ffn_gate_pack_fusion,
+            runtime.ffn_gate_impl,
             runtime.use_ffn_weight_hbm_stage,
             workspace.ffn_weight_stage,
             runtime.use_ffn_weight_prefetch,
@@ -2727,6 +3302,7 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             runtime.use_attention_weight_hbm_stage,
             workspace.attention_weight_stage,
             workspace.attention_weight_stage_next,
+            runtime.attention_softmax_impl,
         },
         team,
         workspace.gemm_scratch_by_thread,

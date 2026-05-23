@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="920" viewBox="0 0 1480 920">
+<style>text{font-family:Arial,Helvetica,sans-serif;fill:#0f172a}.title{font-size:26px;font-weight:700}.sub{font-size:14px;fill:#475569}.label{font-size:15px;font-weight:700}.tiny{font-size:11px;fill:#475569}.small{font-size:12px;fill:#334155}</style>
+<rect width="100%" height="100%" fill="#fff"/>
+<text x="36" y="42" class="title">Phase6A FFN Gate SVE SiLU</text>
+<text x="36" y="68" class="sub">Rational is fastest but increases final DIDA error; SVE FEXPA keeps Phase5C-level accuracy while still cutting FFN gate sharply.</text>
+<text x="380.0" y="112" class="label" text-anchor="middle">8p wall avg</text>
+<line x1="80" y1="370" x2="680" y2="370" stroke="#334155"/>
+<line x1="80" y1="130" x2="80" y2="370" stroke="#334155"/>
+<line x1="76" y1="370.0" x2="680" y2="370.0" stroke="#e2e8f0"/>
+<text x="72" y="374.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="310.0" x2="680" y2="310.0" stroke="#e2e8f0"/>
+<text x="72" y="314.0" class="tiny" text-anchor="end">8</text>
+<line x1="76" y1="250.0" x2="680" y2="250.0" stroke="#e2e8f0"/>
+<text x="72" y="254.0" class="tiny" text-anchor="end">17</text>
+<line x1="76" y1="190.0" x2="680" y2="190.0" stroke="#e2e8f0"/>
+<text x="72" y="194.0" class="tiny" text-anchor="end">26</text>
+<line x1="76" y1="130.0" x2="680" y2="130.0" stroke="#e2e8f0"/>
+<text x="72" y="134.0" class="tiny" text-anchor="end">34</text>
+<rect x="152.2" y="152.0" width="111.1" height="218.0" fill="#64748b" rx="3"/>
+<text x="207.8" y="146.0" class="tiny" text-anchor="middle">30.88</text>
+<text x="207.8" y="388.0" class="tiny" text-anchor="middle">Phase5C main</text>
+<rect x="324.4" y="181.5" width="111.1" height="188.5" fill="#f97316" rx="3"/>
+<text x="380.0" y="175.5" class="tiny" text-anchor="middle">26.71</text>
+<text x="380.0" y="388.0" class="tiny" text-anchor="middle">SVE rational</text>
+<rect x="496.7" y="175.2" width="111.1" height="194.8" fill="#0891b2" rx="3"/>
+<text x="552.2" y="169.2" class="tiny" text-anchor="middle">27.59</text>
+<text x="552.2" y="388.0" class="tiny" text-anchor="middle">SVE FEXPA</text>
+<text x="672" y="144" class="tiny" text-anchor="end">s</text>
+<text x="1100.0" y="112" class="label" text-anchor="middle">FFN gate avg per block</text>
+<line x1="800" y1="370" x2="1400" y2="370" stroke="#334155"/>
+<line x1="800" y1="130" x2="800" y2="370" stroke="#334155"/>
+<line x1="796" y1="370.0" x2="1400" y2="370.0" stroke="#e2e8f0"/>
+<text x="792" y="374.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="310.0" x2="1400" y2="310.0" stroke="#e2e8f0"/>
+<text x="792" y="314.0" class="tiny" text-anchor="end">45</text>
+<line x1="796" y1="250.0" x2="1400" y2="250.0" stroke="#e2e8f0"/>
+<text x="792" y="254.0" class="tiny" text-anchor="end">90</text>
+<line x1="796" y1="190.0" x2="1400" y2="190.0" stroke="#e2e8f0"/>
+<text x="792" y="194.0" class="tiny" text-anchor="end">135</text>
+<line x1="796" y1="130.0" x2="1400" y2="130.0" stroke="#e2e8f0"/>
+<text x="792" y="134.0" class="tiny" text-anchor="end">180</text>
+<rect x="872.2" y="144.3" width="111.1" height="225.7" fill="#64748b" rx="3"/>
+<text x="927.8" y="138.3" class="tiny" text-anchor="middle">169.26</text>
+<text x="927.8" y="388.0" class="tiny" text-anchor="middle">Phase5C main</text>
+<rect x="1044.4" y="361.4" width="111.1" height="8.6" fill="#f97316" rx="3"/>
+<text x="1100.0" y="355.4" class="tiny" text-anchor="middle">6.44</text>
+<text x="1100.0" y="388.0" class="tiny" text-anchor="middle">SVE rational</text>
+<rect x="1216.7" y="347.5" width="111.1" height="22.5" fill="#0891b2" rx="3"/>
+<text x="1272.2" y="341.5" class="tiny" text-anchor="middle">16.88</text>
+<text x="1272.2" y="388.0" class="tiny" text-anchor="middle">SVE FEXPA</text>
+<text x="1392" y="144" class="tiny" text-anchor="end">ms</text>
+<text x="380.0" y="482" class="label" text-anchor="middle">FFN avg per block</text>
+<line x1="80" y1="740" x2="680" y2="740" stroke="#334155"/>
+<line x1="80" y1="500" x2="80" y2="740" stroke="#334155"/>
+<line x1="76" y1="740.0" x2="680" y2="740.0" stroke="#e2e8f0"/>
+<text x="72" y="744.0" class="tiny" text-anchor="end">0</text>
+<line x1="76" y1="680.0" x2="680" y2="680.0" stroke="#e2e8f0"/>
+<text x="72" y="684.0" class="tiny" text-anchor="end">150</text>
+<line x1="76" y1="620.0" x2="680" y2="620.0" stroke="#e2e8f0"/>
+<text x="72" y="624.0" class="tiny" text-anchor="end">300</text>
+<line x1="76" y1="560.0" x2="680" y2="560.0" stroke="#e2e8f0"/>
+<text x="72" y="564.0" class="tiny" text-anchor="end">450</text>
+<line x1="76" y1="500.0" x2="680" y2="500.0" stroke="#e2e8f0"/>
+<text x="72" y="504.0" class="tiny" text-anchor="end">600</text>
+<rect x="152.2" y="528.6" width="111.1" height="211.4" fill="#64748b" rx="3"/>
+<text x="207.8" y="522.6" class="tiny" text-anchor="middle">528.50</text>
+<text x="207.8" y="758.0" class="tiny" text-anchor="middle">Phase5C main</text>
+<rect x="324.4" y="589.0" width="111.1" height="151.0" fill="#f97316" rx="3"/>
+<text x="380.0" y="583.0" class="tiny" text-anchor="middle">377.49</text>
+<text x="380.0" y="758.0" class="tiny" text-anchor="middle">SVE rational</text>
+<rect x="496.7" y="576.8" width="111.1" height="163.2" fill="#0891b2" rx="3"/>
+<text x="552.2" y="570.8" class="tiny" text-anchor="middle">407.94</text>
+<text x="552.2" y="758.0" class="tiny" text-anchor="middle">SVE FEXPA</text>
+<text x="672" y="514" class="tiny" text-anchor="end">ms</text>
+<text x="1100.0" y="482" class="label" text-anchor="middle">1p final RMSE / ref std</text>
+<line x1="800" y1="740" x2="1400" y2="740" stroke="#334155"/>
+<line x1="800" y1="500" x2="800" y2="740" stroke="#334155"/>
+<line x1="796" y1="740.0" x2="1400" y2="740.0" stroke="#e2e8f0"/>
+<text x="792" y="744.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="680.0" x2="1400" y2="680.0" stroke="#e2e8f0"/>
+<text x="792" y="684.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="620.0" x2="1400" y2="620.0" stroke="#e2e8f0"/>
+<text x="792" y="624.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="560.0" x2="1400" y2="560.0" stroke="#e2e8f0"/>
+<text x="792" y="564.0" class="tiny" text-anchor="end">0</text>
+<line x1="796" y1="500.0" x2="1400" y2="500.0" stroke="#e2e8f0"/>
+<text x="792" y="504.0" class="tiny" text-anchor="end">0</text>
+<rect x="872.2" y="704.8" width="111.1" height="35.2" fill="#64748b" rx="3"/>
+<text x="927.8" y="698.8" class="tiny" text-anchor="middle">0.01</text>
+<text x="927.8" y="758.0" class="tiny" text-anchor="middle">Phase5C main</text>
+<rect x="1044.4" y="515.5" width="111.1" height="224.5" fill="#f97316" rx="3"/>
+<text x="1100.0" y="509.5" class="tiny" text-anchor="middle">0.06</text>
+<text x="1100.0" y="758.0" class="tiny" text-anchor="middle">SVE rational</text>
+<rect x="1216.7" y="704.8" width="111.1" height="35.2" fill="#0891b2" rx="3"/>
+<text x="1272.2" y="698.8" class="tiny" text-anchor="middle">0.01</text>
+<text x="1272.2" y="758.0" class="tiny" text-anchor="middle">SVE FEXPA</text>
+<text x="1392" y="514" class="tiny" text-anchor="end">%</text>
+<text x="36" y="820" class="small">8p wall avg: Phase5C 30.88s, rational 26.71s, FEXPA 27.59s. Rank max: rational 27.56s, FEXPA 28.01s.</text>
+<text x="36" y="842" class="small">Gate avg: Phase5C 169.3ms/block, rational 6.4ms/block, FEXPA 16.9ms/block.</text>
+<text x="36" y="864" class="small">Accuracy: FEXPA matches Phase5C-level RMSE; rational has about 6.4x larger RMSE and more absolute-error outliers.</text>
+</svg>

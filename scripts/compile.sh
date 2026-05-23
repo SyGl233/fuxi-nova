@@ -142,6 +142,22 @@ EOF
     fi
 fi
 
+if [[ "${ENABLE_SVE}" == "ON" ]]; then
+    if ! "${CXX_COMPILER}" -march="${SVE_MARCH}" -x c++ -E - < /dev/null > /dev/null; then
+        cat >&2 <<EOF
+error: selected C++ compiler does not accept -march=${SVE_MARCH}
+compiler: ${CXX_COMPILER}
+
+Fix suggestions:
+  1. source the HPCKit environment again, then rerun this script.
+  2. set FUXI_NOVA_CXX_COMPILER=/path/to/HPCKit/compiler/gcc/bin/g++
+  3. if using MPI, set FUXI_NOVA_USE_MPI_CXX=1 only after mpicxx passes:
+       mpicxx -march=${SVE_MARCH} -x c++ -E - < /dev/null >/dev/null
+EOF
+        exit 1
+    fi
+fi
+
 if [[ "$#" -gt 0 ]]; then
     TARGETS=("$@")
 elif [[ -n "${FUXI_NOVA_TARGETS:-}" ]]; then

@@ -160,6 +160,14 @@ if(FUXI_NOVA_ENABLE_SME)
     else()
         target_compile_definitions(fuxi_nova_model_sme PUBLIC FUXI_NOVA_ENABLE_FLASH_ATTENTION=0)
     endif()
+    if(FUXI_NOVA_ENABLE_SVE)
+        target_compile_definitions(fuxi_nova_model_sme PUBLIC FUXI_NOVA_ENABLE_SVE=1)
+        target_compile_options(fuxi_nova_model_sme PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-march=${FUXI_NOVA_SVE_MARCH}>
+        )
+    else()
+        target_compile_definitions(fuxi_nova_model_sme PUBLIC FUXI_NOVA_ENABLE_SVE=0)
+    endif()
     target_link_libraries(fuxi_nova_model_sme
         PUBLIC
             fuxi_nova_core
@@ -201,6 +209,11 @@ function(configure_fuxi_nova_bench target_name)
 
     if(FUXI_NOVA_ENABLE_SME)
         target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=1)
+        if(FUXI_NOVA_ENABLE_SVE)
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=1)
+        else()
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=0)
+        endif()
         if(FUXI_NOVA_ENABLE_FLASH_ATTENTION)
             target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_FLASH_ATTENTION=1)
         else()
@@ -268,6 +281,14 @@ function(configure_fuxi_nova_portable_bench target_name)
     target_compile_options(${target_name} PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O3>
     )
+    if(FUXI_NOVA_ENABLE_SVE)
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=1)
+        target_compile_options(${target_name} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-march=${FUXI_NOVA_SVE_MARCH}>
+        )
+    else()
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=0)
+    endif()
 endfunction()
 
 function(configure_fuxi_nova_app target_name)
@@ -284,6 +305,11 @@ function(configure_fuxi_nova_app target_name)
 
     if(FUXI_NOVA_ENABLE_SME)
         target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=1)
+        if(FUXI_NOVA_ENABLE_SVE)
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=1)
+        else()
+            target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SVE=0)
+        endif()
         if(FUXI_NOVA_ENABLE_FLASH_ATTENTION)
             target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_FLASH_ATTENTION=1)
         else()
@@ -296,7 +322,7 @@ function(configure_fuxi_nova_app target_name)
             target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_USE_OPENMP=0)
         endif()
     else()
-        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=0 FUXI_NOVA_ENABLE_FLASH_ATTENTION=0 FUXI_NOVA_USE_OPENMP=0)
+        target_compile_definitions(${target_name} PRIVATE FUXI_NOVA_ENABLE_SME=0 FUXI_NOVA_ENABLE_SVE=0 FUXI_NOVA_ENABLE_FLASH_ATTENTION=0 FUXI_NOVA_USE_OPENMP=0)
     endif()
 
     if(FUXI_NOVA_ENABLE_MPI)
@@ -339,6 +365,9 @@ endif()
 if(FUXI_NOVA_BUILD_BENCH)
     add_executable(memory_bandwidth_bench bench/memory_bandwidth_bench.cpp)
     configure_fuxi_nova_portable_bench(memory_bandwidth_bench)
+
+    add_executable(attention_softmax_bench bench/attention_softmax_bench.cpp)
+    configure_fuxi_nova_portable_bench(attention_softmax_bench)
 
     add_executable(sme_tail_padding_bench bench/sme_tail_padding_bench.cpp)
     configure_fuxi_nova_bench(sme_tail_padding_bench)

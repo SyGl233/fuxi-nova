@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="940" viewBox="0 0 1440 940">
+<defs>
+<style>
+.title{font:700 24px sans-serif;fill:#172033}
+.subtitle{font:13px sans-serif;fill:#475569}
+.axis{stroke:#334155;stroke-width:1.2}
+.grid{stroke:#cbd5e1;stroke-width:0.8;stroke-dasharray:4 5}
+.label{font:12px sans-serif;fill:#334155}
+.small{font:11px sans-serif;fill:#64748b}
+.legend{font:12px sans-serif;fill:#243044}
+</style>
+</defs>
+<text class="title" x="36.0" y="42.0" text-anchor="start">Phase 4C Patch GEMM K-blocking</text>
+<text class="subtitle" x="36.0" y="66.0" text-anchor="start">K-blocking keeps the active A-pack panel inside private L2 and removes the full-K Patch GEMM collapse.</text>
+<line x1="92.0" y1="124.0" x2="92.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="434.0" x2="93.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="434.0" x2="98.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="434.0" x2="632.0" y2="434.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="438.0" text-anchor="end">0s</text>
+<line x1="92.0" y1="372.0" x2="98.0" y2="372.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="372.0" x2="632.0" y2="372.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="376.0" text-anchor="end">1s</text>
+<line x1="92.0" y1="310.0" x2="98.0" y2="310.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="310.0" x2="632.0" y2="310.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="314.0" text-anchor="end">2s</text>
+<line x1="92.0" y1="248.0" x2="98.0" y2="248.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="248.0" x2="632.0" y2="248.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="252.0" text-anchor="end">3s</text>
+<line x1="92.0" y1="186.0" x2="98.0" y2="186.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="186.0" x2="632.0" y2="186.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="190.0" text-anchor="end">4s</text>
+<line x1="92.0" y1="124.0" x2="98.0" y2="124.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="124.0" x2="632.0" y2="124.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="128.0" text-anchor="end">5s</text>
+<line x1="92.0" y1="434.0" x2="632.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<text class="label" x="362.0" y="96.0" text-anchor="middle">whole-step wall saved vs full-K</text>
+<rect x="122.0" y="434.0" width="28.0" height="0.0" fill="#2563eb"/>
+<rect x="156.0" y="434.0" width="28.0" height="0.0" fill="#0f766e"/>
+<text class="small" x="153.0" y="456.0" text-anchor="middle">full-K</text>
+<rect x="212.0" y="379.7" width="28.0" height="54.3" fill="#2563eb"/>
+<text class="small" x="226.0" y="373.7" text-anchor="middle">0.9</text>
+<rect x="246.0" y="209.5" width="28.0" height="224.5" fill="#0f766e"/>
+<text class="small" x="260.0" y="203.5" text-anchor="middle">3.6</text>
+<text class="small" x="243.0" y="456.0" text-anchor="middle">K512</text>
+<rect x="302.0" y="387.4" width="28.0" height="46.6" fill="#2563eb"/>
+<text class="small" x="316.0" y="381.4" text-anchor="middle">0.8</text>
+<rect x="336.0" y="158.6" width="28.0" height="275.4" fill="#0f766e"/>
+<text class="small" x="350.0" y="152.6" text-anchor="middle">4.4</text>
+<text class="small" x="333.0" y="456.0" text-anchor="middle">K768</text>
+<rect x="392.0" y="384.5" width="28.0" height="49.5" fill="#2563eb"/>
+<text class="small" x="406.0" y="378.5" text-anchor="middle">0.8</text>
+<rect x="426.0" y="178.3" width="28.0" height="255.7" fill="#0f766e"/>
+<text class="small" x="440.0" y="172.3" text-anchor="middle">4.1</text>
+<text class="small" x="423.0" y="456.0" text-anchor="middle">K1024</text>
+<rect x="482.0" y="382.8" width="28.0" height="51.2" fill="#2563eb"/>
+<text class="small" x="496.0" y="376.8" text-anchor="middle">0.8</text>
+<rect x="516.0" y="183.6" width="28.0" height="250.4" fill="#0f766e"/>
+<text class="small" x="530.0" y="177.6" text-anchor="middle">4.0</text>
+<text class="small" x="513.0" y="456.0" text-anchor="middle">K1536</text>
+<rect x="572.0" y="397.7" width="28.0" height="36.3" fill="#2563eb"/>
+<text class="small" x="586.0" y="391.7" text-anchor="middle">0.6</text>
+<rect x="606.0" y="176.7" width="28.0" height="257.3" fill="#0f766e"/>
+<text class="small" x="620.0" y="170.7" text-anchor="middle">4.2</text>
+<text class="small" x="603.0" y="456.0" text-anchor="middle">K2048</text>
+<rect x="444.0" y="80.0" width="14.0" height="14.0" fill="#2563eb"/>
+<text class="legend" x="464.0" y="92.0" text-anchor="start">1p</text>
+<rect x="508.0" y="80.0" width="14.0" height="14.0" fill="#0f766e"/>
+<text class="legend" x="528.0" y="92.0" text-anchor="start">8p</text>
+<line x1="780.0" y1="124.0" x2="780.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="780.0" y1="434.0" x2="781.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="780.0" y1="434.0" x2="786.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="434.0" x2="1300.0" y2="434.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="438.0" text-anchor="end">0ms</text>
+<line x1="780.0" y1="372.0" x2="786.0" y2="372.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="372.0" x2="1300.0" y2="372.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="376.0" text-anchor="end">1200ms</text>
+<line x1="780.0" y1="310.0" x2="786.0" y2="310.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="310.0" x2="1300.0" y2="310.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="314.0" text-anchor="end">2400ms</text>
+<line x1="780.0" y1="248.0" x2="786.0" y2="248.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="248.0" x2="1300.0" y2="248.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="252.0" text-anchor="end">3600ms</text>
+<line x1="780.0" y1="186.0" x2="786.0" y2="186.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="186.0" x2="1300.0" y2="186.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="190.0" text-anchor="end">4800ms</text>
+<line x1="780.0" y1="124.0" x2="786.0" y2="124.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="124.0" x2="1300.0" y2="124.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="128.0" text-anchor="end">6000ms</text>
+<line x1="780.0" y1="434.0" x2="1300.0" y2="434.0" stroke="#334155" stroke-width="1.4"/>
+<text class="label" x="1040.0" y="96.0" text-anchor="middle">8p Patch DIDA-direct components</text>
+<rect x="814.0" y="432.8" width="46.0" height="1.2" fill="#0f766e"/>
+<rect x="814.0" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="814.0" y="403.0" width="46.0" height="29.4" fill="#2563eb"/>
+<rect x="814.0" y="171.5" width="46.0" height="231.5" fill="#dc2626"/>
+<text class="small" x="837.0" y="164.5" text-anchor="middle">5081</text>
+<text class="small" x="837.0" y="456.0" text-anchor="middle">full-K</text>
+<rect x="900.7" y="432.9" width="46.0" height="1.1" fill="#0f766e"/>
+<rect x="900.7" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="900.7" y="403.0" width="46.0" height="29.4" fill="#2563eb"/>
+<rect x="900.7" y="368.2" width="46.0" height="34.8" fill="#dc2626"/>
+<text class="small" x="923.7" y="361.2" text-anchor="middle">1274</text>
+<text class="small" x="923.7" y="456.0" text-anchor="middle">K512</text>
+<rect x="987.3" y="432.9" width="46.0" height="1.1" fill="#0f766e"/>
+<rect x="987.3" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="987.3" y="403.1" width="46.0" height="29.3" fill="#2563eb"/>
+<rect x="987.3" y="377.8" width="46.0" height="25.2" fill="#dc2626"/>
+<text class="small" x="1010.3" y="370.8" text-anchor="middle">1087</text>
+<text class="small" x="1010.3" y="456.0" text-anchor="middle">K768</text>
+<rect x="1074.0" y="432.9" width="46.0" height="1.1" fill="#0f766e"/>
+<rect x="1074.0" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="1074.0" y="403.0" width="46.0" height="29.4" fill="#2563eb"/>
+<rect x="1074.0" y="379.4" width="46.0" height="23.7" fill="#dc2626"/>
+<text class="small" x="1097.0" y="372.4" text-anchor="middle">1057</text>
+<text class="small" x="1097.0" y="456.0" text-anchor="middle">K1024</text>
+<rect x="1160.7" y="432.9" width="46.0" height="1.1" fill="#0f766e"/>
+<rect x="1160.7" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="1160.7" y="402.9" width="46.0" height="29.5" fill="#2563eb"/>
+<rect x="1160.7" y="380.8" width="46.0" height="22.1" fill="#dc2626"/>
+<text class="small" x="1183.7" y="373.8" text-anchor="middle">1029</text>
+<text class="small" x="1183.7" y="456.0" text-anchor="middle">K1536</text>
+<rect x="1247.3" y="432.9" width="46.0" height="1.1" fill="#0f766e"/>
+<rect x="1247.3" y="432.4" width="46.0" height="0.5" fill="#f59e0b"/>
+<rect x="1247.3" y="403.0" width="46.0" height="29.4" fill="#2563eb"/>
+<rect x="1247.3" y="376.8" width="46.0" height="26.2" fill="#dc2626"/>
+<text class="small" x="1270.3" y="369.8" text-anchor="middle">1107</text>
+<text class="small" x="1270.3" y="456.0" text-anchor="middle">K2048</text>
+<rect x="858.0" y="484.0" width="14.0" height="14.0" fill="#dc2626"/>
+<text class="legend" x="878.0" y="496.0" text-anchor="start">GEMM</text>
+<rect x="950.0" y="484.0" width="14.0" height="14.0" fill="#2563eb"/>
+<text class="legend" x="970.0" y="496.0" text-anchor="start">im2col</text>
+<rect x="1042.0" y="484.0" width="14.0" height="14.0" fill="#f59e0b"/>
+<text class="legend" x="1062.0" y="496.0" text-anchor="start">bias</text>
+<rect x="1134.0" y="484.0" width="14.0" height="14.0" fill="#0f766e"/>
+<text class="legend" x="1154.0" y="496.0" text-anchor="start">LN</text>
+<line x1="92.0" y1="586.0" x2="92.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="836.0" x2="93.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="92.0" y1="836.0" x2="98.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="836.0" x2="632.0" y2="836.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="840.0" text-anchor="end">0ms</text>
+<line x1="92.0" y1="786.0" x2="98.0" y2="786.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="786.0" x2="632.0" y2="786.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="790.0" text-anchor="end">140ms</text>
+<line x1="92.0" y1="736.0" x2="98.0" y2="736.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="736.0" x2="632.0" y2="736.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="740.0" text-anchor="end">280ms</text>
+<line x1="92.0" y1="686.0" x2="98.0" y2="686.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="686.0" x2="632.0" y2="686.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="690.0" text-anchor="end">420ms</text>
+<line x1="92.0" y1="636.0" x2="98.0" y2="636.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="636.0" x2="632.0" y2="636.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="640.0" text-anchor="end">560ms</text>
+<line x1="92.0" y1="586.0" x2="98.0" y2="586.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="98.0" y1="586.0" x2="632.0" y2="586.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="84.0" y="590.0" text-anchor="end">700ms</text>
+<line x1="92.0" y1="836.0" x2="632.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<text class="label" x="362.0" y="558.0" text-anchor="middle">Patch GEMM time after K-blocking</text>
+<circle cx="92.0" cy="750.6" r="4.5" fill="#2563eb" stroke="white" stroke-width="1.2"/>
+<text class="small" x="92.0" y="740.6" text-anchor="middle">239</text>
+<circle cx="227.0" cy="758.7" r="4.5" fill="#2563eb" stroke="white" stroke-width="1.2"/>
+<text class="small" x="227.0" y="748.7" text-anchor="middle">217</text>
+<circle cx="362.0" cy="763.9" r="4.5" fill="#2563eb" stroke="white" stroke-width="1.2"/>
+<text class="small" x="362.0" y="753.9" text-anchor="middle">202</text>
+<circle cx="497.0" cy="764.9" r="4.5" fill="#2563eb" stroke="white" stroke-width="1.2"/>
+<text class="small" x="497.0" y="754.9" text-anchor="middle">199</text>
+<circle cx="632.0" cy="761.7" r="4.5" fill="#2563eb" stroke="white" stroke-width="1.2"/>
+<text class="small" x="632.0" y="751.7" text-anchor="middle">208</text>
+<polyline points="92.0,750.6 227.0,758.7 362.0,763.9 497.0,764.9 632.0,761.7" fill="none" stroke="#2563eb" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="92.0" cy="595.5" r="4.5" fill="#0f766e" stroke="white" stroke-width="1.2"/>
+<text class="small" x="92.0" y="585.5" text-anchor="middle">673</text>
+<circle cx="227.0" cy="661.5" r="4.5" fill="#0f766e" stroke="white" stroke-width="1.2"/>
+<text class="small" x="227.0" y="651.5" text-anchor="middle">489</text>
+<circle cx="362.0" cy="672.4" r="4.5" fill="#0f766e" stroke="white" stroke-width="1.2"/>
+<text class="small" x="362.0" y="662.4" text-anchor="middle">458</text>
+<circle cx="497.0" cy="683.1" r="4.5" fill="#0f766e" stroke="white" stroke-width="1.2"/>
+<text class="small" x="497.0" y="673.1" text-anchor="middle">428</text>
+<circle cx="632.0" cy="655.1" r="4.5" fill="#0f766e" stroke="white" stroke-width="1.2"/>
+<text class="small" x="632.0" y="645.1" text-anchor="middle">507</text>
+<polyline points="92.0,595.5 227.0,661.5 362.0,672.4 497.0,683.1 632.0,655.1" fill="none" stroke="#0f766e" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round"/>
+<text class="label" x="92.0" y="860.0" text-anchor="middle">512</text>
+<text class="label" x="227.0" y="860.0" text-anchor="middle">768</text>
+<text class="label" x="362.0" y="860.0" text-anchor="middle">1024</text>
+<text class="label" x="497.0" y="860.0" text-anchor="middle">1536</text>
+<text class="label" x="632.0" y="860.0" text-anchor="middle">2048</text>
+<text class="label" x="362.0" y="890.0" text-anchor="middle">K_TILE</text>
+<line x1="452.0" y1="550.0" x2="490.0" y2="550.0" stroke="#2563eb" stroke-width="3.0"/>
+<text class="legend" x="500.0" y="555.0" text-anchor="start">1p</text>
+<line x1="542.0" y1="550.0" x2="580.0" y2="550.0" stroke="#0f766e" stroke-width="3.0"/>
+<text class="legend" x="590.0" y="555.0" text-anchor="start">8p</text>
+<line x1="780.0" y1="586.0" x2="780.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="780.0" y1="836.0" x2="781.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="780.0" y1="836.0" x2="786.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="836.0" x2="1300.0" y2="836.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="840.0" text-anchor="end">0KiB</text>
+<line x1="780.0" y1="786.0" x2="786.0" y2="786.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="786.0" x2="1300.0" y2="786.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="790.0" text-anchor="end">190KiB</text>
+<line x1="780.0" y1="736.0" x2="786.0" y2="736.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="736.0" x2="1300.0" y2="736.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="740.0" text-anchor="end">380KiB</text>
+<line x1="780.0" y1="686.0" x2="786.0" y2="686.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="686.0" x2="1300.0" y2="686.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="690.0" text-anchor="end">570KiB</text>
+<line x1="780.0" y1="636.0" x2="786.0" y2="636.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="636.0" x2="1300.0" y2="636.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="640.0" text-anchor="end">760KiB</text>
+<line x1="780.0" y1="586.0" x2="786.0" y2="586.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="786.0" y1="586.0" x2="1300.0" y2="586.0" stroke="#cbd5e1" stroke-width="0.8" stroke-dasharray="4 5"/>
+<text class="small" x="772.0" y="590.0" text-anchor="end">950KiB</text>
+<line x1="780.0" y1="836.0" x2="1300.0" y2="836.0" stroke="#334155" stroke-width="1.4"/>
+<line x1="780.0" y1="633.9" x2="1300.0" y2="633.9" stroke="#111827" stroke-width="1.8" stroke-dasharray="6 5"/>
+<text class="small" x="1296.0" y="626.9" text-anchor="end">private L2 768KiB</text>
+<text class="label" x="1040.0" y="558.0" text-anchor="middle">effective A-pack scratch per SME worker</text>
+<rect x="814.0" y="609.5" width="46.0" height="226.5" fill="#dc2626"/>
+<text class="small" x="837.0" y="602.5" text-anchor="middle">861</text>
+<text class="small" x="837.0" y="858.0" text-anchor="middle">full-K</text>
+<rect x="900.7" y="819.2" width="46.0" height="16.8" fill="#2563eb"/>
+<text class="small" x="923.7" y="812.2" text-anchor="middle">64</text>
+<text class="small" x="923.7" y="858.0" text-anchor="middle">K512</text>
+<rect x="987.3" y="810.7" width="46.0" height="25.3" fill="#2563eb"/>
+<text class="small" x="1010.3" y="803.7" text-anchor="middle">96</text>
+<text class="small" x="1010.3" y="858.0" text-anchor="middle">K768</text>
+<rect x="1074.0" y="802.3" width="46.0" height="33.7" fill="#2563eb"/>
+<text class="small" x="1097.0" y="795.3" text-anchor="middle">128</text>
+<text class="small" x="1097.0" y="858.0" text-anchor="middle">K1024</text>
+<rect x="1160.7" y="785.5" width="46.0" height="50.5" fill="#2563eb"/>
+<text class="small" x="1183.7" y="778.5" text-anchor="middle">192</text>
+<text class="small" x="1183.7" y="858.0" text-anchor="middle">K1536</text>
+<rect x="1247.3" y="768.6" width="46.0" height="67.4" fill="#2563eb"/>
+<text class="small" x="1270.3" y="761.6" text-anchor="middle">256</text>
+<text class="small" x="1270.3" y="858.0" text-anchor="middle">K2048</text>
+<text class="label" x="92.0" y="890.0" text-anchor="start">1p Patch GEMM: 1088 -&gt; 199 ms (5.5x), best K1536.</text>
+<text class="label" x="540.0" y="890.0" text-anchor="start">8p Patch GEMM: 4481 -&gt; 428 ms (10.5x), best K1536.</text>
+<text class="label" x="990.0" y="890.0" text-anchor="start">8p best wall: K768 = 41.26s, 4.44s saved.</text>
+<text class="small" x="92.0" y="916.0" text-anchor="start">After K-blocking, Patch Embed becomes im2col-dominated; next useful Patch optimization is direct im2col-to-A-panel fusion rather than more GEMM tuning.</text>
+</svg>

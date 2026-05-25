@@ -39,6 +39,54 @@ int sme_vl_fp32() {
 
 __arm_streaming
 inline
+svuint32_t round_f32_to_bf16_bits(svbool_t pg, svfloat32_t value) {
+    const svuint32_t bits = svreinterpret_u32_f32(value);
+    const svuint32_t lsb = svand_n_u32_x(pg, svlsr_n_u32_x(pg, bits, 16), 1U);
+    const svuint32_t bias = svadd_n_u32_x(pg, lsb, 0x7FFFU);
+    return svlsr_n_u32_x(pg, svadd_u32_x(pg, bits, bias), 16);
+}
+
+__arm_streaming
+inline
+svfloat32_t bf16_round_to_f32(svbool_t pg, svfloat32_t value) {
+    return svreinterpret_f32_u32(svlsl_n_u32_x(pg, round_f32_to_bf16_bits(pg, value), 16));
+}
+
+__arm_streaming
+inline
+svfloat32_t load_bf16_as_f32(svbool_t pg, const __bf16* src) {
+    const auto* raw = reinterpret_cast<const std::uint16_t*>(src);
+    const svuint32_t bf16 = svld1uh_u32(pg, raw);
+    return svreinterpret_f32_u32(svlsl_n_u32_x(pg, bf16, 16));
+}
+
+__arm_streaming
+inline
+void store_f32_as_bf16(svbool_t pg, __bf16* dst, svfloat32_t value) {
+    auto* raw = reinterpret_cast<std::uint16_t*>(dst);
+    svst1h_u32(pg, raw, round_f32_to_bf16_bits(pg, value));
+}
+
+__arm_streaming
+inline
+void store_fused_ffn_final(
+    svbool_t pg,
+    svfloat32_t ffn_value,
+    __bf16* output,
+    const __bf16* residual,
+    const float* residual_gate) {
+    if (residual != nullptr && residual_gate != nullptr) {
+        // Match the unfused path: W2 output is rounded to bf16 before gate2 residual.
+        const svfloat32_t branch = bf16_round_to_f32(pg, ffn_value);
+        const svfloat32_t residual_value = load_bf16_as_f32(pg, residual);
+        const svfloat32_t gate = svld1_f32(pg, residual_gate);
+        ffn_value = svmla_f32_x(pg, residual_value, gate, branch);
+    }
+    store_f32_as_bf16(pg, output, ffn_value);
+}
+
+__arm_streaming
+inline
 svfloat32_t horner_fma_n(svbool_t pg, float coeff, svfloat32_t r, svfloat32_t tail) {
     return svmla_f32_x(pg, svdup_n_f32(coeff), r, tail);
 }
@@ -492,6 +540,98 @@ void sme_gemm_kblocked_accum_worker_4za(
     }
 }
 
+__arm_streaming __arm_new("za")
+void sme_gemm_prepacked_a_kblocked_accum_worker_4za(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    int block_count,
+    const __bf16* a_packed,
+    const __bf16* b_packed,
+    __bf16* c,
+    int ldc,
+    float* c_accum) {
+    const int vl = svcntw();
+    const svbool_t pg_b16 = svptrue_b16();
+    const svbool_t ph_b16 = svwhilelt_b16(0, vl);
+    const svbool_t pg_f32 = svptrue_b32();
+
+    const std::size_t a_block_elems = static_cast<std::size_t>(m_block) * k;
+    const std::size_t c_accum_elems = static_cast<std::size_t>(m_block) * n;
+
+    for (int block = 0; block < block_count; ++block) {
+        const __bf16* a_block = a_packed + static_cast<std::size_t>(block) * a_block_elems;
+        __bf16* c_block = c + static_cast<std::size_t>(block) * m_block * ldc;
+
+        for (std::size_t idx = 0; idx < c_accum_elems; ++idx) {
+            c_accum[idx] = 0.0f;
+        }
+
+        for (int k0 = 0; k0 < k; k0 += k_tile) {
+            int kc = k - k0;
+            if (kc > k_tile) {
+                kc = k_tile;
+            }
+
+            for (int i = 0; i < m_block; i += 4 * vl) {
+                for (int j = 0; j < n; j += vl) {
+                    svzero_za();
+
+                    for (int kk = 0; kk < kc; kk += 2) {
+                        const std::size_t a_offset =
+                            static_cast<std::size_t>(k0 + kk) * m_block;
+                        const svbfloat16_t a0 =
+                            svld1_bf16(pg_b16, a_block + a_offset + 2 * (i + 0 * vl));
+                        const svbfloat16_t a1 =
+                            svld1_bf16(pg_b16, a_block + a_offset + 2 * (i + 1 * vl));
+                        const svbfloat16_t a2 =
+                            svld1_bf16(pg_b16, a_block + a_offset + 2 * (i + 2 * vl));
+                        const svbfloat16_t a3 =
+                            svld1_bf16(pg_b16, a_block + a_offset + 2 * (i + 3 * vl));
+                        const svbfloat16_t bv =
+                            svld1_bf16(pg_b16, b_packed + static_cast<std::size_t>(k0 + kk) * n + 2 * j);
+
+                        svmopa_za32_bf16_m(0, pg_b16, pg_b16, a0, bv);
+                        svmopa_za32_bf16_m(1, pg_b16, pg_b16, a1, bv);
+                        svmopa_za32_bf16_m(2, pg_b16, pg_b16, a2, bv);
+                        svmopa_za32_bf16_m(3, pg_b16, pg_b16, a3, bv);
+                    }
+
+                    for (int r = 0; r < vl; ++r) {
+                        const svfloat32_t row0 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 0, r);
+                        const svfloat32_t row1 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 1, r);
+                        const svfloat32_t row2 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 2, r);
+                        const svfloat32_t row3 = svread_hor_za32_f32_m(svundef_f32(), pg_b16, 3, r);
+
+                        float* acc0 = c_accum + static_cast<std::size_t>(i + 0 * vl + r) * n + j;
+                        float* acc1 = c_accum + static_cast<std::size_t>(i + 1 * vl + r) * n + j;
+                        float* acc2 = c_accum + static_cast<std::size_t>(i + 2 * vl + r) * n + j;
+                        float* acc3 = c_accum + static_cast<std::size_t>(i + 3 * vl + r) * n + j;
+
+                        svst1_f32(pg_f32, acc0, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc0), row0));
+                        svst1_f32(pg_f32, acc1, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc1), row1));
+                        svst1_f32(pg_f32, acc2, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc2), row2));
+                        svst1_f32(pg_f32, acc3, svadd_f32_m(pg_f32, svld1_f32(pg_f32, acc3), row3));
+                    }
+                }
+            }
+        }
+
+        for (int row = 0; row < m_block; ++row) {
+            for (int j = 0; j < n; j += vl) {
+                const svfloat32_t value =
+                    svld1_f32(pg_f32, c_accum + static_cast<std::size_t>(row) * n + j);
+                const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
+                svst1_bf16(
+                    ph_b16,
+                    c_block + static_cast<std::size_t>(row) * ldc + j,
+                    svuzp1_bf16(bf, bf));
+            }
+        }
+    }
+}
+
 __arm_streaming
 inline
 void store_gate_pair_groups_01(
@@ -544,7 +684,9 @@ void sme_ffn_fused4za_gate_a_pack_worker(
     __bf16* a_scratch,
     float* w1_colmajor,
     __bf16* gate_a_packed,
-    float* c_accum) {
+    float* c_accum,
+    const __bf16* residual,
+    const float* residual_gate) {
     const int vl = svcntw();
     const svbool_t pg_b16 = svptrue_b16();
     const svbool_t pg_f32 = svptrue_b32();
@@ -712,11 +854,20 @@ void sme_ffn_fused4za_gate_a_pack_worker(
             for (int j = 0; j < hidden; j += vl) {
                 const svfloat32_t value =
                     svld1_f32(pg_f32, c_accum + static_cast<std::size_t>(row) * hidden + j);
-                const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
-                svst1_bf16(
-                    ph_b16,
-                    output + static_cast<std::size_t>(m0 + row) * ldc + j,
-                    svuzp1_bf16(bf, bf));
+                if (residual == nullptr || residual_gate == nullptr) {
+                    const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
+                    svst1_bf16(
+                        ph_b16,
+                        output + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        svuzp1_bf16(bf, bf));
+                } else {
+                    store_fused_ffn_final(
+                        pg_f32,
+                        value,
+                        output + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        residual + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        residual_gate + j);
+                }
             }
         }
     }
@@ -740,7 +891,9 @@ void sme_ffn_fused2za_pair_gate_a_pack_worker(
     __bf16* a_scratch,
     float* w1_colmajor,
     __bf16* gate_a_packed,
-    float* c_accum) {
+    float* c_accum,
+    const __bf16* residual,
+    const float* residual_gate) {
     (void)w1_colmajor;
     const int vl = svcntw();
     const svbool_t pg_b16 = svptrue_b16();
@@ -857,11 +1010,20 @@ void sme_ffn_fused2za_pair_gate_a_pack_worker(
             for (int j = 0; j < hidden; j += vl) {
                 const svfloat32_t value =
                     svld1_f32(pg_f32, c_accum + static_cast<std::size_t>(row) * hidden + j);
-                const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
-                svst1_bf16(
-                    ph_b16,
-                    output + static_cast<std::size_t>(m0 + row) * ldc + j,
-                    svuzp1_bf16(bf, bf));
+                if (residual == nullptr || residual_gate == nullptr) {
+                    const svbfloat16_t bf = svcvt_bf16_f32_x(pg_b16, value);
+                    svst1_bf16(
+                        ph_b16,
+                        output + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        svuzp1_bf16(bf, bf));
+                } else {
+                    store_fused_ffn_final(
+                        pg_f32,
+                        value,
+                        output + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        residual + static_cast<std::size_t>(m0 + row) * ldc + j,
+                        residual_gate + j);
+                }
             }
         }
     }
@@ -1211,6 +1373,61 @@ void gemm_4za_kblocked_accum_packed_b_range(
         c_accum);
 }
 
+void gemm_4za_prepacked_a_kblocked_accum_packed_b(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_packed,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum) {
+    const auto* a_bf16 = reinterpret_cast<const __bf16*>(a_packed);
+    const auto* b_bf16 = reinterpret_cast<const __bf16*>(b_packed);
+    auto* c_bf16 = reinterpret_cast<__bf16*>(c);
+
+    sme_gemm_prepacked_a_kblocked_accum_worker_4za(
+        m_block,
+        n,
+        k,
+        k_tile,
+        1,
+        a_bf16,
+        b_bf16,
+        c_bf16,
+        ldc,
+        c_accum);
+}
+
+void gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    int block_count,
+    const std::uint16_t* a_packed_group,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum) {
+    const auto* a_bf16 = reinterpret_cast<const __bf16*>(a_packed_group);
+    const auto* b_bf16 = reinterpret_cast<const __bf16*>(b_packed);
+    auto* c_bf16 = reinterpret_cast<__bf16*>(c);
+
+    sme_gemm_prepacked_a_kblocked_accum_worker_4za(
+        m_block,
+        n,
+        k,
+        k_tile,
+        block_count,
+        a_bf16,
+        b_bf16,
+        c_bf16,
+        ldc,
+        c_accum);
+}
+
 void ffn_fused4za_gate_a_pack_range(
     int m_begin,
     int m_end,
@@ -1228,11 +1445,14 @@ void ffn_fused4za_gate_a_pack_range(
     std::uint16_t* a_scratch,
     float* w1_colmajor,
     std::uint16_t* gate_a_packed,
-    float* c_accum) {
+    float* c_accum,
+    const std::uint16_t* residual,
+    const float* residual_gate) {
     const auto* input_bf16 = reinterpret_cast<const __bf16*>(input);
     const auto* w1_bf16 = reinterpret_cast<const __bf16*>(w1_packed);
     const auto* w3_bf16 = reinterpret_cast<const __bf16*>(w3_packed);
     const auto* w2_bf16 = reinterpret_cast<const __bf16*>(w2_packed);
+    const auto* residual_bf16 = reinterpret_cast<const __bf16*>(residual);
     auto* output_bf16 = reinterpret_cast<__bf16*>(output);
     auto* a_scratch_bf16 = reinterpret_cast<__bf16*>(a_scratch);
     auto* gate_a_packed_bf16 = reinterpret_cast<__bf16*>(gate_a_packed);
@@ -1258,7 +1478,9 @@ void ffn_fused4za_gate_a_pack_range(
         a_scratch_bf16,
         w1_colmajor,
         gate_a_packed_bf16,
-        c_accum);
+        c_accum,
+        residual_bf16,
+        residual_gate);
 }
 
 void pack_a_2way_scratch_workspace(

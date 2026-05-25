@@ -586,10 +586,15 @@ struct ProjectionScratch {
     std::vector<std::uint16_t*> ptrs;
     std::size_t bytes_per_thread = 0;
 
-    ProjectionScratch(int threads, int m_block, int max_k) {
+    ProjectionScratch(int threads, int m_block, int max_k, int group_blocks = 1) {
         raw.resize(static_cast<std::size_t>(threads), nullptr);
         ptrs.resize(static_cast<std::size_t>(threads), nullptr);
-        const std::size_t bytes = static_cast<std::size_t>(m_block) * max_k * sizeof(std::uint16_t);
+        const int effective_group_blocks = std::max(1, group_blocks);
+        const std::size_t bytes =
+            static_cast<std::size_t>(m_block) *
+            max_k *
+            static_cast<std::size_t>(effective_group_blocks) *
+            sizeof(std::uint16_t);
         bytes_per_thread = bytes;
         for (int tid = 0; tid < threads; ++tid) {
             void* ptr = nullptr;
@@ -1172,6 +1177,8 @@ struct OneStepWorkspace {
     bool attention_weight_stage_config = false;
     bool patch_gemm_kblocked_config = false;
     int patch_gemm_k_tile_config = 0;
+    bool patch_im2col_pack_fusion_config = false;
+    int patch_im2col_pack_group_blocks_config = 1;
     HbmWorkspaceSlots hbm_slots;
 
     std::vector<float> embed;
@@ -1274,6 +1281,8 @@ struct OneStepWorkspace {
         bool attention_weight_stage,
         bool patch_gemm_kblocked,
         int patch_gemm_k_tile,
+        bool patch_im2col_pack_fusion,
+        int patch_im2col_pack_group_blocks,
         bool use_hbm_workspace,
         int requested_hbm_node)
         : hbm_workspace(use_hbm_workspace),
@@ -1291,6 +1300,8 @@ struct OneStepWorkspace {
           attention_weight_stage_config(attention_weight_stage),
           patch_gemm_kblocked_config(patch_gemm_kblocked),
           patch_gemm_k_tile_config(patch_gemm_k_tile),
+          patch_im2col_pack_fusion_config(patch_im2col_pack_fusion),
+          patch_im2col_pack_group_blocks_config(std::max(1, patch_im2col_pack_group_blocks)),
           embed(StaticConfig::kHidden),
           timestep_hidden0(StaticConfig::kHidden),
           timestep_activated(StaticConfig::kHidden),
@@ -1298,7 +1309,8 @@ struct OneStepWorkspace {
           block_adaln_silu(StaticConfig::kHidden),
           final_modulation(static_cast<std::size_t>(2) * StaticConfig::kHidden),
           final_silu(StaticConfig::kHidden),
-          patch_im2col(use_hbm_workspace ? 0 : static_cast<std::size_t>(StaticConfig::kTokens) * patch_k),
+          patch_im2col((use_hbm_workspace || patch_im2col_pack_fusion) ? 0 :
+                       static_cast<std::size_t>(StaticConfig::kTokens) * patch_k),
           const_im2col(static_cast<std::size_t>(StaticConfig::kTokens) * const_k),
           patch_gemm(use_hbm_workspace ? 0 : hidden_count()),
           const_gemm(use_hbm_workspace ? 0 : hidden_count()),
@@ -1344,7 +1356,11 @@ struct OneStepWorkspace {
                      StaticConfig::kDeconvKernel *
                      StaticConfig::kDeconvKernel),
           block_timings(StaticConfig::kBlocks),
-          gemm_scratch(threads, m_block, std::max(patch_k, StaticConfig::kFfnHidden)),
+          gemm_scratch(
+              threads,
+              m_block,
+              std::max(patch_k, StaticConfig::kFfnHidden),
+              patch_im2col_pack_fusion ? std::max(1, patch_im2col_pack_group_blocks) : 1),
           patch_gemm_accum_scratch(threads, m_block, StaticConfig::kHidden, patch_gemm_kblocked),
           rope_scratch(static_cast<std::size_t>(threads)),
           attention_scratch(static_cast<std::size_t>(threads)),
@@ -1407,8 +1423,10 @@ struct OneStepWorkspace {
                 StaticConfig::kDeconvKernel;
 
             // Phase 2B v2: 大块和 hidden 临时槽进入 HBM；h0 保留 DDR，避免长期占用热 HBM。
-            patch_im2col_ptr =
-                hbm_slots.u16_ptr(hbm_slots.slot_l0, 0, patch_im2col_elems, "patch_im2col");
+            if (!patch_im2col_pack_fusion) {
+                patch_im2col_ptr =
+                    hbm_slots.u16_ptr(hbm_slots.slot_l0, 0, patch_im2col_elems, "patch_im2col");
+            }
             fused_qkv_ptr =
                 hbm_slots.u16_ptr(hbm_slots.slot_l0, 0, fused_qkv_elems, "fused_qkv");
             const std::size_t attn_output_offset =
@@ -1744,7 +1762,9 @@ struct OneStepWorkspace {
                 StaticConfig::kDeconvKernel *
                 sizeof(std::uint16_t);
 
-            add_workspace_record(records, "patch_im2col_hbm_tensor", "HBM", "L0", hbm_node, patch_im2col_bytes, 0);
+            if (!patch_im2col_pack_fusion_config) {
+                add_workspace_record(records, "patch_im2col_hbm_tensor", "HBM", "L0", hbm_node, patch_im2col_bytes, 0);
+            }
             add_workspace_record(records, "fused_qkv_hbm_tensor", "HBM", "L0", hbm_node, fused_qkv_bytes, 0);
             add_workspace_record(records, "attn_packed_output_hbm_tensor", "HBM", "L0", hbm_node, packed_bytes, 0);
             add_workspace_record(records, "packed_q_hbm_tensor", "HBM", "L1", hbm_node, packed_bytes, 0);
@@ -1814,6 +1834,8 @@ struct OneStepWorkspace {
     int ffn_w2_tile_rows,
     bool ffn_fused,
     int ffn_fused_k_tile,
+    bool small_op_sve,
+    bool ffn_residual2_fusion,
     bool ffn_gate_pack,
     FfnGateImpl ffn_gate_impl,
     bool ffn_weight_stage,
@@ -1827,7 +1849,9 @@ struct OneStepWorkspace {
     bool attention_core_detail_timing,
     AttentionSoftmaxImpl attention_softmax_impl,
     bool patch_gemm_kblocked,
-    int patch_gemm_k_tile) {
+    int patch_gemm_k_tile,
+    bool patch_im2col_pack_fusion,
+    int patch_im2col_pack_group_blocks) {
     static fuxi_nova::model::sme::DecoderOneStepSmeWeights weights;
     weights = {};
     weights.model_buffers =
@@ -1944,6 +1968,8 @@ struct OneStepWorkspace {
     runtime.ffn_gate_impl = ffn_gate_impl;
     runtime.use_fused_ffn = ffn_fused;
     runtime.ffn_fused_k_tile = ffn_fused ? ffn_fused_k_tile : 0;
+    runtime.use_small_op_sve = small_op_sve;
+    runtime.use_ffn_residual2_fusion = ffn_residual2_fusion;
     runtime.use_ffn_weight_hbm_stage = ffn_weight_stage;
     runtime.use_ffn_weight_prefetch = ffn_weight_prefetch;
     runtime.use_ffn_weight_prefetch_async = ffn_weight_prefetch_async;
@@ -1956,6 +1982,8 @@ struct OneStepWorkspace {
     runtime.attention_softmax_impl = attention_softmax_impl;
     runtime.use_patch_gemm_kblocked = patch_gemm_kblocked;
     runtime.patch_gemm_k_tile = patch_gemm_k_tile;
+    runtime.use_patch_im2col_pack_fusion = patch_im2col_pack_fusion;
+    runtime.patch_im2col_pack_group_blocks = std::max(1, patch_im2col_pack_group_blocks);
     runtime.can_update_forcing = false;
     return runtime;
 }
@@ -1993,6 +2021,8 @@ struct AppConfig {
     bool ffn_tiled = true;
     bool ffn_fused = false;
     int ffn_fused_k_tile = 1024;
+    bool small_op_sve = false;
+    bool ffn_residual2_fusion = false;
     bool ffn_gate_pack = false;
     FfnGateImpl ffn_gate_impl = FfnGateImpl::ScalarSelected;
     bool ffn_weight_stage = false;
@@ -2007,6 +2037,8 @@ struct AppConfig {
     AttentionSoftmaxImpl attention_softmax_impl = AttentionSoftmaxImpl::ProdDouble;
     bool patch_gemm_kblocked = false;
     int patch_gemm_k_tile = 1536;
+    bool patch_im2col_pack_fusion = false;
+    int patch_im2col_pack_group_blocks = 1;
     bool hbm_workspace = false;
     bool memory_report = false;
     bool memory_detail = false;
@@ -2326,6 +2358,8 @@ void print_usage(const char* argv0) {
         << "  --ffn-w2-tile-rows N    Phase6B W2-only row tile, 0 means ffn-tile-rows; default: 0\n"
         << "  --ffn-fused 0|1         Phase6C-C fused streaming FFN worker; default: 0\n"
         << "  --ffn-fused-k-tile N    FFN hidden K tile for fused worker; default: 1024\n"
+        << "  --small-op-sve 0|1      Phase8A: use SVE residual-gate small-op path; default: 0\n"
+        << "  --ffn-residual2-fusion 0|1 Phase8A: fuse residual2 into fused FFN output; default: 0\n"
         << "  --ffn-gate-pack 0|1     Phase3B: write SiLU gate directly into W2 A-pack scratch; default: 0\n"
         << "  --ffn-gate-impl NAME    FFN SiLU gate impl: scalar_selected|fast_rational|sve_fast_rational|sve_fexpa; default: scalar_selected\n"
         << "  --ffn-weight-stage 0|1  Phase3C: stage current block packed FFN weights in HBM; default: 0\n"
@@ -2340,6 +2374,8 @@ void print_usage(const char* argv0) {
         << "  --attention-softmax-impl NAME FlashAttention softmax impl: prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2; default: prod_double\n"
         << "  --patch-gemm-kblocked 0|1 Phase4C-A: K-blocked Patch Embed GEMM; default: 0\n"
         << "  --patch-gemm-k-tile N  Phase4C-A K tile for Patch GEMM; default: 1536\n"
+        << "  --patch-im2col-pack-fusion 0|1 Phase9A: direct DIDA patch producer to SME A-pack; default: 0\n"
+        << "  --patch-im2col-pack-group-blocks N Phase9B: grouped m-blocks per fused Patch GEMM call; default: 1\n"
         << "  --hbm-workspace 0|1     Phase2B HBM workspace slots; default: 0\n"
         << "  --hbm-node N            HBM NUMA node; default: -1 auto from CPU affinity\n"
         << "  --hbm-node-base N       default: " << kHbmNodeBase << "\n"
@@ -2423,6 +2459,12 @@ AppConfig parse_args(int argc, char** argv) {
         } else if (key == "--ffn-fused-k-tile") {
             cfg.ffn_fused_k_tile =
                 std::max(1, parse_int(require_value("--ffn-fused-k-tile"), "--ffn-fused-k-tile"));
+        } else if (key == "--small-op-sve") {
+            cfg.small_op_sve =
+                parse_int(require_value("--small-op-sve"), "--small-op-sve") != 0;
+        } else if (key == "--ffn-residual2-fusion") {
+            cfg.ffn_residual2_fusion =
+                parse_int(require_value("--ffn-residual2-fusion"), "--ffn-residual2-fusion") != 0;
         } else if (key == "--ffn-gate-pack") {
             cfg.ffn_gate_pack = parse_int(require_value("--ffn-gate-pack"), "--ffn-gate-pack") != 0;
         } else if (key == "--ffn-gate-impl") {
@@ -2464,6 +2506,15 @@ AppConfig parse_args(int argc, char** argv) {
         } else if (key == "--patch-gemm-k-tile") {
             cfg.patch_gemm_k_tile =
                 std::max(1, parse_int(require_value("--patch-gemm-k-tile"), "--patch-gemm-k-tile"));
+        } else if (key == "--patch-im2col-pack-fusion") {
+            cfg.patch_im2col_pack_fusion =
+                parse_int(require_value("--patch-im2col-pack-fusion"),
+                          "--patch-im2col-pack-fusion") != 0;
+        } else if (key == "--patch-im2col-pack-group-blocks") {
+            cfg.patch_im2col_pack_group_blocks =
+                std::max(1,
+                         parse_int(require_value("--patch-im2col-pack-group-blocks"),
+                                   "--patch-im2col-pack-group-blocks"));
         } else if (key == "--hbm-workspace") {
             cfg.hbm_workspace = parse_int(require_value("--hbm-workspace"), "--hbm-workspace") != 0;
         } else if (key == "--hbm-node") {
@@ -2965,12 +3016,15 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
     int const_k,
     int m_block,
     bool patch_gemm_kblocked,
-    int patch_gemm_k_tile) {
+    int patch_gemm_k_tile,
+    bool patch_im2col_pack_fusion,
+    int patch_im2col_pack_group_blocks) {
     const auto print_one = [&](const char* label,
                                const fuxi_nova::model::sme::PatchEmbedSmeTimings& item,
                                int k,
                                bool use_kblocked,
-                               int k_tile) {
+                               int k_tile,
+                               bool pack_fusion) {
         constexpr double kMiB = 1024.0 * 1024.0;
         const double m = static_cast<double>(StaticConfig::kTokens);
         const double n = static_cast<double>(StaticConfig::kHidden);
@@ -2978,19 +3032,23 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
         const double gemm_gflop = 2.0 * m * n * kk / 1.0e9;
         const double gemm_gflops =
             item.gemm_ms > 0.0 ? gemm_gflop * 1000.0 / item.gemm_ms : 0.0;
-        const double im2col_mib =
+        const double logical_im2col_mib =
             static_cast<double>(StaticConfig::kTokens) *
             static_cast<double>(k) *
             static_cast<double>(sizeof(std::uint16_t)) / kMiB;
+        const double im2col_mib = pack_fusion ? 0.0 : logical_im2col_mib;
         const double hidden_mib =
             static_cast<double>(StaticConfig::kTokens) *
             static_cast<double>(StaticConfig::kHidden) *
             static_cast<double>(sizeof(std::uint16_t)) / kMiB;
         const int effective_scratch_k =
-            (use_kblocked && k_tile > 0 && k_tile < k) ? k_tile : k;
+            pack_fusion ? k : ((use_kblocked && k_tile > 0 && k_tile < k) ? k_tile : k);
+        const int effective_group_blocks =
+            pack_fusion ? std::max(1, patch_im2col_pack_group_blocks) : 1;
         const double scratch_kib =
             static_cast<double>(m_block) *
             static_cast<double>(effective_scratch_k) *
+            static_cast<double>(effective_group_blocks) *
             static_cast<double>(sizeof(std::uint16_t)) / 1024.0;
         const double component_sum =
             item.im2col_ms + item.gemm_ms + item.bias_ms + item.layernorm_ms;
@@ -3019,17 +3077,26 @@ AppConfig resolve_rank_asset_paths(AppConfig cfg) {
                   << " m_block=" << m_block
                   << " patch_gemm_kblocked=" << (use_kblocked ? 1 : 0)
                   << " patch_gemm_k_tile=" << (use_kblocked ? k_tile : 0)
+                  << " patch_im2col_pack_fusion=" << (pack_fusion ? 1 : 0)
+                  << " patch_im2col_pack_group_blocks=" << effective_group_blocks
                   << " gemm_gflop=" << gemm_gflop
                   << " gemm_gflops=" << gemm_gflops
                   << " im2col_write_mib=" << im2col_mib
+                  << " logical_im2col_mib=" << logical_im2col_mib
                   << " hidden_tensor_mib=" << hidden_mib
                   << " a_pack_scratch_kib=" << scratch_kib
                   << " private_l2_kib=768"
                   << "\n";
     };
 
-    print_one("patch_dida_direct", timings.patch, patch_k, patch_gemm_kblocked, patch_gemm_k_tile);
-    print_one("const_nchw", timings.const_embed, const_k, false, 0);
+    print_one(
+        "patch_dida_direct",
+        timings.patch,
+        patch_k,
+        patch_gemm_kblocked,
+        patch_gemm_k_tile,
+        patch_im2col_pack_fusion);
+    print_one("const_nchw", timings.const_embed, const_k, false, 0, false);
 }
 #endif
 
@@ -3300,6 +3367,8 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " ffn_w2_tile_rows=" << cfg.ffn_w2_tile_rows
               << " ffn_fused=" << (cfg.ffn_fused ? 1 : 0)
               << " ffn_fused_k_tile=" << cfg.ffn_fused_k_tile
+              << " small_op_sve=" << (cfg.small_op_sve ? 1 : 0)
+              << " ffn_residual2_fusion=" << (cfg.ffn_residual2_fusion ? 1 : 0)
               << " ffn_gate_pack=" << (cfg.ffn_gate_pack ? 1 : 0)
               << " ffn_gate_impl=" << ffn_gate_impl_name(cfg.ffn_gate_impl)
               << " ffn_weight_stage=" << (cfg.ffn_weight_stage ? 1 : 0)
@@ -3315,6 +3384,8 @@ void print_config(const AppConfig& cfg, const MpiSession& mpi) {
               << " attention_softmax_impl=" << attention_softmax_impl_name(cfg.attention_softmax_impl)
               << " patch_gemm_kblocked=" << (cfg.patch_gemm_kblocked ? 1 : 0)
               << " patch_gemm_k_tile=" << cfg.patch_gemm_k_tile
+              << " patch_im2col_pack_fusion=" << (cfg.patch_im2col_pack_fusion ? 1 : 0)
+              << " patch_im2col_pack_group_blocks=" << cfg.patch_im2col_pack_group_blocks
               << " repeat=" << cfg.repeat
               << " warmup=" << cfg.warmup << "\n";
 #if FUXI_NOVA_ENABLE_SME
@@ -3469,12 +3540,18 @@ int main(int argc, char** argv) {
                     "ffn_fused_k_tile must divide ffn_hidden and be a multiple of 2*svcntw");
             }
         }
+        if (cfg.ffn_residual2_fusion && !cfg.ffn_fused) {
+            throw std::invalid_argument("ffn_residual2_fusion requires ffn_fused=1");
+        }
         if (cfg.ffn_gate_pack &&
             (cfg.ffn_gate_impl == FfnGateImpl::SveFastRational ||
              cfg.ffn_gate_impl == FfnGateImpl::SveFexpa)) {
             throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
         }
 #if !FUXI_NOVA_ENABLE_SVE
+        if (cfg.small_op_sve) {
+            throw std::invalid_argument("small_op_sve requires FUXI_NOVA_ENABLE_SVE=ON");
+        }
         if (cfg.ffn_gate_impl == FfnGateImpl::SveFastRational ||
             cfg.ffn_gate_impl == FfnGateImpl::SveFexpa) {
             throw std::invalid_argument("SVE ffn_gate_impl requires FUXI_NOVA_ENABLE_SVE=ON");
@@ -3507,6 +3584,21 @@ int main(int argc, char** argv) {
              (cfg.patch_gemm_k_tile % 2) != 0)) {
             throw std::invalid_argument(
                 "patch_gemm_k_tile must be positive, even, and <= patch K");
+        }
+        if (cfg.patch_im2col_pack_fusion && !cfg.patch_gemm_kblocked) {
+            throw std::invalid_argument(
+                "patch_im2col_pack_fusion requires patch_gemm_kblocked=1");
+        }
+        if (cfg.patch_im2col_pack_group_blocks <= 0) {
+            throw std::invalid_argument("patch_im2col_pack_group_blocks must be positive");
+        }
+        if (!cfg.patch_im2col_pack_fusion && cfg.patch_im2col_pack_group_blocks != 1) {
+            throw std::invalid_argument(
+                "patch_im2col_pack_group_blocks > 1 requires patch_im2col_pack_fusion=1");
+        }
+        if (cfg.patch_im2col_pack_group_blocks > 16) {
+            throw std::invalid_argument(
+                "patch_im2col_pack_group_blocks is capped at 16 to avoid excessive per-thread scratch");
         }
 
         const auto input_begin = Clock::now();
@@ -3567,6 +3659,8 @@ int main(int argc, char** argv) {
             cfg.attention_weight_stage,
             cfg.patch_gemm_kblocked,
             cfg.patch_gemm_k_tile,
+            cfg.patch_im2col_pack_fusion,
+            cfg.patch_im2col_pack_group_blocks,
             cfg.hbm_workspace,
             cfg.hbm_node);
         std::vector<float> dida_output(dida_count, 0.0f);
@@ -3590,6 +3684,8 @@ int main(int argc, char** argv) {
                 cfg.ffn_w2_tile_rows,
                 cfg.ffn_fused,
                 cfg.ffn_fused_k_tile,
+                cfg.small_op_sve,
+                cfg.ffn_residual2_fusion,
                 cfg.ffn_gate_pack,
                 cfg.ffn_gate_impl,
                 cfg.ffn_weight_stage,
@@ -3603,7 +3699,9 @@ int main(int argc, char** argv) {
                 cfg.attention_core_detail_timing,
                 cfg.attention_softmax_impl,
                 cfg.patch_gemm_kblocked,
-                cfg.patch_gemm_k_tile);
+                cfg.patch_gemm_k_tile,
+                cfg.patch_im2col_pack_fusion,
+                cfg.patch_im2col_pack_group_blocks);
         runtime.can_update_forcing = false;
         RuntimeProgressContext runtime_progress{mpi.rank, app_begin, &team, 3500.0};
         if (cfg.progress) {
@@ -3736,7 +3834,9 @@ int main(int argc, char** argv) {
                     const_k,
                     cfg.m_block,
                     cfg.patch_gemm_kblocked,
-                    cfg.patch_gemm_k_tile);
+                    cfg.patch_gemm_k_tile,
+                    cfg.patch_im2col_pack_fusion,
+                    cfg.patch_im2col_pack_group_blocks);
             }
             if (cfg.block_detail) {
                 print_block_timing_detail(

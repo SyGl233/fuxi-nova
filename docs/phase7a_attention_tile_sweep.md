@@ -202,7 +202,7 @@ logs_nova/phase7-a/kv640-8p.log
 
 ```bash
 FUXI_NOVA_PHASE7A_RUN_1P_CHECK=1 \
-FUXI_NOVA_PHASE7A_CHECK_TILES="128 320" \
+FUXI_NOVA_PHASE7A_CHECK_TILES="320 640" \
 ./scripts/run_phase7a_attention_tile_sweep.sh
 ```
 
@@ -237,3 +237,90 @@ attention_core_timing_summary flash_skipped_pv_tiles_avg
 - `kv_tile=640`：退化为每个 Q tile 对完整 KV，一次 tile 的工作集最大，可能更接近 materialized 的 cache 压力。
 
 判断标准不是只看 Attention core wall，也要看最终 one-step wall。若最优 tile 只在 isolated core 中快，但全流程因 cache/HBM 干扰变慢，则不应接入默认路径。
+
+## 目标机结果
+
+日志：
+
+```text
+logs_nova/phase7-a/kv64-8p.log
+logs_nova/phase7-a/kv128-8p.log
+logs_nova/phase7-a/kv256-8p.log
+logs_nova/phase7-a/kv320-8p.log
+logs_nova/phase7-a/kv640-8p.log
+```
+
+结果图：
+
+![Phase7A KV tile sweep](figures/phase7a_attention_kv_tile_sweep.svg)
+
+汇总：
+
+| KV tile | 8p wall avg | rank range | block chain | Attention/block | Core wall | Softmax thread | Online exp/write | QK thread | PV thread | FFN/block | KV tiles | active/skipped |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | `26.538s` | `26.393-26.649s` | `24.774s` | `427.110ms` | `284.561ms` | `221.382ms` | `219.866ms` | `10.630ms` | `19.124ms` | `329.753ms` | `153600` | `150144/3456` |
+| 128 | `25.560s` | `25.456-25.649s` | `23.797s` | `393.668ms` | `250.538ms` | `198.893ms` | `197.524ms` | `10.757ms` | `15.229ms` | `331.026ms` | `76800` | `75264/1536` |
+| 256 | `25.102s` | `25.003-25.145s` | `23.330s` | `377.409ms` | `233.564ms` | `188.281ms` | `186.952ms` | `11.036ms` | `12.907ms` | `331.633ms` | `46080` | `45312/768` |
+| 320 | `24.771s` | `24.520-24.858s` | `22.978s` | `368.754ms` | `225.446ms` | `182.554ms` | `181.242ms` | `10.530ms` | `11.968ms` | `328.656ms` | `30720` | `30336/384` |
+| 640 | `24.553s` | `24.412-24.690s` | `22.808s` | `365.551ms` | `222.843ms` | `176.650ms` | `175.262ms` | `12.688ms` | `11.540ms` | `325.707ms` | `15360` | `15360/0` |
+
+所有 8p 日志都满足：
+
+```text
+nonfinite_dida_output=0
+同一日志内各 rank checksum 一致
+```
+
+但本轮没有开启最终 reference dump 对拍，因此 checksum 只能证明 rank 间确定性，不能单独证明与 Stage10-C 参考输出的误差。不同 KV tile 的 checksum 不同是预期现象：online softmax 的 tile 切分改变了 max/sum rescale 和 `P@V` partial accumulation 的顺序，BF16 输入、FP32 累加和 fast exp 近似会产生小的非结合性差异。
+
+补充 1p final reference check 日志：
+
+```text
+logs_nova/phase7-a/kv320-1p-check.log
+logs_nova/phase7-a/kv640-1p-check.log
+```
+
+性能汇总：
+
+| KV tile | 1p wall | block chain | Attention/block | Core wall | Softmax thread | QK thread | PV thread | FFN/block |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 320 | `22.187s` | `21.052s` | `350.028ms` | `218.384ms` | `177.406ms` | `10.576ms` | `12.383ms` | `289.695ms` |
+| 640 | `21.970s` | `20.819s` | `343.050ms` | `211.125ms` | `170.587ms` | `11.098ms` | `11.497ms` | `288.472ms` |
+
+最终 DIDA 输出对 Stage10-C reference dump：
+
+| KV tile | nonfinite | checksum | max abs | mean abs | RMSE | RMSE/ref std | mean rel |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 320 | `0` | `3247748041.652612` | `882.718750` | `0.538579` | `3.667685` | `0.008931153%` | `4.764870%` |
+| 640 | `0` | `3247754114.622570` | `882.718750` | `0.536205` | `3.659154` | `0.008910378%` | `4.497604%` |
+
+解读：
+
+- `kv_tile=320` 和 `640` 都通过最终输出对拍，没有 NaN/Inf。
+- `kv_tile=640` 在 1p 下也略快：wall `22.187s -> 21.970s`，约 `0.217s`，Attention/block `350.028ms -> 343.050ms`。
+- `kv_tile=640` 的最终误差也略小：`rmse/ref_std=0.008910378%`，与 Phase6C-D 最佳路径约 `0.009%` 的量级一致。
+- 因此 8p 性能结论不是以错误数值换来的；`640` 可以作为当前最佳 FlashAttention KV tile。
+
+## 结果判断
+
+核心结论：
+
+- `kv_tile=640` 是本轮最快配置，8p wall `24.553s`，相比默认 `128` 的 `25.560s` 快 `1.007s`，约 `3.94%`。
+- Attention/block 从 `393.668ms` 降到 `365.551ms`，约 `7.14%`；Attention core wall 从 `250.538ms` 降到 `222.843ms`，约 `11.05%`。
+- 收益几乎全部来自 softmax/PV tile loop 减少：softmax thread 从 `198.893ms` 降到 `176.650ms`，PV thread 从 `15.229ms` 降到 `11.540ms`。
+- QK thread 反而从 `10.757ms` 升到 `12.688ms`，说明大 KV tile 的 QK GEMM 形状并非更快；只是 QK 本身占比太小，softmax/PV loop 收益更大。
+- masked 空 tile skip 是正确的，但不是主要收益来源。`kv_tile=64` 虽然 skip 了 `3456` 个 tile，仍然最慢；`kv_tile=640` 完全没有 tile-level skip，却最快。
+
+为什么 `640` 没有破坏 FlashAttention 的动机：
+
+- 本模型 window 只有 `640` padded tokens，Q tile 仍是 `128`。
+- `S/P` 的活跃 tile 是 `[128,640]`，不是完整 `[640,640]`。
+- 粗略估算：`S[128,640]` 约 `160KiB`，`P[128,640]` 约 `160KiB`，K/V packed cache 共约 `160KiB`，再加 `O_acc[128,64]` 约 `32KiB`，主活跃集仍接近单核 `768KiB L2` 可容纳范围。
+- 因此在 FuXi 这个固定窗口规模下，减少 tile 数比进一步拆小 KV 更重要。
+
+建议：
+
+- 当前 best stack 建议显式设置 `FUXI_NOVA_FLASH_KV_TILE=640`。
+- C++ 和通用脚本默认值可以暂时保留 `128`，因为 `128` 是历史兼容路径；后续如果希望默认就是最佳性能路径，再单独做一次默认值切换。
+- `kv_tile=320` 与 `640` 的 8p wall 只差 `0.218s`，可以作为保守备选。但当前 1p correctness 和 8p sweep 都支持优先使用 `640`。
+- 不建议继续研究更小 tile。`64/128/256` 的趋势已经说明当前瓶颈不是 KV tile cache 容量，而是 online softmax 和 tile loop 的重复开销。

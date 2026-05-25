@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="460" viewBox="0 0 900 460">
+  <rect width="900" height="460" fill="#f8fafc"/>
+  <text x="42" y="42" font-family="Arial, sans-serif" font-size="24" font-weight="700" fill="#0f172a">Phase9A Patch im2col-to-A-pack fusion</text>
+  <text x="42" y="70" font-family="Arial, sans-serif" font-size="14" fill="#475569">Fusion eliminates the 1050.7 MiB logical patch_im2col tensor and improves Patch Embed, while 8p wall is dominated by block-chain noise.</text>
+
+  <text x="70" y="118" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Patch Embed time</text>
+  <text x="510" y="118" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Logical workspace</text>
+
+  <line x1="82" y1="330" x2="420" y2="330" stroke="#cbd5e1" stroke-width="1"/>
+  <line x1="82" y1="260" x2="420" y2="260" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="82" y1="190" x2="420" y2="190" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="82" y1="120" x2="420" y2="120" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="46" y="334" font-family="Arial, sans-serif" font-size="12" fill="#64748b">0ms</text>
+  <text x="40" y="264" font-family="Arial, sans-serif" font-size="12" fill="#64748b">400</text>
+  <text x="40" y="194" font-family="Arial, sans-serif" font-size="12" fill="#64748b">800</text>
+  <text x="34" y="124" font-family="Arial, sans-serif" font-size="12" fill="#64748b">1200</text>
+
+  <rect x="110" y="220.3" width="54" height="109.7" rx="5" fill="#2563eb"/>
+  <rect x="172" y="236.4" width="54" height="93.6" rx="5" fill="#06b6d4"/>
+  <text x="137" y="211" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">626.8</text>
+  <text x="199" y="227" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">534.9</text>
+  <text x="168" y="356" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#475569">1p</text>
+
+  <rect x="282" y="165.1" width="54" height="164.9" rx="5" fill="#2563eb"/>
+  <rect x="344" y="192.1" width="54" height="137.9" rx="5" fill="#06b6d4"/>
+  <text x="309" y="156" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">942.8</text>
+  <text x="371" y="183" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">787.8</text>
+  <text x="340" y="356" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#475569">8p avg</text>
+
+  <rect x="108" y="382" width="14" height="14" rx="2" fill="#2563eb"/>
+  <text x="130" y="394" font-family="Arial, sans-serif" font-size="13" fill="#334155">base</text>
+  <rect x="184" y="382" width="14" height="14" rx="2" fill="#06b6d4"/>
+  <text x="206" y="394" font-family="Arial, sans-serif" font-size="13" fill="#334155">fusion</text>
+  <text x="82" y="415" font-family="Arial, sans-serif" font-size="13" fill="#0f172a">Patch total: 1p -14.7%, 8p -16.4%</text>
+
+  <line x1="520" y1="330" x2="840" y2="330" stroke="#cbd5e1" stroke-width="1"/>
+  <line x1="520" y1="260" x2="840" y2="260" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="520" y1="190" x2="840" y2="190" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="520" y1="120" x2="840" y2="120" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="466" y="334" font-family="Arial, sans-serif" font-size="12" fill="#64748b">0 MiB</text>
+  <text x="472" y="264" font-family="Arial, sans-serif" font-size="12" fill="#64748b">4000</text>
+  <text x="472" y="194" font-family="Arial, sans-serif" font-size="12" fill="#64748b">8000</text>
+  <text x="466" y="124" font-family="Arial, sans-serif" font-size="12" fill="#64748b">12000</text>
+
+  <rect x="548" y="176.4" width="54" height="153.6" rx="5" fill="#7c3aed"/>
+  <rect x="610" y="194.8" width="54" height="135.2" rx="5" fill="#14b8a6"/>
+  <text x="575" y="166" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">8777</text>
+  <text x="637" y="185" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">7727</text>
+  <text x="606" y="356" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#475569">workspace logical</text>
+
+  <rect x="722" y="184.9" width="54" height="145.1" rx="5" fill="#7c3aed"/>
+  <rect x="784" y="203.3" width="54" height="126.7" rx="5" fill="#14b8a6"/>
+  <text x="749" y="175" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">8290</text>
+  <text x="811" y="194" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#0f172a">7240</text>
+  <text x="780" y="356" font-family="Arial, sans-serif" font-size="12" text-anchor="middle" fill="#475569">HBM logical</text>
+
+  <rect x="548" y="382" width="14" height="14" rx="2" fill="#7c3aed"/>
+  <text x="570" y="394" font-family="Arial, sans-serif" font-size="13" fill="#334155">base</text>
+  <rect x="624" y="382" width="14" height="14" rx="2" fill="#14b8a6"/>
+  <text x="646" y="394" font-family="Arial, sans-serif" font-size="13" fill="#334155">fusion</text>
+  <text x="520" y="415" font-family="Arial, sans-serif" font-size="13" fill="#0f172a">Logical accounting: -1050.7 MiB; physical HBM slot capacity unchanged.</text>
+</svg>

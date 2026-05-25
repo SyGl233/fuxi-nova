@@ -67,6 +67,8 @@ Environment overrides:
   FUXI_NOVA_FFN_W2_TILE_ROWS   default: 0; Phase6B W2-only row blocking, 0 means FFN_TILE_ROWS
   FUXI_NOVA_FFN_FUSED          default: 0; Phase6C-C fused streaming FFN worker
   FUXI_NOVA_FFN_FUSED_K_TILE   default: 1024
+  FUXI_NOVA_SMALL_OP_SVE       default: 0; Phase8A SVE residual-gate small operator path
+  FUXI_NOVA_FFN_RESIDUAL2_FUSION default: 0; Phase8A fuse residual2 into fused FFN output
   FUXI_NOVA_FUSED_FFN_GATE     default: poly5 when FFN_FUSED=1, else fast_rational; fast_rational|poly5
   FUXI_NOVA_FUSED_FFN_ZA       default: 4za_alt; 4za_alt|2za_pair
   FUXI_NOVA_FFN_GATE_PACK      default: 0; Phase3B direct SiLU gate -> W2 A-pack scratch
@@ -83,6 +85,8 @@ Environment overrides:
   FUXI_NOVA_ATTENTION_SOFTMAX_IMPL default: prod_double; prod_double|sve_poly_exp5|sve_poly_exp7|sve_fexpa_exp2
   FUXI_NOVA_PATCH_GEMM_KBLOCKED default: 0; Phase4C-A K-blocked Patch Embed GEMM
   FUXI_NOVA_PATCH_GEMM_K_TILE  default: 1536
+  FUXI_NOVA_PATCH_IM2COL_PACK_FUSION default: 0; Phase9A direct patch producer -> SME A-pack
+  FUXI_NOVA_PATCH_IM2COL_PACK_GROUP_BLOCKS default: 1; Phase9B grouped m-blocks per fused Patch GEMM call
   FUXI_NOVA_HBM_WORKSPACE      default: 0; Phase2B HBM workspace slots
   FUXI_NOVA_HBM_NODE           default: -1; auto from each rank CPU affinity
   FUXI_NOVA_HBM_NODE_BASE      default: 16
@@ -153,6 +157,8 @@ FFN_TILE_ROWS="${FUXI_NOVA_FFN_TILE_ROWS:-512}"
 FFN_W2_TILE_ROWS="${FUXI_NOVA_FFN_W2_TILE_ROWS:-0}"
 FFN_FUSED="${FUXI_NOVA_FFN_FUSED:-0}"
 FFN_FUSED_K_TILE="${FUXI_NOVA_FFN_FUSED_K_TILE:-1024}"
+SMALL_OP_SVE="${FUXI_NOVA_SMALL_OP_SVE:-0}"
+FFN_RESIDUAL2_FUSION="${FUXI_NOVA_FFN_RESIDUAL2_FUSION:-0}"
 FUSED_FFN_GATE="${FUXI_NOVA_FUSED_FFN_GATE:-}"
 FUSED_FFN_ZA="${FUXI_NOVA_FUSED_FFN_ZA:-}"
 FFN_GATE_PACK="${FUXI_NOVA_FFN_GATE_PACK:-0}"
@@ -169,6 +175,8 @@ ATTENTION_CORE_DETAIL_TIMING="${FUXI_NOVA_ATTENTION_CORE_DETAIL_TIMING:-0}"
 ATTENTION_SOFTMAX_IMPL="${FUXI_NOVA_ATTENTION_SOFTMAX_IMPL:-prod_double}"
 PATCH_GEMM_KBLOCKED="${FUXI_NOVA_PATCH_GEMM_KBLOCKED:-0}"
 PATCH_GEMM_K_TILE="${FUXI_NOVA_PATCH_GEMM_K_TILE:-1536}"
+PATCH_IM2COL_PACK_FUSION="${FUXI_NOVA_PATCH_IM2COL_PACK_FUSION:-0}"
+PATCH_IM2COL_PACK_GROUP_BLOCKS="${FUXI_NOVA_PATCH_IM2COL_PACK_GROUP_BLOCKS:-1}"
 HBM_WORKSPACE="${FUXI_NOVA_HBM_WORKSPACE:-0}"
 HBM_NODE="${FUXI_NOVA_HBM_NODE:--1}"
 HBM_NODE_BASE="${FUXI_NOVA_HBM_NODE_BASE:-16}"
@@ -193,6 +201,7 @@ FLASH_QKV_PREPACK="$(normalize_flag "${FLASH_QKV_PREPACK}")"
 FLASH_KV_CACHE="$(normalize_flag "${FLASH_KV_CACHE}")"
 ATTENTION_CORE_DETAIL_TIMING="$(normalize_flag "${ATTENTION_CORE_DETAIL_TIMING}")"
 PATCH_GEMM_KBLOCKED="$(normalize_flag "${PATCH_GEMM_KBLOCKED}")"
+PATCH_IM2COL_PACK_FUSION="$(normalize_flag "${PATCH_IM2COL_PACK_FUSION}")"
 FFN_FUSED="$(normalize_flag "${FFN_FUSED}")"
 FFN_GATE_PACK="$(normalize_flag "${FFN_GATE_PACK}")"
 FFN_WEIGHT_STAGE="$(normalize_flag "${FFN_WEIGHT_STAGE}")"
@@ -357,7 +366,7 @@ run_one_step_mpi() {
     echo "mpi_init_debug=${MPI_INIT_DEBUG}"
     echo "omp_proc_bind=${OMP_PROC_BIND:-close} omp_places=${OMP_PLACES:-cores} omp_dynamic=${OMP_DYNAMIC:-false} omp_max_active_levels=${OMP_MAX_ACTIVE_LEVELS:-1}"
     echo "mpi_extra_args=${MPI_EXTRA_ARGS_STRING:-<none>}"
-    echo "repeat=${REPEAT} warmup=${WARMUP} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS} ffn_w2_tile_rows=${FFN_W2_TILE_ROWS} ffn_fused=${FFN_FUSED} ffn_fused_k_tile=${FFN_FUSED_K_TILE} fused_ffn_gate=${FUSED_FFN_GATE} fused_ffn_za=${FUSED_FFN_ZA} ffn_gate_pack=${FFN_GATE_PACK} ffn_gate_impl=${FFN_GATE_IMPL} ffn_weight_stage=${FFN_WEIGHT_STAGE} ffn_weight_prefetch=${FFN_WEIGHT_PREFETCH} ffn_weight_prefetch_async=${FFN_WEIGHT_PREFETCH_ASYNC} attention_weight_stage=${ATTENTION_WEIGHT_STAGE} flash_attention=${FLASH_ATTENTION} flash_qkv_prepack=${FLASH_QKV_PREPACK} flash_kv_cache=${FLASH_KV_CACHE} flash_kv_tile=${FLASH_KV_TILE} attention_core_detail_timing=${ATTENTION_CORE_DETAIL_TIMING} attention_softmax_impl=${ATTENTION_SOFTMAX_IMPL} patch_gemm_kblocked=${PATCH_GEMM_KBLOCKED} patch_gemm_k_tile=${PATCH_GEMM_K_TILE}"
+    echo "repeat=${REPEAT} warmup=${WARMUP} m_block=${M_BLOCK} ffn_tiled=${FFN_TILED} ffn_tile_rows=${FFN_TILE_ROWS} ffn_w2_tile_rows=${FFN_W2_TILE_ROWS} ffn_fused=${FFN_FUSED} ffn_fused_k_tile=${FFN_FUSED_K_TILE} small_op_sve=${SMALL_OP_SVE} ffn_residual2_fusion=${FFN_RESIDUAL2_FUSION} fused_ffn_gate=${FUSED_FFN_GATE} fused_ffn_za=${FUSED_FFN_ZA} ffn_gate_pack=${FFN_GATE_PACK} ffn_gate_impl=${FFN_GATE_IMPL} ffn_weight_stage=${FFN_WEIGHT_STAGE} ffn_weight_prefetch=${FFN_WEIGHT_PREFETCH} ffn_weight_prefetch_async=${FFN_WEIGHT_PREFETCH_ASYNC} attention_weight_stage=${ATTENTION_WEIGHT_STAGE} flash_attention=${FLASH_ATTENTION} flash_qkv_prepack=${FLASH_QKV_PREPACK} flash_kv_cache=${FLASH_KV_CACHE} flash_kv_tile=${FLASH_KV_TILE} attention_core_detail_timing=${ATTENTION_CORE_DETAIL_TIMING} attention_softmax_impl=${ATTENTION_SOFTMAX_IMPL} patch_gemm_kblocked=${PATCH_GEMM_KBLOCKED} patch_gemm_k_tile=${PATCH_GEMM_K_TILE} patch_im2col_pack_fusion=${PATCH_IM2COL_PACK_FUSION} patch_im2col_pack_group_blocks=${PATCH_IM2COL_PACK_GROUP_BLOCKS}"
     echo "hbm_workspace=${HBM_WORKSPACE} hbm_node=${HBM_NODE} hbm_node_base=${HBM_NODE_BASE} hbm_node_map=${HBM_NODE_MAP:-<none>} cpu_stride=${CPU_STRIDE} memory_report=${MEMORY_REPORT} memory_detail=${MEMORY_DETAIL}"
     echo "hour=${HOUR} doy=${DOY} step=${STEP}"
     echo "log_path=${LOG_PATH}"
@@ -378,6 +387,9 @@ run_one_step_mpi() {
         esac
         case "${FFN_GATE_IMPL}" in
             *sve*|*SVE*) enable_sve_for_build="ON" ;;
+        esac
+        case "${SMALL_OP_SVE}" in
+            1|ON|on|true|TRUE|yes|YES) enable_sve_for_build="ON" ;;
         esac
         FUXI_NOVA_BUILD_APP=ON \
         FUXI_NOVA_BUILD_BENCH=OFF \
@@ -513,6 +525,8 @@ run_one_step_mpi() {
         --ffn-w2-tile-rows "${FFN_W2_TILE_ROWS}" \
         --ffn-fused "${FFN_FUSED}" \
         --ffn-fused-k-tile "${FFN_FUSED_K_TILE}" \
+        --small-op-sve "${SMALL_OP_SVE}" \
+        --ffn-residual2-fusion "${FFN_RESIDUAL2_FUSION}" \
         --ffn-gate-pack "${FFN_GATE_PACK}" \
         --ffn-gate-impl "${FFN_GATE_IMPL}" \
         --ffn-weight-stage "${FFN_WEIGHT_STAGE}" \
@@ -527,6 +541,8 @@ run_one_step_mpi() {
         --attention-softmax-impl "${ATTENTION_SOFTMAX_IMPL}" \
         --patch-gemm-kblocked "${PATCH_GEMM_KBLOCKED}" \
         --patch-gemm-k-tile "${PATCH_GEMM_K_TILE}" \
+        --patch-im2col-pack-fusion "${PATCH_IM2COL_PACK_FUSION}" \
+        --patch-im2col-pack-group-blocks "${PATCH_IM2COL_PACK_GROUP_BLOCKS}" \
         --hbm-workspace "${HBM_WORKSPACE}" \
         --hbm-node "${HBM_NODE}" \
         --hbm-node-base "${HBM_NODE_BASE}" \

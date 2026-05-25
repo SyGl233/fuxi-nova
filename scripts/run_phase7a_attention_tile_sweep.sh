@@ -17,7 +17,7 @@ Environment overrides:
   FUXI_NOVA_PHASE7A_KV_TILES      default: "64 128 256 320 640"
   FUXI_NOVA_PHASE7A_RUN_8P        default: 1
   FUXI_NOVA_PHASE7A_RUN_1P_CHECK  default: 0; optional final DIDA check for selected tiles, launched as MPI np=1
-  FUXI_NOVA_PHASE7A_CHECK_TILES   default: "128 256"
+  FUXI_NOVA_PHASE7A_CHECK_TILES   default: "320 640"
   FUXI_NOVA_SKIP_BUILD            default: 0 for first run, then 1 inside this script
   FUXI_NOVA_BUILD_DIR             default inherited by run_one_step*.sh
   FUXI_NOVA_REPEAT                default: 1
@@ -41,7 +41,7 @@ fi
 
 LOG_DIR="${FUXI_NOVA_PHASE7A_LOG_DIR:-${PROJECT_DIR}/../logs_nova/phase7-a}"
 KV_TILES_RAW="${FUXI_NOVA_PHASE7A_KV_TILES:-64 128 256 320 640}"
-CHECK_TILES_RAW="${FUXI_NOVA_PHASE7A_CHECK_TILES:-128 256}"
+CHECK_TILES_RAW="${FUXI_NOVA_PHASE7A_CHECK_TILES:-320 640}"
 RUN_8P="${FUXI_NOVA_PHASE7A_RUN_8P:-1}"
 RUN_1P_CHECK="${FUXI_NOVA_PHASE7A_RUN_1P_CHECK:-0}"
 INITIAL_SKIP_BUILD="${FUXI_NOVA_SKIP_BUILD:-0}"

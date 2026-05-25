@@ -351,6 +351,54 @@ void silu_gate_tile_inplace_bf16(
     }
 }
 
+#if FUXI_NOVA_ENABLE_SVE
+double run_residual_gate_bf16_sve(const ResidualGateArgs& args, ThreadTeam& team) {
+    if (args.residual == nullptr || args.branch == nullptr ||
+        args.gate == nullptr || args.output == nullptr ||
+        args.rows <= 0 || args.cols <= 0) {
+        throw std::invalid_argument("ResidualGateArgs contains invalid buffer or shape");
+    }
+
+    const auto begin = Clock::now();
+    const int vl = static_cast<int>(svcntw());
+    team.run(args.rows, [&](int row_begin, int row_end) {
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint16_t* residual_row =
+                args.residual + static_cast<std::size_t>(row) * args.cols;
+            const std::uint16_t* branch_row =
+                args.branch + static_cast<std::size_t>(row) * args.cols;
+            std::uint16_t* dst =
+                args.output + static_cast<std::size_t>(row) * args.cols;
+            for (int col = 0; col < args.cols; col += vl) {
+                const int end = std::min(args.cols, col + vl);
+                const svbool_t pg = svwhilelt_b32(
+                    static_cast<std::uint64_t>(col),
+                    static_cast<std::uint64_t>(end));
+                const svfloat32_t residual = bf16_load_f32_sve(pg, residual_row + col);
+                const svfloat32_t branch = bf16_load_f32_sve(pg, branch_row + col);
+                const svfloat32_t gate = svld1_f32(pg, args.gate + col);
+                bf16_store_f32_sve(pg, dst + col, svmla_f32_x(pg, residual, gate, branch));
+            }
+        }
+    });
+    return elapsed_ms(begin, Clock::now());
+}
+#endif
+
+double run_residual_gate_bf16_selected(
+    const ResidualGateArgs& args,
+    ThreadTeam& team,
+    bool use_sve) {
+    if (use_sve) {
+#if FUXI_NOVA_ENABLE_SVE
+        return run_residual_gate_bf16_sve(args, team);
+#else
+        throw std::logic_error("small-op SVE requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+    }
+    return run_residual_gate_bf16(args, team);
+}
+
 void silu_gate_pack_a_2way_bf16(
     const std::uint16_t* w1_gate,
     const std::uint16_t* w3,
@@ -708,7 +756,8 @@ void validate_patch_embed_args(const PatchEmbedSmeArgs& args, int row_begin, int
         throw std::invalid_argument("PatchEmbedSmeArgs forcing is null");
     }
     if (args.weight_packed == nullptr || args.bias == nullptr || args.norm_weight == nullptr ||
-        args.im2col == nullptr || args.gemm == nullptr || args.middle == nullptr ||
+        (!args.use_im2col_pack_fusion && args.im2col == nullptr) ||
+        args.gemm == nullptr || args.middle == nullptr ||
         args.output == nullptr) {
         throw std::invalid_argument("PatchEmbedSmeArgs contains null buffer");
     }
@@ -723,6 +772,15 @@ void validate_patch_embed_args(const PatchEmbedSmeArgs& args, int row_begin, int
          args.k_tile > args.im2col_shape.k_padded ||
          (args.k_tile % 2) != 0)) {
         throw std::invalid_argument("PatchEmbedSmeArgs k_tile is invalid for K-blocked GEMM");
+    }
+    if (args.use_im2col_pack_fusion && !args.use_kblocked_gemm) {
+        throw std::invalid_argument("PatchEmbedSmeArgs im2col/A-pack fusion requires K-blocked GEMM");
+    }
+    if (args.use_im2col_pack_fusion && (args.im2col_shape.k_padded % 2) != 0) {
+        throw std::invalid_argument("PatchEmbedSmeArgs im2col/A-pack fusion requires even K");
+    }
+    if (args.use_im2col_pack_fusion && args.im2col_pack_group_blocks <= 0) {
+        throw std::invalid_argument("PatchEmbedSmeArgs im2col/A-pack group blocks must be positive");
     }
     if (row_begin < 0 || row_end < row_begin || row_end > StaticConfig::kTokens) {
         throw std::out_of_range("patch embed row range is invalid");
@@ -840,6 +898,11 @@ void validate_ffn_args(const FfnSmeArgs& args) {
         if (args.fused_scratch_by_thread == nullptr) {
             throw std::invalid_argument("FfnSmeArgs fused path missing thread scratch table");
         }
+    }
+    if (args.residual_fusion &&
+        (!args.fused || args.residual == nullptr || args.residual_gate == nullptr)) {
+        throw std::invalid_argument(
+            "FfnSmeArgs residual_fusion requires fused FFN plus residual and gate buffers");
     }
     if (args.tiled && !args.fused) {
         const int tile_rows = args.tile_rows > 0 ? args.tile_rows : args.m_block;
@@ -1066,6 +1129,14 @@ void validate_swin_block_args(const SwinBlockSmeArgs& args) {
         (workspace.w1_gate == nullptr || workspace.w3_out == nullptr)) {
         throw std::invalid_argument("SwinBlockWorkspaceView contains null FFN intermediate buffer");
     }
+    if (args.ffn_residual2_fusion && !args.ffn_fused) {
+        throw std::invalid_argument("SwinBlockSmeArgs residual2 fusion requires fused FFN");
+    }
+#if !FUXI_NOVA_ENABLE_SVE
+    if (args.small_op_sve) {
+        throw std::invalid_argument("SwinBlockSmeArgs small-op SVE requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+#endif
     if (workspace.packed_qkv.windows != args.windows) {
         throw std::invalid_argument("SwinBlockWorkspaceView packed QKV windows is invalid");
     }
@@ -1150,6 +1221,9 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
             throw std::invalid_argument("DecoderOneStepSmeRuntime Patch GEMM k_tile is invalid");
         }
     }
+    if (runtime.use_patch_im2col_pack_fusion && !runtime.use_patch_gemm_kblocked) {
+        throw std::invalid_argument("DecoderOneStepSmeRuntime patch im2col/A-pack fusion requires Patch K-blocking");
+    }
     if (runtime.use_tiled_ffn && runtime.workspace.ffn_tile_scratch_by_thread == nullptr) {
         throw std::invalid_argument("DecoderOneStepSmeRuntime tiled FFN missing scratch table");
     }
@@ -1164,12 +1238,19 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
                 "DecoderOneStepSmeRuntime fused FFN k_tile must be positive, even, and divide ffn_hidden");
         }
     }
+    if (runtime.use_ffn_residual2_fusion && !runtime.use_fused_ffn) {
+        throw std::invalid_argument(
+            "DecoderOneStepSmeRuntime residual2 fusion requires fused FFN");
+    }
     if (runtime.use_ffn_gate_pack_fusion && ffn_gate_impl_requires_sve(runtime.ffn_gate_impl)) {
         throw std::invalid_argument("SVE ffn_gate_impl currently requires ffn_gate_pack=0");
     }
 #if !FUXI_NOVA_ENABLE_SVE
     if (ffn_gate_impl_requires_sve(runtime.ffn_gate_impl)) {
         throw std::invalid_argument("SVE ffn_gate_impl requires FUXI_NOVA_ENABLE_SVE=ON");
+    }
+    if (runtime.use_small_op_sve) {
+        throw std::invalid_argument("small-op SVE requires FUXI_NOVA_ENABLE_SVE=ON");
     }
 #endif
     if (runtime.use_ffn_weight_prefetch && !runtime.use_ffn_weight_hbm_stage) {
@@ -1245,7 +1326,8 @@ void validate_decoder_one_step_runtime(const DecoderOneStepSmeRuntime& runtime) 
     const DecoderOneStepSmeWorkspace& workspace = runtime.workspace;
     if (workspace.timestep.hidden0 == nullptr || workspace.timestep.activated == nullptr ||
         workspace.timestep.layer_out == nullptr || workspace.embed == nullptr ||
-        workspace.block_adaln_silu == nullptr || workspace.patch_im2col == nullptr ||
+        workspace.block_adaln_silu == nullptr ||
+        (!runtime.use_patch_im2col_pack_fusion && workspace.patch_im2col == nullptr) ||
         workspace.const_im2col == nullptr || workspace.patch_gemm == nullptr ||
         workspace.const_gemm == nullptr || workspace.patch_middle == nullptr ||
         workspace.const_middle == nullptr || workspace.h0 == nullptr ||
@@ -1784,6 +1866,421 @@ bool run_flash_softmax_row_sve_fexpa_exp2(
 }
 #endif
 
+bool run_flash_softmax_row_single_tile_prod_double(
+    int row,
+    int r,
+    int col_begin,
+    int col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    double row_max = -std::numeric_limits<double>::infinity();
+    for (int col = col_begin; col < col_end; ++col) {
+        row_max = std::max(
+            row_max,
+            static_cast<double>(bf16_to_f32(score_row[col])) *
+                static_cast<double>(kAttentionScale));
+    }
+
+    double row_sum = 0.0;
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    for (int col = col_begin; col < col_end; ++col) {
+        const double arg =
+            static_cast<double>(bf16_to_f32(score_row[col])) *
+                static_cast<double>(kAttentionScale) -
+            row_max;
+        const double value = std::exp(arg);
+        if (diag_row && (col % kSoftmaxDiagColStride) == 0) {
+            record_softmax_arg_sample(&timings.softmax_diag, row, col, arg);
+        }
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, col)] =
+            f32_to_bf16(static_cast<float>(value));
+        row_sum += value;
+    }
+
+    scratch.flash_row_max[r] = static_cast<float>(row_max);
+    scratch.flash_row_sum[r] = static_cast<float>(row_sum);
+    return true;
+}
+
+#if FUXI_NOVA_ENABLE_SVE
+template <int Order>
+bool run_flash_softmax_row_single_tile_sve_poly(
+    int row,
+    int r,
+    int col_begin,
+    int col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    float row_max = -std::numeric_limits<float>::infinity();
+    for (int col = col_begin; col < col_end; ++col) {
+        const float score = bf16_to_f32(score_row[col]) * kAttentionScale;
+        scratch.softmax_scratch[col] = score;
+        row_max = std::max(row_max, score);
+    }
+
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    if (diag_row) {
+        for (int col = col_begin; col < col_end; ++col) {
+            if ((col % kSoftmaxDiagColStride) == 0) {
+                record_softmax_arg_sample(
+                    &timings.softmax_diag,
+                    row,
+                    col,
+                    static_cast<double>(scratch.softmax_scratch[col] - row_max));
+            }
+        }
+    }
+
+    const float row_sum = attention_sve_poly_exp_values_inplace<Order>(
+        scratch.softmax_scratch,
+        col_begin,
+        col_end,
+        row_max);
+
+    for (int col = col_begin; col < col_end; ++col) {
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, col)] =
+            f32_to_bf16(scratch.softmax_scratch[col]);
+    }
+
+    scratch.flash_row_max[r] = row_max;
+    scratch.flash_row_sum[r] = row_sum;
+    return true;
+}
+
+bool run_flash_softmax_row_single_tile_sve_fexpa_exp2(
+    int row,
+    int r,
+    int col_begin,
+    int col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    float row_max = -std::numeric_limits<float>::infinity();
+    for (int col = col_begin; col < col_end; ++col) {
+        const float score = bf16_to_f32(score_row[col]) * kAttentionScale;
+        scratch.softmax_scratch[col] = score;
+        row_max = std::max(row_max, score);
+    }
+
+    const bool diag_row = (row % kSoftmaxDiagRowStride) == 0;
+    if (diag_row) {
+        for (int col = col_begin; col < col_end; ++col) {
+            if ((col % kSoftmaxDiagColStride) == 0) {
+                record_softmax_arg_sample(
+                    &timings.softmax_diag,
+                    row,
+                    col,
+                    static_cast<double>(scratch.softmax_scratch[col] - row_max));
+            }
+        }
+    }
+
+    const float row_sum = attention_sve_fexpa_exp2_values_inplace(
+        scratch.softmax_scratch,
+        col_begin,
+        col_end,
+        row_max);
+
+    for (int col = col_begin; col < col_end; ++col) {
+        scratch.p_packed[flash_p_tile_a_packed_offset(r, col)] =
+            f32_to_bf16(scratch.softmax_scratch[col]);
+    }
+
+    scratch.flash_row_max[r] = row_max;
+    scratch.flash_row_sum[r] = row_sum;
+    return true;
+}
+#endif
+
+bool run_flash_softmax_row_single_tile(
+    AttentionSoftmaxImpl impl,
+    int row,
+    int r,
+    int col_begin,
+    int col_end,
+    const std::uint16_t* score_row,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    switch (impl) {
+        case AttentionSoftmaxImpl::ProdDouble:
+            return run_flash_softmax_row_single_tile_prod_double(
+                row,
+                r,
+                col_begin,
+                col_end,
+                score_row,
+                scratch,
+                timings);
+        case AttentionSoftmaxImpl::SvePolyExp5:
+#if FUXI_NOVA_ENABLE_SVE
+            return run_flash_softmax_row_single_tile_sve_poly<5>(
+                row,
+                r,
+                col_begin,
+                col_end,
+                score_row,
+                scratch,
+                timings);
+#else
+            throw std::logic_error("sve_poly_exp5 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+        case AttentionSoftmaxImpl::SvePolyExp7:
+#if FUXI_NOVA_ENABLE_SVE
+            return run_flash_softmax_row_single_tile_sve_poly<7>(
+                row,
+                r,
+                col_begin,
+                col_end,
+                score_row,
+                scratch,
+                timings);
+#else
+            throw std::logic_error("sve_poly_exp7 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+        case AttentionSoftmaxImpl::SveFexpaExp2:
+#if FUXI_NOVA_ENABLE_SVE
+            return run_flash_softmax_row_single_tile_sve_fexpa_exp2(
+                row,
+                r,
+                col_begin,
+                col_end,
+                score_row,
+                scratch,
+                timings);
+#else
+            throw std::logic_error("sve_fexpa_exp2 requires FUXI_NOVA_ENABLE_SVE=ON");
+#endif
+    }
+    return false;
+}
+
+bool run_flash_softmax_rows_single_tile_nomask(
+    AttentionSoftmaxImpl impl,
+    int qb,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    bool any_probability = false;
+    for (int r = 0; r < kFlashTileQ; ++r) {
+        const int row = qb + r;
+        if (row >= StaticConfig::kWindowTokens) {
+            continue;
+        }
+        const std::uint16_t* score_row =
+            scratch.s + static_cast<std::size_t>(r) * StaticConfig::kWindowTokensPadded;
+        any_probability |= run_flash_softmax_row_single_tile(
+            impl,
+            row,
+            r,
+            0,
+            StaticConfig::kWindowTokens,
+            score_row,
+            scratch,
+            timings);
+    }
+    return any_probability;
+}
+
+bool run_flash_softmax_rows_single_tile_shifted_last_row(
+    AttentionSoftmaxImpl impl,
+    int qb,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    bool any_probability = false;
+    for (int r = 0; r < kFlashTileQ; ++r) {
+        const int row = qb + r;
+        if (row >= StaticConfig::kWindowTokens) {
+            continue;
+        }
+
+        int col_begin = 0;
+        int col_end = 0;
+        shifted_attention_col_range(row, true, col_begin, col_end);
+        const std::uint16_t* score_row =
+            scratch.s + static_cast<std::size_t>(r) * StaticConfig::kWindowTokensPadded;
+        any_probability |= run_flash_softmax_row_single_tile(
+            impl,
+            row,
+            r,
+            col_begin,
+            col_end,
+            score_row,
+            scratch,
+            timings);
+    }
+    return any_probability;
+}
+
+void run_attention_slice_flash_single_kv_tile(
+    const AttentionCoreSmeArgs& args,
+    bool masked,
+    const std::uint16_t* q,
+    const std::uint16_t* k,
+    const std::uint16_t* v,
+    std::uint16_t* o,
+    bool use_flash_kv_cache,
+    AttentionCoreScratchView& scratch,
+    AttentionWorkerTimings& timings) {
+    constexpr int tile_cols = StaticConfig::kWindowTokensPadded;
+    const bool detail_timing = args.detail_timing;
+    const std::uint16_t zero = f32_to_bf16(0.0f);
+
+    if (use_flash_kv_cache) {
+        const auto kv_cache_begin = Clock::now();
+        pack_flash_k_tile_to(k, 0, tile_cols, scratch, scratch.kt_packed);
+        pack_flash_v_tile_to(v, 0, tile_cols, scratch.v_packed);
+        const auto kv_cache_end = Clock::now();
+        const double kv_cache_ms = elapsed_ms(kv_cache_begin, kv_cache_end);
+        timings.input_pack_ms += kv_cache_ms;
+        if (detail_timing) {
+            timings.kv_pack_ms += kv_cache_ms;
+        }
+    }
+
+    for (int qb = 0; qb < StaticConfig::kWindowTokensPadded; qb += kFlashTileQ) {
+        ++timings.flash_q_tiles;
+        ++timings.flash_kv_tiles;
+
+        const auto q_pack_begin = Clock::now();
+        pack_flash_q_tile(q, qb, scratch);
+        const auto q_pack_end = Clock::now();
+        const double q_pack_ms = elapsed_ms(q_pack_begin, q_pack_end);
+        timings.input_pack_ms += q_pack_ms;
+        if (detail_timing) {
+            timings.q_pack_ms += q_pack_ms;
+        }
+
+        const std::uint16_t* k_tile_packed = scratch.kt_packed;
+        const std::uint16_t* v_tile_packed = scratch.v_packed;
+        if (!use_flash_kv_cache) {
+            const auto kv_pack_begin = Clock::now();
+            pack_flash_k_tile_to(k, 0, tile_cols, scratch, scratch.kt_packed);
+            pack_flash_v_tile_to(v, 0, tile_cols, scratch.v_packed);
+            const auto kv_pack_end = Clock::now();
+            const double kv_pack_ms = elapsed_ms(kv_pack_begin, kv_pack_end);
+            timings.input_pack_ms += kv_pack_ms;
+            if (detail_timing) {
+                timings.kv_pack_ms += kv_pack_ms;
+            }
+        }
+
+        std::fill(
+            scratch.flash_row_max,
+            scratch.flash_row_max + kFlashTileQ,
+            -std::numeric_limits<float>::infinity());
+        std::fill(
+            scratch.flash_row_sum,
+            scratch.flash_row_sum + kFlashTileQ,
+            0.0f);
+
+        const auto qk_begin = Clock::now();
+        kernels::sme::gemm_4za_packed(
+            kFlashTileQ,
+            tile_cols,
+            StaticConfig::kHeadDim,
+            scratch.q_packed,
+            k_tile_packed,
+            scratch.s,
+            tile_cols);
+        const auto qk_end = Clock::now();
+        timings.qk_ms += elapsed_ms(qk_begin, qk_end);
+
+        const auto softmax_begin = Clock::now();
+        std::fill(
+            scratch.p_packed,
+            scratch.p_packed + static_cast<std::size_t>(kFlashTileQ) * tile_cols,
+            zero);
+        Clock::time_point p_zero_end = softmax_begin;
+        if (detail_timing) {
+            p_zero_end = Clock::now();
+            timings.p_zero_ms += elapsed_ms(softmax_begin, p_zero_end);
+        }
+
+        const bool any_probability =
+            masked ? run_flash_softmax_rows_single_tile_shifted_last_row(
+                         args.softmax_impl,
+                         qb,
+                         scratch,
+                         timings)
+                   : run_flash_softmax_rows_single_tile_nomask(
+                         args.softmax_impl,
+                         qb,
+                         scratch,
+                         timings);
+        const auto softmax_end = Clock::now();
+        if (detail_timing) {
+            timings.online_softmax_ms += elapsed_ms(p_zero_end, softmax_end);
+        }
+        timings.softmax_ms += elapsed_ms(softmax_begin, softmax_end);
+
+        if (!any_probability) {
+            ++timings.flash_skipped_pv_tiles;
+            continue;
+        }
+        ++timings.flash_active_pv_tiles;
+
+        const auto pv_begin = Clock::now();
+        kernels::sme::gemm_4za_packed(
+            kFlashTileQ,
+            StaticConfig::kHeadDim,
+            tile_cols,
+            scratch.p_packed,
+            v_tile_packed,
+            scratch.o_partial,
+            StaticConfig::kHeadDim);
+        const auto pv_gemm_end = Clock::now();
+        if (detail_timing) {
+            timings.pv_gemm_ms += elapsed_ms(pv_begin, pv_gemm_end);
+        }
+
+        const auto accumulate_begin = pv_gemm_end;
+        for (int r = 0; r < kFlashTileQ; ++r) {
+            const int row = qb + r;
+            if (row >= StaticConfig::kWindowTokens) {
+                continue;
+            }
+            float* acc_row =
+                scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+            const std::uint16_t* partial_row =
+                scratch.o_partial + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+            for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
+                acc_row[dim] = bf16_to_f32(partial_row[dim]);
+            }
+        }
+        const auto accumulate_end = Clock::now();
+        if (detail_timing) {
+            timings.pv_accumulate_ms += elapsed_ms(accumulate_begin, accumulate_end);
+        }
+
+        const auto finalize_begin = accumulate_end;
+        for (int r = 0; r < kFlashTileQ; ++r) {
+            const int row = qb + r;
+            std::uint16_t* out_row =
+                o + static_cast<std::size_t>(row) * StaticConfig::kHeadDim;
+            if (row >= StaticConfig::kWindowTokens ||
+                scratch.flash_row_sum[r] <= 0.0f ||
+                !std::isfinite(scratch.flash_row_sum[r])) {
+                std::fill(out_row, out_row + StaticConfig::kHeadDim, zero);
+                continue;
+            }
+
+            const double inv_sum = 1.0 / static_cast<double>(scratch.flash_row_sum[r]);
+            const float* acc_row =
+                scratch.flash_o_acc + static_cast<std::size_t>(r) * StaticConfig::kHeadDim;
+            for (int dim = 0; dim < StaticConfig::kHeadDim; ++dim) {
+                out_row[dim] = f32_to_bf16(
+                    static_cast<float>(static_cast<double>(acc_row[dim]) * inv_sum));
+            }
+        }
+        const auto finalize_end = Clock::now();
+        if (detail_timing) {
+            timings.finalize_ms += elapsed_ms(finalize_begin, finalize_end);
+        }
+        timings.pv_ms += elapsed_ms(pv_begin, finalize_end);
+    }
+}
+
 void run_attention_slice_flash(
     const AttentionCoreSmeArgs& args,
     bool masked,
@@ -1826,6 +2323,21 @@ void run_attention_slice_flash(
     const bool use_flash_kv_cache =
         !args.qkv_flash_packed && args.use_flash_kv_cache;
     const int flash_kv_tile = args.flash_kv_tile;
+
+    if (!args.qkv_flash_packed &&
+        flash_kv_tile == StaticConfig::kWindowTokensPadded) {
+        run_attention_slice_flash_single_kv_tile(
+            args,
+            masked,
+            q,
+            k,
+            v,
+            o,
+            use_flash_kv_cache,
+            scratch,
+            timings);
+        return;
+    }
 
     if (use_flash_kv_cache) {
         const auto kv_cache_begin = Clock::now();
@@ -2255,6 +2767,76 @@ void gemm_4za_kblocked_accum_packed_b_range(
         c_accum);
 }
 
+void gemm_4za_prepacked_a_kblocked_accum_packed_b(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_packed,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum) {
+    if (m_block <= 0 || n <= 0 || k <= 0 || ldc < n) {
+        throw std::invalid_argument("SME prepacked-A K-blocked GEMM shape is invalid");
+    }
+    if ((k % 2) != 0) {
+        throw std::invalid_argument("SME prepacked-A K-blocked GEMM shape is not supported");
+    }
+    if (k_tile <= 0 || k_tile > k || (k_tile % 2) != 0) {
+        throw std::invalid_argument("SME prepacked-A K-blocked GEMM k_tile is invalid");
+    }
+    if (a_packed == nullptr || b_packed == nullptr || c == nullptr || c_accum == nullptr) {
+        throw std::invalid_argument("SME prepacked-A K-blocked GEMM contains null buffer");
+    }
+    kernels::sme::gemm_4za_prepacked_a_kblocked_accum_packed_b(
+        m_block,
+        n,
+        k,
+        k_tile,
+        a_packed,
+        b_packed,
+        c,
+        ldc,
+        c_accum);
+}
+
+void gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    int block_count,
+    const std::uint16_t* a_packed_group,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum) {
+    if (m_block <= 0 || n <= 0 || k <= 0 || ldc < n || block_count <= 0) {
+        throw std::invalid_argument("SME prepacked-A group K-blocked GEMM shape is invalid");
+    }
+    if ((k % 2) != 0) {
+        throw std::invalid_argument("SME prepacked-A group K-blocked GEMM shape is not supported");
+    }
+    if (k_tile <= 0 || k_tile > k || (k_tile % 2) != 0) {
+        throw std::invalid_argument("SME prepacked-A group K-blocked GEMM k_tile is invalid");
+    }
+    if (a_packed_group == nullptr || b_packed == nullptr || c == nullptr || c_accum == nullptr) {
+        throw std::invalid_argument("SME prepacked-A group K-blocked GEMM contains null buffer");
+    }
+    kernels::sme::gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+        m_block,
+        n,
+        k,
+        k_tile,
+        block_count,
+        a_packed_group,
+        b_packed,
+        c,
+        ldc,
+        c_accum);
+}
+
 void run_patch_embed_from_dida_direct_range(
     const PatchEmbedSmeArgs& args,
     int row_begin,
@@ -2263,6 +2845,9 @@ void run_patch_embed_from_dida_direct_range(
     validate_patch_embed_args(args, row_begin, row_end);
     if (scratch == nullptr) {
         throw std::invalid_argument("patch embed SME scratch is null");
+    }
+    if (args.use_im2col_pack_fusion) {
+        throw std::invalid_argument("range patch embed API does not support im2col/A-pack fusion");
     }
 
     build_patch_im2col_from_dida_direct_bf16_range(
@@ -2319,53 +2904,108 @@ PatchEmbedSmeTimings run_patch_embed_from_dida_direct(
 
     PatchEmbedSmeTimings timings;
 
-    const auto im2col_begin = Clock::now();
-    team.run(StaticConfig::kTokens, [&](int row_begin, int row_end) {
-        build_patch_im2col_from_dida_direct_bf16_range(
-            args.dida_input,
-            *args.forcing,
-            args.buffers,
-            args.im2col_shape,
-            row_begin,
-            row_end,
-            args.im2col);
-    });
-    timings.im2col_ms = elapsed_ms(im2col_begin, Clock::now());
-
     const int m_blocks = StaticConfig::kTokens / args.m_block;
-    const auto gemm_begin = Clock::now();
-    team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
-        if (args.use_kblocked_gemm) {
-            gemm_4za_kblocked_accum_packed_b_range(
-                block_begin * args.m_block,
-                block_end * args.m_block,
-                args.m_block,
-                args.hidden,
-                args.im2col_shape.k_padded,
-                args.k_tile,
-                args.im2col,
-                args.im2col_shape.k_padded,
-                args.weight_packed,
-                args.gemm,
-                args.hidden,
-                scratch_by_thread[tid],
-                accum_by_thread[tid]);
-        } else {
-            gemm_4za_scratch_packed_b_range(
-                block_begin * args.m_block,
-                block_end * args.m_block,
-                args.m_block,
-                args.hidden,
-                args.im2col_shape.k_padded,
-                args.im2col,
-                args.im2col_shape.k_padded,
-                args.weight_packed,
-                args.gemm,
-                args.hidden,
-                scratch_by_thread[tid]);
-        }
-    });
-    timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
+    if (args.use_im2col_pack_fusion) {
+        std::vector<double> pack_ms(static_cast<std::size_t>(team.size()), 0.0);
+        std::vector<double> gemm_ms(static_cast<std::size_t>(team.size()), 0.0);
+        const int group_blocks = std::max(1, args.im2col_pack_group_blocks);
+        const std::size_t a_pack_block_elems =
+            static_cast<std::size_t>(args.m_block) * args.im2col_shape.k_padded;
+
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            double local_pack_ms = 0.0;
+            double local_gemm_ms = 0.0;
+            for (int group_begin = block_begin;
+                 group_begin < block_end;
+                 group_begin += group_blocks) {
+                const int actual_group_blocks =
+                    std::min(group_blocks, block_end - group_begin);
+
+                const auto pack_begin = Clock::now();
+                for (int local_block = 0; local_block < actual_group_blocks; ++local_block) {
+                    const int block = group_begin + local_block;
+                    const int row_begin = block * args.m_block;
+                    build_patch_im2col_a_packed_from_dida_direct_bf16_block(
+                        args.dida_input,
+                        *args.forcing,
+                        args.buffers,
+                        args.im2col_shape,
+                        row_begin,
+                        args.m_block,
+                        scratch_by_thread[tid] +
+                            static_cast<std::size_t>(local_block) * a_pack_block_elems);
+                }
+                local_pack_ms += elapsed_ms(pack_begin, Clock::now());
+
+                const int group_row_begin = group_begin * args.m_block;
+                const auto gemm_tile_begin = Clock::now();
+                gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+                    args.m_block,
+                    args.hidden,
+                    args.im2col_shape.k_padded,
+                    args.k_tile,
+                    actual_group_blocks,
+                    scratch_by_thread[tid],
+                    args.weight_packed,
+                    args.gemm + static_cast<std::size_t>(group_row_begin) * args.hidden,
+                    args.hidden,
+                    accum_by_thread[tid]);
+                local_gemm_ms += elapsed_ms(gemm_tile_begin, Clock::now());
+            }
+            pack_ms[static_cast<std::size_t>(tid)] = local_pack_ms;
+            gemm_ms[static_cast<std::size_t>(tid)] = local_gemm_ms;
+        });
+
+        timings.im2col_ms = *std::max_element(pack_ms.begin(), pack_ms.end());
+        timings.gemm_ms = *std::max_element(gemm_ms.begin(), gemm_ms.end());
+    } else {
+        const auto im2col_begin = Clock::now();
+        team.run(StaticConfig::kTokens, [&](int row_begin, int row_end) {
+            build_patch_im2col_from_dida_direct_bf16_range(
+                args.dida_input,
+                *args.forcing,
+                args.buffers,
+                args.im2col_shape,
+                row_begin,
+                row_end,
+                args.im2col);
+        });
+        timings.im2col_ms = elapsed_ms(im2col_begin, Clock::now());
+
+        const auto gemm_begin = Clock::now();
+        team.run_indexed(m_blocks, [&](int tid, int block_begin, int block_end) {
+            if (args.use_kblocked_gemm) {
+                gemm_4za_kblocked_accum_packed_b_range(
+                    block_begin * args.m_block,
+                    block_end * args.m_block,
+                    args.m_block,
+                    args.hidden,
+                    args.im2col_shape.k_padded,
+                    args.k_tile,
+                    args.im2col,
+                    args.im2col_shape.k_padded,
+                    args.weight_packed,
+                    args.gemm,
+                    args.hidden,
+                    scratch_by_thread[tid],
+                    accum_by_thread[tid]);
+            } else {
+                gemm_4za_scratch_packed_b_range(
+                    block_begin * args.m_block,
+                    block_end * args.m_block,
+                    args.m_block,
+                    args.hidden,
+                    args.im2col_shape.k_padded,
+                    args.im2col,
+                    args.im2col_shape.k_padded,
+                    args.weight_packed,
+                    args.gemm,
+                    args.hidden,
+                    scratch_by_thread[tid]);
+            }
+        });
+        timings.gemm_ms = elapsed_ms(gemm_begin, Clock::now());
+    }
 
     const auto bias_begin = Clock::now();
     team.run(StaticConfig::kTokens, [&](int row_begin, int row_end) {
@@ -2588,7 +3228,9 @@ FfnSmeTimings run_ffn_token_flow(
                 scratch_by_thread[tid],
                 scratch.w1_colmajor,
                 scratch.gate_a_packed,
-                scratch.c_accum);
+                scratch.c_accum,
+                args.residual_fusion ? args.residual : nullptr,
+                args.residual_fusion ? args.residual_gate : nullptr);
         });
         timings.total_ms = elapsed_ms(total_begin, Clock::now());
         return timings;
@@ -3052,7 +3694,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
         attention_branch = workspace.attention_canonical_output;
     }
 
-    timings.residual1_ms = run_residual_gate_bf16(
+    timings.residual1_ms = run_residual_gate_bf16_selected(
         ResidualGateArgs{
             args.input,
             attention_branch,
@@ -3061,7 +3703,8 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.rows,
             StaticConfig::kHidden,
         },
-        team);
+        team,
+        args.small_op_sve);
 
     timings.norm2_ms = run_rmsnorm_scale_bf16(
         RmsNormScaleArgs{
@@ -3074,6 +3717,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
         },
         team);
 
+    const bool fuse_residual2 = args.ffn_residual2_fusion && args.ffn_fused;
     timings.ffn = run_ffn_token_flow(
         FfnSmeArgs{
             workspace.norm2_out,
@@ -3082,7 +3726,7 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.w2_packed,
             workspace.w1_gate,
             workspace.w3_out,
-            workspace.ffn_output,
+            fuse_residual2 ? args.output : workspace.ffn_output,
             args.rows,
             args.m_block,
             StaticConfig::kHidden,
@@ -3096,20 +3740,28 @@ SwinBlockSmeTimings run_swin_block_window_major(
             args.ffn_fused,
             args.ffn_fused_k_tile,
             args.ffn_fused_scratch_by_thread,
+            fuse_residual2 ? workspace.after_attention : nullptr,
+            fuse_residual2 ? args.gate2 : nullptr,
+            fuse_residual2,
         },
         team,
         gemm_scratch_by_thread);
 
-    timings.residual2_ms = run_residual_gate_bf16(
-        ResidualGateArgs{
-            workspace.after_attention,
-            workspace.ffn_output,
-            args.gate2,
-            args.output,
-            args.rows,
-            StaticConfig::kHidden,
-        },
-        team);
+    if (fuse_residual2) {
+        timings.residual2_ms = 0.0;
+    } else {
+        timings.residual2_ms = run_residual_gate_bf16_selected(
+            ResidualGateArgs{
+                workspace.after_attention,
+                workspace.ffn_output,
+                args.gate2,
+                args.output,
+                args.rows,
+                StaticConfig::kHidden,
+            },
+            team,
+            args.small_op_sve);
+    }
 
     timings.total_ms = elapsed_ms(total_begin, Clock::now());
     return timings;
@@ -3160,6 +3812,8 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
             args.ffn_fused_k_tile,
             args.ffn_fused_scratch_by_thread,
             args.flash_kv_tile,
+            args.small_op_sve,
+            args.ffn_residual2_fusion,
         });
     validate_scratch_table(team, gemm_scratch_by_thread);
     validate_attention_pipeline_scratch_table(
@@ -3292,6 +3946,8 @@ SwinBlockChainSmeTimings run_swin_block_chain_window_major(
                 args.ffn_fused_k_tile,
                 args.ffn_fused_scratch_by_thread,
                 args.flash_kv_tile,
+                args.small_op_sve,
+                args.ffn_residual2_fusion,
             },
             team,
             gemm_scratch_by_thread,
@@ -3379,6 +4035,8 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             StaticConfig::kHidden,
             runtime.use_patch_gemm_kblocked,
             runtime.patch_gemm_k_tile,
+            runtime.use_patch_im2col_pack_fusion,
+            runtime.patch_im2col_pack_group_blocks,
         },
         team,
         workspace.gemm_scratch_by_thread,
@@ -3459,6 +4117,8 @@ DecoderOneStepSmeTimings run_decoder_one_step_dida_direct(
             runtime.ffn_fused_k_tile,
             workspace.ffn_fused_scratch_by_thread,
             runtime.flash_kv_tile,
+            runtime.use_small_op_sve,
+            runtime.use_ffn_residual2_fusion,
         },
         team,
         workspace.gemm_scratch_by_thread,

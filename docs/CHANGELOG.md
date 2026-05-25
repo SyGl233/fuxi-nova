@@ -10,7 +10,529 @@
 - 用户在仓库中的无关操作不需要记录，例如删除 `README.md`。
 - 如果某次变更会影响论文叙述，应在记录中明确写出它的设计意义。
 
+## 2026-05-25
+
+### Phase 10A：HBM/DDR 用量统计与全参数进 HBM 判断
+
+本次基于 Phase10A 稳定日志、Phase9B 同配置 memory report 和当前代码静态 shape，新增内存层级统计文档与图：
+
+```text
+docs/phase10a_memory_tier_usage.md
+docs/figures/phase10a_memory_tier_usage.svg
+```
+
+当前 Phase10A 稳定运行结果：
+
+| 运行 | NUMA | wall avg | rank min | rank max | correctness |
+| --- | --- | ---: | ---: | ---: | --- |
+| 1p | `8` | `21.547s` | `21.547s` | `21.547s` | final check 通过，`RMSE/ref_std=0.008910378%` |
+| 8p | `8-15` | `24.037s` | `23.878s` | `24.315s` | rank checksum 一致 |
+| 16p | `0-15` | `23.814s` | `22.788s` | `24.807s` | rank checksum 一致 |
+
+当前每 rank workspace 统计：
+
+```text
+workspace logical       = 8777.221 MiB
+workspace physical cap  = 3878.915 MiB
+DDR workspace cap       = 486.915 MiB
+HBM workspace cap       = 3392.000 MiB
+HBM logical tensors     = 8290.306 MiB
+```
+
+常驻物理容量估算：
+
+| 类别 | Tier | MiB |
+| --- | --- | ---: |
+| DIDA input/output + forcing | DDR | `3512.1` |
+| resident weights | DDR | `2249.0` |
+| const/mask/RoPE assets | DDR | `695.1` |
+| DDR workspace | DDR | `486.9` |
+| HBM workspace physical | HBM | `3392.0` |
+
+关于“全部参数直接常驻 HBM”的判断：
+
+- 当前单 NUMA HBM 容量是 `4096 MiB`。
+- 当前 HBM workspace physical 已占 `3392 MiB`，只剩 `704 MiB`。
+- 全部 resident weights 约 `2249 MiB`，其中 30 个 Swin block 约 `2161 MiB`。
+- 直接把全部 resident weights 放到 HBM 后需要 `3392 + 2249 = 5641 MiB`，超出单 NUMA HBM 约 `1545 MiB`。
+
+结论：
+
+- 当前 memory plan 下，全参数常驻 HBM 不可行。
+- 更合理的论文叙述是：Nova 通过生命周期 alias 把 `8290 MiB` HBM logical workspace 压缩到 `3392 MiB` HBM physical slots，并通过 `64 MiB` weight staging 对当前 block 的热权重做搬运。
+- 如果后续继续研究 HBM，应优先改进 weight staging/prefetch 或减少 L0 大 slot，而不是直接做 full-weight residency。
+
+补充 staging 开销判断：
+
+| 运行 | Attention staging | FFN staging | total staging | wall | share |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1p | `70.1ms` | `122.9ms` | `193.0ms` | `21.547s` | `0.90%` |
+| 8p avg | `83.4ms` | `147.3ms` | `230.7ms` | `24.037s` | `0.96%` |
+| 16p avg | `86.6ms` | `148.4ms` | `235.0ms` | `23.814s` | `0.99%` |
+
+当前 30 blocks staging 总拷贝量约 `1620 MiB`，其中 Attention `540 MiB`、FFN `1080 MiB`。即使完全隐藏，理论收益上限也只有约 `0.2s`。旧 Phase3D 异步 prefetch 实验没有形成稳定 wall 收益，因此短期不建议继续把异步预取作为主优化方向；若后续做论文 ablation，应以双缓冲 FFN+Attention staging 为边界实验，并要求稳定下降至少 `0.15s` 才接入默认路径。
+
+### Phase 10A：稳定优化版本运行脚本
+
+本次新增稳定优化版本运行脚本：
+
+```text
+scripts/run_phase10a_stable_optimized.sh
+docs/phase10a_stable_optimized_run.md
+```
+
+脚本用途：
+
+- 固化当前适合复测的稳定优化组合。
+- 支持 `1p`、`8p`、`16p` 和 `custom` 模式。
+- 支持通过 `FUXI_NOVA_NUMA_LIST` 自定义 rank 的 NUMA 绑定，例如 `0-15`、`8-15`、`0-3,8-15`。
+- 继续复用 `run_one_step_mpi.sh` 的 MPI rankfile、NUMA duplication、HBM node 自动推断和 per-NUMA asset 逻辑。
+
+默认稳定组合：
+
+```text
+HBM workspace = 1
+FFN weight stage = 1
+Attention weight stage = 1
+FlashAttention = 1
+Flash KV cache = 1
+Flash KV tile = 640
+Attention softmax = sve_fexpa_exp2
+Patch GEMM K-blocked = 1, K tile = 1536
+Fused FFN = 1, K tile = 1024
+Fused FFN gate = poly5
+Fused FFN ZA = 4za_alt
+FFN residual2 fusion = 1
+```
+
+默认不启用：
+
+- `small_op_sve`：Phase8A 中没有稳定收益。
+- `patch_im2col_pack_fusion`：Phase9A 对 Patch Embed 本身有效，但 8p end-to-end wall 未形成稳定收益，继续作为 ablation。
+- FFN async prefetch：当前稳定路径只保留 weight staging。
+
+运行示例：
+
+```bash
+./scripts/run_phase10a_stable_optimized.sh 1p
+./scripts/run_phase10a_stable_optimized.sh 8p
+./scripts/run_phase10a_stable_optimized.sh 16p
+
+FUXI_NOVA_MPI_NP=12 \
+FUXI_NOVA_NUMA_LIST=0-3,8-15 \
+./scripts/run_phase10a_stable_optimized.sh custom
+```
+
+用户用 Phase8A 脚本临时跑出的 16p 日志已拉取：
+
+```text
+logs_nova/phase10-a/16p.log
+```
+
+该日志包含多个 Phase8A variant，均能完成 16p 推理，且 checksum 一致。四组 `one_step_wall_avg_ms` 约为：
+
+| 组 | rank avg | rank min | rank max |
+| ---: | ---: | ---: | ---: |
+| 0 | `23.985s` | `23.222s` | `25.041s` |
+| 1 | `24.151s` | `23.745s` | `24.707s` |
+| 2 | `24.066s` | `23.429s` | `24.774s` |
+| 3 | `24.173s` | `23.580s` | `24.725s` |
+
+结论：
+
+- 16p 当前至少具备可运行性，没有复现早期 rank 长尾卡死问题。
+- 后续应用 Phase10A 脚本固定参数和日志命名，重新做 1p/8p/16p 横向对比。
+
+## 2026-05-24
+
+### Phase 9B：Patch A-pack group sweep
+
+本次在 Phase9A 的基础上加入 Patch Embed fusion 分组对比。Phase9A 的 `group=1` 路径虽然移除了全局 `patch_im2col`，但会对每个 `m_block` 调一次 prepacked-A SME GEMM；默认 `80000/64=1250` 次 block 调用可能带来 streaming worker 入口开销。Phase9B 新增可调 group，使一个线程一次生成多个连续 `m_block` 的 A-pack scratch，再在同一次 SME worker 调用中处理这些 block。
+
+新增开关：
+
+```text
+FUXI_NOVA_PATCH_IM2COL_PACK_GROUP_BLOCKS=N
+--patch-im2col-pack-group-blocks N
+```
+
+实现范围：
+
+- `include/fuxi_nova/kernels/sme_kernel.h`、`src/kernels/sme/sme_kernel.cpp`：
+  - 新增 `gemm_4za_prepacked_a_kblocked_accum_packed_b_group()`。
+  - prepacked-A SME worker 支持 `block_count`，一次 streaming 入口内顺序处理多个连续 m-block。
+- `include/fuxi_nova/model_sme.h`、`src/model/sme_model.cpp`：
+  - `PatchEmbedSmeArgs`、`DecoderOneStepSmeRuntime` 新增 `im2col_pack_group_blocks`。
+  - `run_patch_embed_from_dida_direct()` 的 fusion 分支改成按 group 先写 `a_pack_group[local_block]`，再调用 grouped GEMM。
+- `src/app/fuxi_nova_one_step.cpp`：
+  - `ProjectionScratch` 支持按 group 扩大每线程 scratch。
+  - CLI/config/打印/校验接入 `patch_im2col_pack_group_blocks`。
+  - `patch_embed_timing_summary` 输出 group 后的 `a_pack_scratch_kib`。
+- `scripts/run_one_step.sh`、`scripts/run_one_step_mpi.sh`：
+  - 新增 `FUXI_NOVA_PATCH_IM2COL_PACK_GROUP_BLOCKS` 透传。
+- 新增 `scripts/run_phase9b_patch_pack_group_sweep.sh` 和 `docs/phase9b_patch_pack_group_sweep.md`。
+
+关键约束：
+
+- sweep 脚本中的 `group=0` 表示 no-fusion base 路径，日志命名为 `base-*`。
+- `group=1` 等价 Phase9A，也是运行时开关的默认值。
+- `group>1` 要求 `patch_im2col_pack_fusion=1`。
+- 当前运行时把 group 限制在 `1..16`，避免每线程 scratch 被误设到过大。
+- group 越大，A-pack scratch 越大：`group=1/2/4/8` 分别约 `860.750KiB / 1.682MiB / 3.362MiB / 6.725MiB`。这可能减少 SME 入口次数，也可能进一步破坏 L2 局部性，因此本阶段是对比实验，不改变默认策略。
+
+推荐运行：
+
+```bash
+./scripts/run_phase9b_patch_pack_group_sweep.sh
+```
+
+默认输出：
+
+```text
+logs_nova/phase9-b/base-8p.log
+logs_nova/phase9-b/group1-8p.log
+logs_nova/phase9-b/group2-8p.log
+logs_nova/phase9-b/group4-8p.log
+logs_nova/phase9-b/group8-8p.log
+logs_nova/phase9-b/base-1p-check.log
+logs_nova/phase9-b/group1-1p-check.log
+...
+```
+
+当前已拉取部分结果：
+
+```text
+logs_nova/phase9-b/base-1p-check.log
+logs_nova/phase9-b/base-8p.log
+```
+
+这批日志只有 base/no-fusion，没有 `group1/group2/group4/group8`，因此不能判断 Phase9B group 是否有效。base 结果如下：
+
+| 路径 | wall | Patch total | im2col/A-pack | GEMM | 正确性 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| base 1p | `21.648s` | `631.088ms` | `395.877ms` | `204.788ms` | `RMSE/ref_std=0.008910378%`, nonfinite `0` |
+| base 8p avg | `23.914s` | `1046.720ms` | `553.965ms` | `461.766ms` | checksum 各 rank 一致 |
+
+与 Phase9A base 相比，1p 基本一致；8p Patch Embed 本次更慢，推测主要是机器状态或并发环境波动。后续需要补跑：
+
+```bash
+FUXI_NOVA_SKIP_BUILD=1 \
+FUXI_NOVA_PHASE9B_GROUPS=1,2,4,8 \
+./scripts/run_phase9b_patch_pack_group_sweep.sh
+```
+
+### Phase 9A：Patch Embed im2col-to-A-pack fusion 实验入口
+
+本次实现优先级1：把 DIDA-direct Patch Embed 的 producer 从“完整物化 row-major `patch_im2col`”改成可选的“直接写 SME A-pack scratch”。
+
+新增开关：
+
+```text
+FUXI_NOVA_PATCH_IM2COL_PACK_FUSION=1
+--patch-im2col-pack-fusion 1
+```
+
+实现范围：
+
+- `include/fuxi_nova/patch_embed.h`、`src/model/patch_embed.cpp`：
+  - 新增 `build_patch_im2col_a_packed_from_dida_direct_bf16_block()`。
+  - 它按 SME A 侧 layout 直接生成一个 `m_block x K` 的 packed scratch：
+    `a_packed[(k/2), row, lane2]`。
+- `include/fuxi_nova/kernels/sme_kernel.h`、`src/kernels/sme/sme_kernel.cpp`：
+  - 新增 `gemm_4za_prepacked_a_kblocked_accum_packed_b()`。
+  - 该 kernel 不再做 A-pack，只读取已经打包好的 A scratch，并复用 Phase4C 的 K-blocked FP32 accumulation 口径。
+- `include/fuxi_nova/model_sme.h`、`src/model/sme_model.cpp`：
+  - `PatchEmbedSmeArgs` 和 `DecoderOneStepSmeRuntime` 新增 `use_patch_im2col_pack_fusion`。
+  - `run_patch_embed_from_dida_direct()` 在开启 fusion 时按 `m_block` 交错执行 direct A-pack producer 和 prepacked-A GEMM。
+- `src/app/fuxi_nova_one_step.cpp`：
+  - 新增 CLI 配置、运行配置打印和校验。
+  - 开启 fusion 时 `OneStepWorkspace` 不再分配 `patch_im2col` DDR vector；HBM memory detail 也不再记录 `patch_im2col_hbm_tensor`。
+- `scripts/run_one_step.sh`、`scripts/run_one_step_mpi.sh`：
+  - 新增 `FUXI_NOVA_PATCH_IM2COL_PACK_FUSION` 透传。
+- 新增 `scripts/run_phase9a_patch_im2col_pack_fusion.sh` 和 `docs/phase9a_patch_im2col_pack_fusion.md`。
+
+关键约束：
+
+- Phase9A 第一版要求 `patch_gemm_kblocked=1`，否则启动时报错。原因是当前正确性和性能基线都建立在 Phase4C 的 K-blocked FP32 partial accumulation 上。
+- `const_embed` 暂不改，因为其 `K=486` 且没有 DIDA/forcing/reset 动态逻辑；本轮只处理 `patch_dida_direct`。
+- 新计时口径中，fusion 路径的 `im2col_ms/gemm_ms` 是每线程 block 累计时间最大值，不再是两个独立全局 pass 的 wall time。日志通过 `patch_im2col_pack_fusion=1` 标记该口径。
+
+推荐运行：
+
+```bash
+./scripts/run_phase9a_patch_im2col_pack_fusion.sh
+```
+
+默认输出：
+
+```text
+logs_nova/phase9-a/base-8p.log
+logs_nova/phase9-a/fusion-8p.log
+logs_nova/phase9-a/base-1p-check.log
+logs_nova/phase9-a/fusion-1p-check.log
+```
+
+设计意义：
+
+- 如果目标机验证通过，这一阶段可以作为论文中的 producer-consumer layout fusion 案例：消除 `patch_im2col [80000,6886] bf16` 这个约 `1050.7MiB` 的中间张量。
+- 该版本仍可能受到每个 `m_block` 一次 SME kernel 入口的开销影响。若性能收益不足，下一步应考虑“多 m-block A-pack buffer + range prepacked-A kernel”，在保持不物化全局 im2col 的同时减少 streaming-mode 入口次数。
+
+目标机结果已拉取：
+
+```text
+logs_nova/phase9-a/base-1p-check.log
+logs_nova/phase9-a/fusion-1p-check.log
+logs_nova/phase9-a/base-8p.log
+logs_nova/phase9-a/fusion-8p.log
+docs/figures/phase9a_patch_im2col_pack_fusion.svg
+```
+
+正确性：
+
+- base/fusion 的 1p final checksum 完全一致：`3247754114.622570`。
+- base/fusion 的 `RMSE/ref_std` 完全一致：`0.008910378%`。
+- `actual_nonfinite=0`，没有引入 NaN/Inf。
+
+性能结果：
+
+| 路径 | 1p wall | 1p Patch total | 1p Patch im2col/A-pack | 1p Patch GEMM | 8p wall avg | 8p Patch total | 8p Patch im2col/A-pack | 8p Patch GEMM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | `21.645s` | `626.793ms` | `392.311ms` | `204.043ms` | `23.770s` | `942.752ms` | `471.312ms` | `440.684ms` |
+| fusion | `21.402s` | `534.852ms` | `327.169ms` | `177.753ms` | `23.902s` | `787.779ms` | `360.006ms` | `397.136ms` |
+
+内存结果：
+
+| 路径 | workspace logical | HBM logical | HBM capacity | patch im2col logical write |
+| --- | ---: | ---: | ---: | ---: |
+| base | `8777.221MiB` | `8290.306MiB` | `3392.000MiB` | `1050.720MiB` |
+| fusion | `7726.501MiB` | `7239.586MiB` | `3392.000MiB` | `0MiB` |
+
+结论：
+
+- Phase9A 的数据流目标成立：`patch_im2col_hbm_tensor` 在 fusion memory detail 中消失，logical workspace 和 logical HBM 都减少 `1050.720MiB`。
+- Patch Embed 本身有稳定收益：1p `626.793ms -> 534.852ms`，约 `14.7%`；8p `942.752ms -> 787.779ms`，约 `16.4%`。
+- 8p end-to-end wall 未同步提升，rank 平均 `23.770s -> 23.902s`。这一轮 fusion 的 block chain 更慢，FFN 平均 `322.936ms/block -> 328.974ms/block`，Attention 平均 `356.726ms/block -> 358.553ms/block`，足以抵消一次性 Patch Embed 节省的约 `155ms`。
+- 物理 HBM capacity 不变是预期现象，因为 `slot_L0` 仍需要容纳后续 `upper_deconv_gemm`。这说明 Phase9A 是 logical tensor/lifetime 和热路径访存优化，不是当前静态 pool 的物理容量压缩。
+- 当前 fusion 的 A scratch 仍是完整 `K=6886`，`a_pack_scratch_kib=860.750`，超过单核 `768KiB L2`。后续若继续优化 Patch Embed，应做多 m-block group 或 K-tile-aware prepacked-A range kernel，减少 streaming-mode 入口并改善 L2 局部性。
+
 ## 2026-05-23
+
+### Phase 8A：小算子 SVE 化与 residual2 fusion 开关
+
+本轮切换到 Attention 以外的边角优化，新增两个独立 ablation 开关：
+
+- `FUXI_NOVA_SMALL_OP_SVE` / `--small-op-sve`：把 SwinBlock residual gate 切到 SVE 向量路径。第一版覆盖 `residual1`，以及未开启 residual2 fusion 时的 `residual2`。
+- `FUXI_NOVA_FFN_RESIDUAL2_FUSION` / `--ffn-residual2-fusion`：要求 `ffn_fused=1`，在 fused FFN final store 阶段直接执行 `after_attention + gate2 * FFN(output)`，移除独立的 residual2 pass。
+
+实现决策：
+
+- residual2 fusion 保留旧路径的数值舍入语义：先把 W2 FP32 accumulator 按 BF16 舍入，再参与 `gate2` residual，避免直接用 FP32 accumulator 带来额外数值漂移。
+- 开启 residual2 fusion 后，`residual2_ms=0` 是预期计时口径；对应工作并入 `ffn.total_ms`。
+- small-op SVE 暂不覆盖 RMSNorm，因为 RMSNorm 是 row reduction + scale，和 residual gate 的纯逐元素向量化不同，适合单独作为后续实验。
+
+新增/修改：
+
+- `include/fuxi_nova/model_sme.h`：`FfnSmeArgs`、`SwinBlockSmeArgs`、`SwinBlockChainSmeArgs`、`DecoderOneStepSmeRuntime` 增加 Phase8A 开关字段。
+- `src/model/sme_model.cpp`：新增 SVE residual gate 路径；block 调度根据开关选择 residual2 独立 pass 或 fused FFN 输出融合。
+- `src/kernels/sme/sme_kernel.cpp`：fused FFN kernel final store 支持可选 residual/gate，直接输出 residual2 后结果。
+- `src/app/fuxi_nova_one_step.cpp`、`scripts/run_one_step.sh`、`scripts/run_one_step_mpi.sh`：新增 CLI/env 透传和配置打印。
+- 新增 `scripts/run_phase8a_edge_ops.sh` 和 `docs/phase8a_edge_ops.md`。
+
+推荐运行：
+
+```bash
+./scripts/run_phase8a_edge_ops.sh
+```
+
+默认输出：
+
+```text
+logs_nova/phase8-a/base-8p.log
+logs_nova/phase8-a/small-sve-8p.log
+logs_nova/phase8-a/residual2-8p.log
+logs_nova/phase8-a/both-8p.log
+```
+
+本地验证：
+
+```bash
+bash -n scripts/run_one_step.sh scripts/run_one_step_mpi.sh scripts/run_phase8a_edge_ops.sh
+c++ -std=c++17 -Iinclude -DFUXI_NOVA_ENABLE_SME=0 -DFUXI_NOVA_ENABLE_MPI=0 -DFUXI_NOVA_ENABLE_FLASH_ATTENTION=1 -DFUXI_NOVA_ENABLE_SVE=0 -DFUXI_NOVA_ENABLE_NUMA=0 -fsyntax-only src/model/sme_model.cpp src/app/fuxi_nova_one_step.cpp
+git diff --check
+```
+
+目标机结果已拉取：
+
+```text
+logs_nova/phase8-a/base-8p.log
+logs_nova/phase8-a/small-sve-8p.log
+logs_nova/phase8-a/residual2-8p.log
+logs_nova/phase8-a/both-8p.log
+logs_nova/phase8-a/*-1p-check.log
+docs/figures/phase8a_edge_ops.svg
+```
+
+8p 结果：
+
+| 路径 | wall avg | block avg | Attention/block | FFN/block | Other/block |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| base | `24.115s` | `738.913ms` | `361.653ms` | `316.024ms` | `61.237ms` |
+| small-sve | `24.131s` | `738.364ms` | `361.999ms` | `317.305ms` | `59.059ms` |
+| residual2 | `23.371s` | `715.658ms` | `354.950ms` | `310.644ms` | `50.065ms` |
+| both | `24.127s` | `737.228ms` | `358.123ms` | `328.657ms` | `50.449ms` |
+
+1p correctness：
+
+| 路径 | wall | checksum | RMSE/ref std | nonfinite |
+| --- | ---: | ---: | ---: | ---: |
+| base | `21.396s` | `3247754114.622570` | `0.008910378%` | `0` |
+| small-sve | `21.741s` | `3247754114.622570` | `0.008910378%` | `0` |
+| residual2 | `21.432s` | `3247754114.622570` | `0.008910378%` | `0` |
+| both | `21.735s` | `3247754114.622570` | `0.008910378%` | `0` |
+
+结论：
+
+- 正确性完全健康，四组 checksum 和 final reference 误差完全一致。
+- `residual2 fusion` 是本轮唯一有效优化：8p wall `24.115s -> 23.371s`，约 `3.09%`；block avg 减少 `23.255ms/block`。
+- 1p 下 residual2 fusion 基本持平，说明它更像是减少 8p 并行下的物化中间张量读写/带宽压力，而不是降低单进程纯算力瓶颈。
+- `small-op SVE` 不建议默认开启：8p 无收益，1p 明显变慢。推测 residual gate 已经是内存带宽受限，当前手写 SVE BF16 load/round/store 不优于标量/编译器路径。
+- 推荐当前默认组合：`FUXI_NOVA_FFN_RESIDUAL2_FUSION=1`，`FUXI_NOVA_SMALL_OP_SVE=0`。
+
+### Phase 7B-A2：single-KV 路径恢复 FP32 accumulator/finalize
+
+第一次 Phase7B 结果显示，single-KV softmax 专用化本身有效，但 direct finalize 从 BF16 `o_partial` 直接做 `bf16_to_f32 -> scale -> f32_to_bf16`，导致 finalize 从约 `2.3ms/block` 回退到 `8.5-8.9ms/block`，抵消了 softmax 收益。
+
+本轮做 A2 修正：
+
+- 保留 `kv_tile=640` single-KV fast path 和 no-mask / shifted-last-row-mask 两条 softmax 专用路径。
+- `P@V` 后重新把 BF16 `o_partial` 解码到 FP32 `flash_o_acc`。
+- finalize 从 FP32 `flash_o_acc` 读取并乘 `row_sum^-1`，恢复 Phase7A 的 accumulator/finalize 组织。
+- 这会重新引入 `pv_accumulate_thread_avg_ms`，但目标是把 `finalize_thread_avg_ms` 从 A1 的 `8.5ms` 拉回 Phase7A 的 `2.3ms` 附近。
+
+脚本变更：
+
+- `scripts/run_phase7b_attention_single_tile.sh` 新增 `FUXI_NOVA_PHASE7B_LOG_TAG`。
+- 默认 tag 改为 `single-kv640-a2`，避免覆盖第一次 Phase7B direct-finalize 日志。
+
+默认输出：
+
+```text
+logs_nova/phase7-b/single-kv640-a2-8p.log
+logs_nova/phase7-b/single-kv640-a2-1p-check.log
+```
+
+运行方式：
+
+```bash
+./scripts/run_phase7b_attention_single_tile.sh
+```
+
+目标机 A2 结果已拉取：
+
+```text
+logs_nova/phase7-b/single-kv640-a2-8p.log
+logs_nova/phase7-b/single-kv640-a2-1p-check.log
+docs/figures/phase7b_a2_result.svg
+```
+
+1p final check：
+
+| 路径 | wall | Attention/block | Core wall | Softmax thread | PV total | PV accumulate | Finalize | RMSE/ref std |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase7A `kv640` | `21.970s` | `343.050ms` | `211.125ms` | `170.587ms` | `11.497ms` | `0.626ms` | `2.285ms` | `0.008910378%` |
+| Phase7B A1 direct finalize | `21.770s` | `342.039ms` | `210.603ms` | `164.646ms` | `17.034ms` | `0.000ms` | `8.476ms` | `0.008910378%` |
+| Phase7B A2 FP32 accumulator | `21.457s` | `336.340ms` | `204.852ms` | `164.171ms` | `11.271ms` | `0.450ms` | `2.292ms` | `0.008910378%` |
+
+8p rank average：
+
+| 路径 | wall avg | Attention/block | Core wall | Softmax thread | PV total | PV accumulate | Finalize | FFN/block |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase7A `kv640` | `24.553s` | `365.551ms` | `222.843ms` | `176.650ms` | `11.540ms` | `0.711ms` | `2.363ms` | `325.707ms` |
+| Phase7B A1 direct finalize | `24.280s` | `364.405ms` | `222.965ms` | `172.742ms` | `16.894ms` | `0.000ms` | `8.852ms` | `319.780ms` |
+| Phase7B A2 FP32 accumulator | `24.383s` | `361.063ms` | `217.906ms` | `171.702ms` | `11.042ms` | `0.541ms` | `2.444ms` | `323.588ms` |
+
+结论：
+
+- A2 正确性完全健康：`nonfinite_dida_output=0`，checksum 与 Phase7A `kv640` 一致，`rmse/ref_std=0.008910378%`。
+- A2 成功修复 A1 的 finalize 回退：1p finalize `8.476ms -> 2.292ms`，8p `8.852ms -> 2.444ms`。
+- 相比 Phase7A，A2 的 softmax 专用化收益保留：1p softmax `170.587ms -> 164.171ms`，8p `176.650ms -> 171.702ms`。
+- Attention core 得到实质收益：1p `211.125ms -> 204.852ms`，8p `222.843ms -> 217.906ms`。
+- Phase7B-A2 可以作为当前 best path 的 Attention core 实现；后续 Attention 优化应转向 softmax 行内进一步向量化或减少 P-packed 写入，而不是继续切 KV tile。
+
+### Phase 7B：FlashAttention `kv_tile=640` single-KV 专用路径
+
+Phase7A 证明 `kv_tile=640` 是当前最佳 KV tile。由此可以进一步简化 FlashAttention core：当 KV 方向只有一个 tile 时，不再需要通用 online multi-tile softmax 的跨 tile `old_max/new_max/alpha` rescale 和 `O_acc` 累加逻辑。
+
+新增文档和脚本：
+
+```text
+docs/phase7b_attention_single_tile.md
+scripts/run_phase7b_attention_single_tile.sh
+```
+
+代码变更：
+
+- `src/model/sme_model.cpp` 新增 `run_attention_slice_flash_single_kv_tile()`，当 `flash_kv_tile=640` 且 `qkv_flash_packed=0` 时自动进入该路径。
+- 新增 no-mask 和 shifted last-row mask 两条 single-tile softmax 行路径：
+
+```text
+run_flash_softmax_rows_single_tile_nomask()
+run_flash_softmax_rows_single_tile_shifted_last_row()
+```
+
+- `prod_double`、`sve_poly_exp5`、`sve_poly_exp7`、`sve_fexpa_exp2` 都有对应 single-tile row softmax 实现。
+- single-tile 路径仍保持 Phase7A 的数值结构：写未归一化的 `P` 到 A-packed layout，执行 `P@V` 后再按 `row_sum` 归一化输出。这避免了把概率先归一化再 BF16 化导致额外数值差异。
+- 奇数块与偶数块没有复制整条 pipeline。core 内只拆真正有语义差异的部分：偶数块和奇数块非最后纬度窗口走 no-mask，奇数块最后纬度窗口走 shifted last-row mask。
+
+运行方式：
+
+```bash
+./scripts/run_phase7b_attention_single_tile.sh
+```
+
+默认输出：
+
+```text
+logs_nova/phase7-b/single-kv640-8p.log
+logs_nova/phase7-b/single-kv640-1p-check.log
+```
+
+预期观察：
+
+- `softmax_thread_avg_ms` 应下降，因为 single tile 下不再做跨 tile rescale。
+- `pv_accumulate_thread_avg_ms` 应接近 `0`，因为只有一个 `P@V` partial，不需要累加到 `O_acc`。
+- `finalize_thread_avg_ms` 仍然存在，因为当前保留了 `O_partial / row_sum` 的数值路径。
+- 正确性仍以 1p final DIDA 对 Stage10-C dump 的 `rmse/ref_std` 为准。
+
+目标机结果已拉取，并更新文档图表：
+
+```text
+logs_nova/phase7-b/single-kv640-8p.log
+logs_nova/phase7-b/single-kv640-1p-check.log
+docs/figures/phase7b_single_tile_breakdown.svg
+```
+
+1p final check：
+
+| 路径 | wall | Attention/block | Core wall | Softmax thread | PV total | PV accumulate | Finalize | RMSE/ref std |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase7A `kv640` | `21.970s` | `343.050ms` | `211.125ms` | `170.587ms` | `11.497ms` | `0.626ms` | `2.285ms` | `0.008910378%` |
+| Phase7B single-KV | `21.770s` | `342.039ms` | `210.603ms` | `164.646ms` | `17.034ms` | `0.000ms` | `8.476ms` | `0.008910378%` |
+
+8p rank average：
+
+| 路径 | wall avg | Attention/block | Core wall | Softmax thread | PV total | PV accumulate | Finalize | FFN/block |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase7A `kv640` | `24.553s` | `365.551ms` | `222.843ms` | `176.650ms` | `11.540ms` | `0.711ms` | `2.363ms` | `325.707ms` |
+| Phase7B single-KV | `24.280s` | `364.405ms` | `222.965ms` | `172.742ms` | `16.894ms` | `0.000ms` | `8.852ms` | `319.780ms` |
+
+结论：
+
+- 正确性完全健康：`nonfinite_dida_output=0`，checksum 与 Phase7A `kv640` 一致，`rmse/ref_std=0.008910378%`。
+- softmax 专用化有效：1p softmax thread 下降 `5.941ms/block`，8p 下降 `3.908ms/block`。
+- 但 direct finalize 明显回退：1p finalize 增加 `6.191ms/block`，8p 增加 `6.489ms/block`，基本抵消甚至超过 softmax 收益。
+- 8p wall 虽然从 `24.553s` 降到 `24.280s`，但 Attention core 几乎没有变快，且 FFN/block 同时下降，不能把 wall 降幅完全归因于 Phase7B。
+- Phase7B 目前不能作为最终 best path；下一步应做 Phase7B-A2，保留 single-KV softmax 专用逻辑，但恢复 Phase7A 的 FP32 accumulator/finalize 组织，或者写 SVE finalize kernel。
 
 ### Phase 7A：FlashAttention KV tile sweep 与 masked 空 tile 跳过
 
@@ -63,6 +585,52 @@ logs_nova/phase7-a/kv640-8p.log
 ```
 
 本地验证只做脚本语法和静态检查；SME/MPI 目标性能仍需要在 920F 上运行后拉取日志分析。
+
+目标机 8p sweep 结果已拉取，并更新文档图表：
+
+```text
+docs/phase7a_attention_tile_sweep.md
+docs/figures/phase7a_attention_kv_tile_sweep.svg
+```
+
+结果汇总：
+
+| KV tile | 8p wall avg | rank range | Attention/block | Core wall | Softmax thread | QK thread | PV thread | KV tiles | active/skipped |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | `26.538s` | `26.393-26.649s` | `427.110ms` | `284.561ms` | `221.382ms` | `10.630ms` | `19.124ms` | `153600` | `150144/3456` |
+| 128 | `25.560s` | `25.456-25.649s` | `393.668ms` | `250.538ms` | `198.893ms` | `10.757ms` | `15.229ms` | `76800` | `75264/1536` |
+| 256 | `25.102s` | `25.003-25.145s` | `377.409ms` | `233.564ms` | `188.281ms` | `11.036ms` | `12.907ms` | `46080` | `45312/768` |
+| 320 | `24.771s` | `24.520-24.858s` | `368.754ms` | `225.446ms` | `182.554ms` | `10.530ms` | `11.968ms` | `30720` | `30336/384` |
+| 640 | `24.553s` | `24.412-24.690s` | `365.551ms` | `222.843ms` | `176.650ms` | `12.688ms` | `11.540ms` | `15360` | `15360/0` |
+
+结论：
+
+- `kv_tile=640` 是本轮最快配置，相比默认 `128` 的 `25.560s` 快 `1.007s`，约 `3.94%`。
+- Attention/block `393.668ms -> 365.551ms`，core wall `250.538ms -> 222.843ms`，说明收益直接来自 Attention core。
+- 主要收益来自减少 online softmax/PV tile loop：softmax thread `198.893ms -> 176.650ms`，PV thread `15.229ms -> 11.540ms`。
+- QK thread `10.757ms -> 12.688ms` 反而略变慢，说明大 KV tile 不是让 GEMM 更快，而是让 softmax 和 accumulation 的分段次数减少。
+- masked 空 tile skip 正确但不是主收益。`kv64` skip 最多却最慢，`kv640` 不发生 tile-level skip 却最快。
+- 所有 8p 日志 `nonfinite_dida_output=0` 且同一日志内 rank checksum 一致；但本轮未开启 Stage10-C reference check，不同 KV tile checksum 不同属于 online softmax 分块顺序变化导致的预期非结合性差异。接入默认前建议先跑 `kv640` 的 1p final reference check。
+
+补充 1p final reference check 结果：
+
+```text
+logs_nova/phase7-a/kv320-1p-check.log
+logs_nova/phase7-a/kv640-1p-check.log
+```
+
+性能与最终输出误差：
+
+| KV tile | 1p wall | Attention/block | Core wall | Softmax thread | FFN/block | nonfinite | RMSE/ref std | mean abs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 320 | `22.187s` | `350.028ms` | `218.384ms` | `177.406ms` | `289.695ms` | `0` | `0.008931153%` | `0.538579` |
+| 640 | `21.970s` | `343.050ms` | `211.125ms` | `170.587ms` | `288.472ms` | `0` | `0.008910378%` | `0.536205` |
+
+最终判断：
+
+- `kv_tile=640` 不仅在 8p sweep 中最快，在 1p final reference check 中也略快于 `320`，并且最终 DIDA 输出误差略小。
+- `kv_tile=640` 的 `rmse/ref_std=0.008910378%`，与 Phase6C-D 最佳路径约 `0.009%` 的误差量级一致，没有观察到因为改变 online softmax tile 顺序导致的异常误差放大。
+- 当前最佳生产配置建议显式设置 `FUXI_NOVA_FLASH_KV_TILE=640`；C++ 默认值暂时仍保留 `128` 以维持历史兼容。
 
 ### 阶段性优化总结：整理 Phase2D 到 Phase6C-D 的主路径收益
 

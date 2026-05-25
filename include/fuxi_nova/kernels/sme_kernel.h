@@ -105,6 +105,29 @@ void gemm_4za_kblocked_accum_packed_b_range(
     std::uint16_t* scratch,
     float* c_accum);
 
+void gemm_4za_prepacked_a_kblocked_accum_packed_b(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_packed,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum);
+
+void gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    int block_count,
+    const std::uint16_t* a_packed_group,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum);
+
 void ffn_fused4za_gate_a_pack_range(
     int m_begin,
     int m_end,
@@ -122,7 +145,9 @@ void ffn_fused4za_gate_a_pack_range(
     std::uint16_t* a_scratch,
     float* w1_colmajor,
     std::uint16_t* gate_a_packed,
-    float* c_accum);
+    float* c_accum,
+    const std::uint16_t* residual = nullptr,
+    const float* residual_gate = nullptr);
 
 void pack_a_2way_scratch_workspace(
     int m,

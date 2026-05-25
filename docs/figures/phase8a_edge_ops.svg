@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <defs>
+    <style>
+      .title { font: 700 24px sans-serif; fill: #172033; }
+      .subtitle { font: 13px sans-serif; fill: #475569; }
+      .label { font: 12px sans-serif; fill: #334155; }
+      .small { font: 11px sans-serif; fill: #64748b; }
+      .axis { stroke: #334155; stroke-width: 1.2; }
+      .grid { stroke: #d7dee8; stroke-width: .8; stroke-dasharray: 4 5; }
+      .att { fill: #3b82f6; }
+      .ffn { fill: #f97316; }
+      .other { fill: #22c55e; }
+      .wall { fill: #64748b; }
+    </style>
+  </defs>
+
+  <text class="title" x="64" y="42">Phase8A Edge Ops Ablation</text>
+  <text class="subtitle" x="64" y="66">8p NUMA8-15, current best stack. residual2-only is fastest; small-op SVE is not profitable in this run.</text>
+
+  <text class="label" x="64" y="108">8p wall time</text>
+  <line class="axis" x1="84" y1="326" x2="572" y2="326"/>
+  <line class="axis" x1="84" y1="120" x2="84" y2="326"/>
+  <line class="grid" x1="84" y1="326" x2="572" y2="326"/>
+  <line class="grid" x1="84" y1="274.5" x2="572" y2="274.5"/>
+  <line class="grid" x1="84" y1="223" x2="572" y2="223"/>
+  <line class="grid" x1="84" y1="171.5" x2="572" y2="171.5"/>
+  <line class="grid" x1="84" y1="120" x2="572" y2="120"/>
+  <text class="small" x="76" y="330" text-anchor="end">23.0s</text>
+  <text class="small" x="76" y="278.5" text-anchor="end">23.5s</text>
+  <text class="small" x="76" y="227" text-anchor="end">24.0s</text>
+  <text class="small" x="76" y="175.5" text-anchor="end">24.5s</text>
+  <text class="small" x="76" y="124" text-anchor="end">25.0s</text>
+
+  <rect class="wall" x="126" y="211.2" width="58" height="114.8"/>
+  <rect class="wall" x="238" y="209.5" width="58" height="116.5"/>
+  <rect class="wall" x="350" y="287.8" width="58" height="38.2"/>
+  <rect class="wall" x="462" y="209.9" width="58" height="116.1"/>
+  <text class="small" x="155" y="201" text-anchor="middle">24.115s</text>
+  <text class="small" x="267" y="199" text-anchor="middle">24.131s</text>
+  <text class="small" x="379" y="278" text-anchor="middle">23.371s</text>
+  <text class="small" x="491" y="200" text-anchor="middle">24.127s</text>
+  <text class="small" x="155" y="350" text-anchor="middle">base</text>
+  <text class="small" x="267" y="350" text-anchor="middle">small-sve</text>
+  <text class="small" x="379" y="350" text-anchor="middle">residual2</text>
+  <text class="small" x="491" y="350" text-anchor="middle">both</text>
+
+  <text class="label" x="660" y="108">Average block breakdown</text>
+  <line class="axis" x1="688" y1="326" x2="1190" y2="326"/>
+  <line class="axis" x1="688" y1="120" x2="688" y2="326"/>
+  <line class="grid" x1="688" y1="326" x2="1190" y2="326"/>
+  <line class="grid" x1="688" y1="275" x2="1190" y2="275"/>
+  <line class="grid" x1="688" y1="224" x2="1190" y2="224"/>
+  <line class="grid" x1="688" y1="173" x2="1190" y2="173"/>
+  <line class="grid" x1="688" y1="122" x2="1190" y2="122"/>
+  <text class="small" x="680" y="330" text-anchor="end">0ms</text>
+  <text class="small" x="680" y="279" text-anchor="end">200ms</text>
+  <text class="small" x="680" y="228" text-anchor="end">400ms</text>
+  <text class="small" x="680" y="177" text-anchor="end">600ms</text>
+  <text class="small" x="680" y="126" text-anchor="end">800ms</text>
+
+  <rect class="att" x="730" y="233.8" width="58" height="92.2"/>
+  <rect class="ffn" x="730" y="153.3" width="58" height="80.6"/>
+  <rect class="other" x="730" y="137.7" width="58" height="15.6"/>
+  <rect class="att" x="842" y="233.7" width="58" height="92.3"/>
+  <rect class="ffn" x="842" y="152.8" width="58" height="80.9"/>
+  <rect class="other" x="842" y="137.7" width="58" height="15.1"/>
+  <rect class="att" x="954" y="235.5" width="58" height="90.5"/>
+  <rect class="ffn" x="954" y="156.3" width="58" height="79.2"/>
+  <rect class="other" x="954" y="143.5" width="58" height="12.8"/>
+  <rect class="att" x="1066" y="234.7" width="58" height="91.3"/>
+  <rect class="ffn" x="1066" y="150.9" width="58" height="83.8"/>
+  <rect class="other" x="1066" y="138.0" width="58" height="12.9"/>
+
+  <text class="small" x="759" y="128" text-anchor="middle">739ms</text>
+  <text class="small" x="871" y="128" text-anchor="middle">738ms</text>
+  <text class="small" x="983" y="134" text-anchor="middle">716ms</text>
+  <text class="small" x="1095" y="128" text-anchor="middle">737ms</text>
+  <text class="small" x="759" y="350" text-anchor="middle">base</text>
+  <text class="small" x="871" y="350" text-anchor="middle">small-sve</text>
+  <text class="small" x="983" y="350" text-anchor="middle">residual2</text>
+  <text class="small" x="1095" y="350" text-anchor="middle">both</text>
+
+  <rect class="att" x="710" y="396" width="14" height="14"/>
+  <text class="small" x="730" y="407">Attention</text>
+  <rect class="ffn" x="800" y="396" width="14" height="14"/>
+  <text class="small" x="820" y="407">FFN</text>
+  <rect class="other" x="870" y="396" width="14" height="14"/>
+  <text class="small" x="890" y="407">Other: norm/residual/shift/layout</text>
+
+  <text class="label" x="64" y="442">Key numeric summary</text>
+  <text class="small" x="64" y="468">base: wall 24.115s, block 738.9ms, Attention 361.7ms, FFN 316.0ms, Other 61.2ms.</text>
+  <text class="small" x="64" y="492">small-sve: wall 24.131s, block 738.4ms. Manual SVE residual gate does not improve wall.</text>
+  <text class="small" x="64" y="516">residual2: wall 23.371s, block 715.7ms, Other 50.1ms. Best Phase8A point in this log.</text>
+  <text class="small" x="64" y="540">both: wall 24.127s, block 737.2ms. small-op SVE cancels residual2-only gain.</text>
+  <text class="small" x="64" y="584">Correctness: all 1p checks have checksum 3247754114.622570, nonfinite=0, RMSE/ref_std=0.008910378%.</text>
+  <text class="small" x="64" y="610">Interpretation: keep residual2 fusion as candidate default; keep small-op SVE as ablation-only/off by default.</text>
+</svg>

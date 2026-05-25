@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="560" viewBox="0 0 980 560">
+  <style>
+    .bg { fill: #fbfaf7; }
+    .panel { fill: #ffffff; stroke: #d9d2c3; stroke-width: 1; }
+    .grid { stroke: #e9e2d5; stroke-width: 1; }
+    .axis { stroke: #6f6658; stroke-width: 1.3; }
+    .title { font: 700 22px Georgia, serif; fill: #2e2a24; }
+    .subtitle { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6d6255; }
+    .label { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #554d44; }
+    .small { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #70675c; }
+    .soft { fill: #8b6bb3; }
+    .pv { fill: #4f7a6f; }
+    .fin { fill: #b6573d; }
+    .core { fill: #2f6f9f; }
+    .wall { fill: #244f47; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="980" height="560"/>
+  <text class="title" x="40" y="36">Phase7B single-KV-tile path: mixed result</text>
+  <text class="subtitle" x="40" y="58">Baseline = Phase7A kv640. Specialized path lowers softmax, but scalar finalize regresses.</text>
+
+  <rect class="panel" x="54" y="84" width="404" height="390" rx="10"/>
+  <text class="label" x="74" y="110">1p thread-time components (ms/block)</text>
+  <line class="grid" x1="104" y1="430" x2="425" y2="430"/>
+  <line class="grid" x1="104" y1="350" x2="425" y2="350"/>
+  <line class="grid" x1="104" y1="270" x2="425" y2="270"/>
+  <line class="grid" x1="104" y1="190" x2="425" y2="190"/>
+  <line class="axis" x1="104" y1="430" x2="425" y2="430"/>
+  <text class="small" x="72" y="434">0</text>
+  <text class="small" x="66" y="354">50</text>
+  <text class="small" x="60" y="274">100</text>
+  <text class="small" x="60" y="194">150</text>
+
+  <rect class="soft" x="129" y="157.1" width="36" height="272.9" rx="4"/>
+  <rect class="soft" x="174" y="166.6" width="36" height="263.4" rx="4"/>
+  <rect class="pv" x="240" y="411.6" width="36" height="18.4" rx="4"/>
+  <rect class="pv" x="285" y="416.3" width="36" height="13.7" rx="4"/>
+  <rect class="fin" x="351" y="426.3" width="36" height="3.7" rx="4"/>
+  <rect class="fin" x="396" y="416.4" width="36" height="13.6" rx="4"/>
+
+  <text class="small" x="111" y="148">170.6</text>
+  <text class="small" x="165" y="158">164.6</text>
+  <text class="small" x="228" y="405">11.5</text>
+  <text class="small" x="275" y="410">17.0</text>
+  <text class="small" x="340" y="420">2.3</text>
+  <text class="small" x="386" y="410">8.5</text>
+
+  <text class="small" x="117" y="454">softmax</text>
+  <text class="small" x="248" y="454">PV</text>
+  <text class="small" x="360" y="454">finalize</text>
+  <text class="small" x="118" y="486">left: 7A</text>
+  <text class="small" x="118" y="504">right: 7B</text>
+
+  <rect class="panel" x="522" y="84" width="404" height="390" rx="10"/>
+  <text class="label" x="542" y="110">8p rank-avg components (ms/block)</text>
+  <line class="grid" x1="572" y1="430" x2="893" y2="430"/>
+  <line class="grid" x1="572" y1="350" x2="893" y2="350"/>
+  <line class="grid" x1="572" y1="270" x2="893" y2="270"/>
+  <line class="grid" x1="572" y1="190" x2="893" y2="190"/>
+  <line class="axis" x1="572" y1="430" x2="893" y2="430"/>
+  <text class="small" x="540" y="434">0</text>
+  <text class="small" x="534" y="354">50</text>
+  <text class="small" x="528" y="274">100</text>
+  <text class="small" x="528" y="194">150</text>
+
+  <rect class="soft" x="597" y="147.4" width="36" height="282.6" rx="4"/>
+  <rect class="soft" x="642" y="153.6" width="36" height="276.4" rx="4"/>
+  <rect class="pv" x="708" y="411.5" width="36" height="18.5" rx="4"/>
+  <rect class="pv" x="753" y="403.0" width="36" height="27.0" rx="4"/>
+  <rect class="fin" x="819" y="426.2" width="36" height="3.8" rx="4"/>
+  <rect class="fin" x="864" y="415.8" width="36" height="14.2" rx="4"/>
+
+  <text class="small" x="579" y="138">176.7</text>
+  <text class="small" x="633" y="145">172.7</text>
+  <text class="small" x="696" y="405">11.5</text>
+  <text class="small" x="743" y="397">16.9</text>
+  <text class="small" x="808" y="420">2.4</text>
+  <text class="small" x="854" y="409">8.9</text>
+
+  <text class="small" x="585" y="454">softmax</text>
+  <text class="small" x="716" y="454">PV</text>
+  <text class="small" x="828" y="454">finalize</text>
+  <text class="small" x="586" y="486">left: 7A</text>
+  <text class="small" x="586" y="504">right: 7B</text>
+
+  <rect class="soft" x="54" y="508" width="12" height="12"/>
+  <text class="small" x="72" y="518">softmax thread</text>
+  <rect class="pv" x="212" y="508" width="12" height="12"/>
+  <text class="small" x="230" y="518">PV total</text>
+  <rect class="fin" x="330" y="508" width="12" height="12"/>
+  <text class="small" x="348" y="518">finalize</text>
+  <text class="subtitle" x="54" y="545">Conclusion: the softmax specialization works, but direct BF16 partial finalize costs more than the removed accumulation.</text>
+</svg>

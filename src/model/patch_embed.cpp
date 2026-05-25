@@ -69,6 +69,48 @@ void validate_token_range(int token_begin, int token_end) {
     }
 }
 
+void validate_even_padded_k(PatchIm2ColShape shape) {
+    if ((shape.k_padded % 2) != 0) {
+        throw std::invalid_argument("patch im2col A-pack requires even k_padded");
+    }
+}
+
+std::uint16_t dida_direct_patch_value_bf16_unchecked(
+    int token,
+    int k,
+    PatchIm2ColShape shape,
+    ConstF32NchwView dida_input,
+    const float* forcing_sst,
+    const float* forcing_tcw,
+    const ModelBufferViews& buffers,
+    std::size_t plane) {
+    if (k >= kRawK || k >= shape.k_padded) {
+        return 0;
+    }
+
+    constexpr int patch_area = StaticConfig::kPatch * StaticConfig::kPatch;
+    const int fc = k / patch_area;
+    const int patch_offset = k - fc * patch_area;
+    const int kh = patch_offset / StaticConfig::kPatch;
+    const int kw = patch_offset - kh * StaticConfig::kPatch;
+    const int oh = token / StaticConfig::kGridW;
+    const int ow = token - oh * StaticConfig::kGridW;
+    const int ih = oh * StaticConfig::kPatch + kh;
+    const int iw = ow * StaticConfig::kPatch + kw;
+    const std::size_t pixel =
+        static_cast<std::size_t>(ih) * StaticConfig::kImageW +
+        static_cast<std::size_t>(iw);
+
+    return f32_to_bf16(normalized_reset_value_unchecked(
+        fc,
+        pixel,
+        plane,
+        dida_input,
+        forcing_sst,
+        forcing_tcw,
+        buffers));
+}
+
 void validate_row_range(int rows, int cols, int row_begin, int row_end) {
     if (rows <= 0 || cols <= 0) {
         throw std::invalid_argument("row-major bf16 tensor shape is invalid");
@@ -230,6 +272,60 @@ void build_patch_im2col_from_dida_direct_bf16(
         0,
         StaticConfig::kTokens,
         im2col);
+}
+
+void build_patch_im2col_a_packed_from_dida_direct_bf16_block(
+    ConstF32NchwView dida_input,
+    const ForcingState& forcing,
+    const ModelBufferViews& buffers,
+    PatchIm2ColShape shape,
+    int token_begin,
+    int rows,
+    std::uint16_t* a_packed) {
+    validate_dida_input(dida_input);
+    validate_forcing_state(forcing);
+    validate_model_buffers(buffers);
+    validate_patch_im2col_shape(shape);
+    validate_even_padded_k(shape);
+    if (rows <= 0) {
+        throw std::invalid_argument("patch im2col A-pack rows must be positive");
+    }
+    validate_token_range(token_begin, token_begin + rows);
+    if (a_packed == nullptr) {
+        throw std::invalid_argument("patch im2col A-pack output is null");
+    }
+
+    const float* forcing_sst = forcing.sst();
+    const float* forcing_tcw = forcing.tcw();
+    const std::size_t plane = fixed_plane_size();
+    const int k_pairs = shape.k_padded / 2;
+
+    for (int pair = 0; pair < k_pairs; ++pair) {
+        const int k0 = 2 * pair;
+        std::uint16_t* packed_pair =
+            a_packed + static_cast<std::size_t>(pair) * 2 * rows;
+        for (int row = 0; row < rows; ++row) {
+            const int token = token_begin + row;
+            packed_pair[2 * row + 0] = dida_direct_patch_value_bf16_unchecked(
+                token,
+                k0 + 0,
+                shape,
+                dida_input,
+                forcing_sst,
+                forcing_tcw,
+                buffers,
+                plane);
+            packed_pair[2 * row + 1] = dida_direct_patch_value_bf16_unchecked(
+                token,
+                k0 + 1,
+                shape,
+                dida_input,
+                forcing_sst,
+                forcing_tcw,
+                buffers,
+                plane);
+        }
+    }
 }
 
 void add_bias_bf16_range(

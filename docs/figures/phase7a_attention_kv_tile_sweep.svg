@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="580" viewBox="0 0 980 580">
+  <style>
+    .bg { fill: #fbfaf7; }
+    .panel { fill: #ffffff; stroke: #d9d2c3; stroke-width: 1; }
+    .grid { stroke: #e9e2d5; stroke-width: 1; }
+    .axis { stroke: #6f6658; stroke-width: 1.3; }
+    .title { font: 700 22px Georgia, serif; fill: #2e2a24; }
+    .subtitle { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6d6255; }
+    .label { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #554d44; }
+    .small { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #70675c; }
+    .wallbar { fill: #4f7a6f; }
+    .wallbar-best { fill: #244f47; }
+    .attn { fill: none; stroke: #b6573d; stroke-width: 3; }
+    .core { fill: none; stroke: #2f6f9f; stroke-width: 3; }
+    .softmax { fill: none; stroke: #8b6bb3; stroke-width: 3; }
+    .dot-attn { fill: #b6573d; }
+    .dot-core { fill: #2f6f9f; }
+    .dot-softmax { fill: #8b6bb3; }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="980" height="580"/>
+  <text class="title" x="40" y="36">Phase7A FlashAttention KV tile sweep</text>
+  <text class="subtitle" x="40" y="58">8p NUMA8-15, HBM+weight staging, Flash KV cache, FEXPA softmax, fused FFN 4za_alt+poly5</text>
+
+  <rect class="panel" x="58" y="78" width="864" height="172" rx="10"/>
+  <text class="label" x="74" y="104">one-step wall time, rank avg (s)</text>
+  <line class="grid" x1="112" y1="230" x2="892" y2="230"/>
+  <line class="grid" x1="112" y1="175" x2="892" y2="175"/>
+  <line class="grid" x1="112" y1="120" x2="892" y2="120"/>
+  <line class="axis" x1="112" y1="230" x2="892" y2="230"/>
+  <text class="small" x="76" y="234">24.0</text>
+  <text class="small" x="76" y="179">25.0</text>
+  <text class="small" x="76" y="124">26.0</text>
+
+  <rect class="wallbar" x="109" y="90.4" width="82" height="139.6" rx="5"/>
+  <rect class="wallbar" x="279" y="144.2" width="82" height="85.8" rx="5"/>
+  <rect class="wallbar" x="449" y="169.4" width="82" height="60.6" rx="5"/>
+  <rect class="wallbar" x="619" y="187.6" width="82" height="42.4" rx="5"/>
+  <rect class="wallbar-best" x="789" y="199.6" width="82" height="30.4" rx="5"/>
+
+  <text class="label" x="111" y="84">26.538</text>
+  <text class="label" x="281" y="138">25.560</text>
+  <text class="label" x="451" y="163">25.102</text>
+  <text class="label" x="621" y="181">24.771</text>
+  <text class="label" x="791" y="193">24.553</text>
+
+  <text class="label" x="133" y="247">64</text>
+  <text class="label" x="300" y="247">128</text>
+  <text class="label" x="470" y="247">256</text>
+  <text class="label" x="640" y="247">320</text>
+  <text class="label" x="810" y="247">640</text>
+
+  <rect class="panel" x="58" y="278" width="864" height="238" rx="10"/>
+  <text class="label" x="74" y="304">Attention per block and core components (ms)</text>
+  <line class="grid" x1="112" y1="500" x2="892" y2="500"/>
+  <line class="grid" x1="112" y1="452.5" x2="892" y2="452.5"/>
+  <line class="grid" x1="112" y1="405" x2="892" y2="405"/>
+  <line class="grid" x1="112" y1="357.5" x2="892" y2="357.5"/>
+  <line class="grid" x1="112" y1="310" x2="892" y2="310"/>
+  <line class="axis" x1="112" y1="500" x2="892" y2="500"/>
+  <text class="small" x="76" y="504">160</text>
+  <text class="small" x="76" y="456">230</text>
+  <text class="small" x="76" y="409">300</text>
+  <text class="small" x="76" y="361">370</text>
+  <text class="small" x="76" y="314">440</text>
+
+  <polyline class="attn" points="150,318.1 320,340.8 490,351.8 660,357.7 830,359.9"/>
+  <polyline class="core" points="150,415.5 320,438.6 490,450.1 660,455.6 830,457.4"/>
+  <polyline class="softmax" points="150,458.3 320,473.6 490,480.8 660,484.7 830,488.7"/>
+
+  <circle class="dot-attn" cx="150" cy="318.1" r="4"/>
+  <circle class="dot-attn" cx="320" cy="340.8" r="4"/>
+  <circle class="dot-attn" cx="490" cy="351.8" r="4"/>
+  <circle class="dot-attn" cx="660" cy="357.7" r="4"/>
+  <circle class="dot-attn" cx="830" cy="359.9" r="4"/>
+
+  <circle class="dot-core" cx="150" cy="415.5" r="4"/>
+  <circle class="dot-core" cx="320" cy="438.6" r="4"/>
+  <circle class="dot-core" cx="490" cy="450.1" r="4"/>
+  <circle class="dot-core" cx="660" cy="455.6" r="4"/>
+  <circle class="dot-core" cx="830" cy="457.4" r="4"/>
+
+  <circle class="dot-softmax" cx="150" cy="458.3" r="4"/>
+  <circle class="dot-softmax" cx="320" cy="473.6" r="4"/>
+  <circle class="dot-softmax" cx="490" cy="480.8" r="4"/>
+  <circle class="dot-softmax" cx="660" cy="484.7" r="4"/>
+  <circle class="dot-softmax" cx="830" cy="488.7" r="4"/>
+
+  <text class="label" x="132" y="517">64</text>
+  <text class="label" x="300" y="517">128</text>
+  <text class="label" x="470" y="517">256</text>
+  <text class="label" x="640" y="517">320</text>
+  <text class="label" x="810" y="517">640</text>
+  <text class="small" x="910" y="518">KV tile</text>
+
+  <circle class="dot-attn" cx="650" cy="302" r="4"/>
+  <text class="small" x="662" y="306">Attention/block</text>
+  <circle class="dot-core" cx="650" cy="320" r="4"/>
+  <text class="small" x="662" y="324">Core wall</text>
+  <circle class="dot-softmax" cx="650" cy="338" r="4"/>
+  <text class="small" x="662" y="342">Softmax thread</text>
+
+  <text class="subtitle" x="58" y="545">Observation: larger KV tiles reduce online-softmax/PV tile-loop overhead; KV=640 is fastest in this sweep.</text>
+  <text class="subtitle" x="58" y="565">1p final check: KV=640 wall 21.970s, RMSE/ref_std 0.008910%; KV=320 wall 22.187s, RMSE/ref_std 0.008931%.</text>
+</svg>

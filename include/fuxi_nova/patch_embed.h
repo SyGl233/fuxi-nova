@@ -42,6 +42,21 @@ void build_patch_im2col_from_dida_direct_bf16_range(
     int token_end,
     std::uint16_t* im2col);
 
+// Phase9A: DIDA-direct patch producer 直接写 SME A-pack layout。
+//
+// a_packed 描述一个连续 token block，逻辑 shape 为 [rows, shape.k_padded]，
+// 物理 layout 与 SME A 侧一致：
+//   a_packed[(k/2) * 2 * rows + 2 * row + lane] = A[row, k + lane]
+// 其中 k 为偶数，lane=0/1。rows 必须为正，且 token_begin + rows 不能越界。
+void build_patch_im2col_a_packed_from_dida_direct_bf16_block(
+    ConstF32NchwView dida_input,
+    const ForcingState& forcing,
+    const ModelBufferViews& buffers,
+    PatchIm2ColShape shape,
+    int token_begin,
+    int rows,
+    std::uint16_t* a_packed);
+
 // 单线程便利入口，主要用于小规模 smoke/ref。性能路径应优先调用 range
 // 版本并由外层 runtime 负责并行。
 void build_patch_im2col_from_dida_direct_bf16(

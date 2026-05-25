@@ -46,6 +46,29 @@ void gemm_4za_kblocked_accum_packed_b_range(
     std::uint16_t* scratch,
     float* c_accum);
 
+void gemm_4za_prepacked_a_kblocked_accum_packed_b(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    const std::uint16_t* a_packed,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum);
+
+void gemm_4za_prepacked_a_kblocked_accum_packed_b_group(
+    int m_block,
+    int n,
+    int k,
+    int k_tile,
+    int block_count,
+    const std::uint16_t* a_packed_group,
+    const std::uint16_t* b_packed,
+    std::uint16_t* c,
+    int ldc,
+    float* c_accum);
+
 struct PatchEmbedSmeArgs {
     ConstF32NchwView dida_input{};
     const ForcingState* forcing = nullptr;
@@ -65,6 +88,8 @@ struct PatchEmbedSmeArgs {
     int hidden = StaticConfig::kHidden;
     bool use_kblocked_gemm = false;
     int k_tile = 1536;
+    bool use_im2col_pack_fusion = false;
+    int im2col_pack_group_blocks = 1;
 };
 
 struct ConvEmbedSmeArgs {
@@ -152,6 +177,9 @@ struct FfnSmeArgs {
     bool fused = false; // Phase6C-C: fused W1/W3/gate/W2 worker
     int fused_k_tile = 1024;
     FfnFusedScratchView* fused_scratch_by_thread = nullptr; // [ThreadTeam::size()]
+    const std::uint16_t* residual = nullptr; // optional fused residual source [rows, hidden]
+    const float* residual_gate = nullptr;    // optional fused residual gate [hidden]
+    bool residual_fusion = false;            // fused path: output = residual + gate * FFN(input)
 };
 
 struct SoftmaxDiagStats {
@@ -353,6 +381,8 @@ struct SwinBlockSmeArgs {
     int ffn_fused_k_tile = 1024;
     FfnFusedScratchView* ffn_fused_scratch_by_thread = nullptr;
     int flash_kv_tile = StaticConfig::kAttnTile;
+    bool small_op_sve = false;
+    bool ffn_residual2_fusion = false;
 };
 
 struct SwinBlockParameterView {
@@ -443,6 +473,8 @@ struct SwinBlockChainSmeArgs {
     int ffn_fused_k_tile = 1024;
     FfnFusedScratchView* ffn_fused_scratch_by_thread = nullptr;
     int flash_kv_tile = StaticConfig::kAttnTile;
+    bool small_op_sve = false;
+    bool ffn_residual2_fusion = false;
 };
 
 struct DeconvHeadSmeArgs {
@@ -599,6 +631,10 @@ struct DecoderOneStepSmeRuntime {
     bool use_attention_weight_hbm_stage = false;
     bool use_patch_gemm_kblocked = false;
     int patch_gemm_k_tile = 1536;
+    bool use_patch_im2col_pack_fusion = false;
+    int patch_im2col_pack_group_blocks = 1;
+    bool use_small_op_sve = false;
+    bool use_ffn_residual2_fusion = false;
     bool can_update_forcing = false;
 
     SwinBlockProgressCallback progress_callback = nullptr;
